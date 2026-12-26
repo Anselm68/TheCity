@@ -1,3 +1,5 @@
+<p align="center"><img src="client/assets/favicon.png" width="128" alt="TheCity"></p>
+
 # TheCity
 
 *[English version](README.md)*
