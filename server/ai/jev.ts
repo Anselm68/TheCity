@@ -1,0 +1,154 @@
+// Decision client ("System One"): a state + typed questions in, one probability per option out.
+// Backends, in order:
+//   1. Jeff-1.1-Qwen-4B (open JEV reproduction) via its /v1/systemone HTTP API
+//   2. Nemotron on the shared vLLM via logprob letter readout (one pass per question)
+//   3. null → the caller uses its rule-based code
+import type { Llm } from "./llm.ts";
+
+export type Question =
+  | { type: "choice"; instructions: string; criteria: Record<string, string> }
+  | { type: "noul"; instructions: string; criteria: { true: string; false: string } }
+  | { type: "score"; instructions: string; criteria: string[] };
+
+export type Answer =
+  | { type: "choice"; choice: string; probabilities: Record<string, number> }
+  | { type: "noul"; noul: number }
+  | { type: "score"; score: number; probabilities: Record<string, number> };
+
+export type Answers = Record<string, Answer>;
+export type Backend = "jeff" | "llm" | "rules";
+
+// Jeff on the GB10: ~70 ms per question, one forward pass each; concurrency barely helps
+const JEFF_PARALLEL = 3;
+const MAX_QUEUE_LOW = 1;
+const MAX_QUEUE_HIGH = 10;
+export type Prio = "high" | "low";
+class Shed extends Error {}
+const LETTERS = "ABCDEFGHIJKLMNOP".split("");
+
+export class Jev {
+  private jeffUp = false;
+  private jeffNextCheck = 0;
+  private jeffFails = 0;
+  private jeffErrRun = 0; // consecutive request errors
+  private active = 0;
+  private queue: (() => void)[] = [];
+  stats = { jeff: 0, llm: 0, failed: 0, shed: 0, timeouts: 0, jeffMs: 0, llmMs: 0 };
+
+  constructor(private url: string, private model: string, private llm: Llm) {
+    void this.check();
+  }
+
+  /** typical latency of the active backend in ms (for deciding whether a think window is long enough) */
+  expectedMs(): number { return this.jeffUp ? this.emaJeff : this.emaLlm; }
+  private emaJeff = 200;
+  private emaLlm = 700;
+
+  backend(): Backend {
+    if (this.jeffUp) return "jeff";
+    if (this.llm.available) return "llm";
+    return "rules";
+  }
+
+  status() {
+    const s = this.stats;
+    return {
+      backend: this.backend(), jeffUp: this.jeffUp,
+      jeff: { requests: s.jeff, avgMs: s.jeff ? Math.round(s.jeffMs / s.jeff) : null, shed: s.shed, timeouts: s.timeouts },
+      llm: { requests: s.llm, avgMs: s.llm ? Math.round(s.llmMs / s.llm) : null },
+      failed: s.failed,
+    };
+  }
+
+  /** health check with backoff (30 s … 5 min while down) */
+  private async check() {
+    if (Date.now() < this.jeffNextCheck) return;
+    this.jeffNextCheck = Date.now() + 30_000;
+    try {
+      const res = await fetch(`${this.url}/`, { signal: AbortSignal.timeout(3000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!this.jeffUp) console.log("[ai] JEV (Jeff) erreichbar unter " + this.url);
+      this.jeffUp = true; this.jeffFails = 0;
+    } catch {
+      if (this.jeffUp) console.log("[ai] JEV (Jeff) nicht erreichbar – weiche auf Nemotron-Logprobs aus");
+      this.jeffUp = false; this.jeffFails++;
+      this.jeffNextCheck = Date.now() + Math.min(300_000, 30_000 * this.jeffFails);
+    }
+  }
+
+  private async jeff(state: string, questions: Record<string, Question>, timeoutMs: number, prio: Prio): Promise<Answers> {
+    // load shedding: routine questions are dropped (→ rules) instead of queueing up behind
+    // each other and arriving too late anyway; important ones (council, events, life) may wait
+    if (this.active >= JEFF_PARALLEL && this.queue.length >= (prio === "high" ? MAX_QUEUE_HIGH : MAX_QUEUE_LOW)) throw new Shed();
+    if (this.active >= JEFF_PARALLEL) await new Promise<void>((r) => this.queue.push(r));
+    this.active++;
+    const t0 = performance.now();
+    try {
+      const res = await fetch(`${this.url}/v1/systemone`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ state, model: this.model, questions }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) throw new Error(`jeff HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      const j = (await res.json()) as { answers: Answers };
+      const ms = performance.now() - t0;
+      this.stats.jeff++; this.stats.jeffMs += ms;
+      this.emaJeff = this.emaJeff * 0.9 + ms * 0.1;
+      return j.answers;
+    } finally {
+      this.active--;
+      this.queue.shift()?.();
+    }
+  }
+
+  /** letter readout via the chat LLM, one forward pass per question */
+  private async viaLlm(state: string, questions: Record<string, Question>, timeoutMs: number): Promise<Answers> {
+    const sys = "Du bist ein Entscheidungsmodell. Wende das Kriterium auf die beschriebene Person und Lage an. " +
+      "Antworte ausschließlich mit dem Buchstaben der zutreffenden Option.";
+    const out: Answers = {};
+    const t0 = performance.now();
+    await Promise.all(Object.entries(questions).map(async ([name, q]) => {
+      const keys = q.type === "choice" ? Object.keys(q.criteria) : q.type === "noul" ? ["true", "false"] : q.criteria.map((_, i) => String(i));
+      const descs = q.type === "choice" ? Object.values(q.criteria) : q.type === "noul" ? [q.criteria.true, q.criteria.false] : q.criteria;
+      const letters = LETTERS.slice(0, keys.length);
+      const user = `${state}\n\nFrage: ${q.instructions}\n` + letters.map((L, i) => `${L}) ${descs[i]}`).join("\n") + "\n\nAntwort (nur der Buchstabe):";
+      const p = await this.llm.letterProbs(sys, user, letters, timeoutMs);
+      const probs: Record<string, number> = {};
+      keys.forEach((k, i) => (probs[k] = p[letters[i]!]!));
+      const best = keys.reduce((a, b) => (probs[b]! > probs[a]! ? b : a));
+      if (q.type === "choice") out[name] = { type: "choice", choice: best, probabilities: probs };
+      else if (q.type === "noul") out[name] = { type: "noul", noul: probs.true! };
+      else out[name] = { type: "score", score: Number(best), probabilities: probs };
+    }));
+    const ms = performance.now() - t0;
+    this.stats.llm++; this.stats.llmMs += ms;
+    this.emaLlm = this.emaLlm * 0.9 + ms * 0.1;
+    return out;
+  }
+
+  /** Decide. Resolves to null if no AI backend could answer (caller falls back to rules). */
+  async decide(state: string, questions: Record<string, Question>, timeoutMs = 2500, prio: Prio = "low"): Promise<Answers | null> {
+    void this.check();
+    if (this.jeffUp) {
+      try { const r = await this.jeff(state, questions, timeoutMs, prio); this.jeffErrRun = 0; return r; } catch (e) {
+        if (e instanceof Shed) { this.stats.shed++; return null; }
+        // [Jeff-Timeout] a timeout means Jeff is up but the GPU is busy (Nemotron bursts): decide by rules
+        // instead of marking Jeff down — the Nemotron fallback would only add load where it hurts most
+        if ((e as Error)?.name === "TimeoutError") { this.stats.failed++; this.stats.timeouts++; return null; }
+        // a single timeout under load is not an outage: only 3 errors in a row mark Jeff down
+        if (++this.jeffErrRun >= 3) {
+          this.jeffUp = false; this.jeffFails++; this.jeffErrRun = 0;
+          this.jeffNextCheck = Date.now() + 30_000;
+          console.log("[ai] JEV-Fehler, weiche aus:", String(e).slice(0, 160));
+        }
+        this.stats.failed++;
+        return null;
+      }
+    }
+    if (this.llm.available && this.llm.busy < 6) {
+      try { return await this.viaLlm(state, questions, timeoutMs); } catch { /* fall through */ }
+    }
+    this.stats.failed++;
+    return null;
+  }
+}

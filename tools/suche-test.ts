@@ -1,0 +1,23 @@
+// UI test for the search (read-only: only selects/inspects, never changes the world)
+import { chromium } from "playwright";
+const out = process.argv[2] ?? "/tmp/suche.png";
+const browser = await chromium.launch();
+const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+page.on("pageerror", (e) => console.log("[pageerror]", e.message));
+await page.goto("http://localhost:8420/");
+await page.waitForTimeout(7000);
+await page.keyboard.press("/");
+await page.keyboard.type("vogt", { delay: 40 });
+await page.waitForTimeout(400);
+console.log("Treffer:", await page.$$eval(".sucheRow", (r) => r.map((x) => x.textContent)));
+await page.screenshot({ path: out.replace(".png", "-liste.png") });
+await page.keyboard.press("Enter");
+await page.waitForTimeout(3500);
+console.log("Panel offen:", await page.$eval("#panel", (p) => p.classList.contains("open")), "Folgen:", await page.$eval("#followBtn", (b) => b.classList.contains("on")), "Suche zu:", !(await page.$eval("#suche", (b) => b.classList.contains("open"))));
+await page.screenshot({ path: out });
+await page.keyboard.press("/"); await page.keyboard.type("eichler"); await page.waitForTimeout(300);
+console.log("Verstorbene eichler:", await page.$$eval(".sucheRow", (r) => r.map((x) => x.textContent)));
+await page.keyboard.press("Escape");
+await page.keyboard.press("/"); await page.keyboard.type("<img src=x onerror=alert(1)>"); await page.waitForTimeout(300);
+console.log("HTML-Eingabe:", await page.$eval("#sucheList", (l) => l.textContent));
+await browser.close();

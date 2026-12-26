@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TheCity</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <header id="topbar">
+    <div class="brand">TheCity</div>
+    <div id="date">verbinde…</div>
+    <div id="speed" class="seg"></div>
+    <div id="stats"></div>
+    <div class="spacer"></div>
+    <button id="dashBtn" title="Zustand der Zivilisation">Übersicht</button>
+    <button id="godBtn" title="Von außen eingreifen">Gott-Modus</button>
+  </header>
+  <div id="godPanel"></div>
+
+  <div id="banner">Verbindung getrennt… versuche neu zu verbinden</div>
+
+  <aside id="panel">
+    <div class="ph">
+      <span id="pSwatch" class="swatch"></span>
+      <div class="pt"><div id="pName"></div><div id="pSub"></div></div>
+      <button id="followBtn" title="Kamera folgt">Folgen</button>
+      <button id="panelClose" class="x" title="Schließen">×</button>
+    </div>
+    <div class="pb">
+      <section id="pNow"></section>
+      <h4>Bedürfnisse</h4><section id="pNeeds"></section>
+      <h4>Temperament</h4><section id="pTemp"></section>
+      <h4>Überzeugungen</h4><section id="pBel"></section>
+      <h4>Beziehungen</h4><ul id="pRel" class="list"></ul>
+      <h4>Erinnerungen</h4><ul id="pMem" class="list mem"></ul>
+    </div>
+  </aside>
+
+  <section id="chronicle">
+    <div class="ch" id="chronToggle">Chronik <span id="chronCount" class="count">0</span></div>
+    <ul id="chronList"></ul>
+  </section>
+
+  <canvas id="minimap" width="200" height="150" title="Klicken zum Springen"></canvas>
+
+  <section id="dashboard">
+    <div class="dh">Zustand der Zivilisation <button id="dashClose" class="x">×</button></div>
+    <div id="dashGrid"></div>
+    <div id="dashFoot"></div>
+  </section>
+
+  <div id="help">Ziehen: verschieben · Mausrad: zoomen · WASD/Pfeile · Klick auf Bewohner: Details · Leertaste: Pause</div>
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,143 @@
+// Client for the Spark's shared vLLM server (OpenAI-compatible).
+// The server is shared with other services of the user: we keep at most MAX_CONCURRENT
+// requests in flight, use small max_tokens, time out, and back off after errors.
+
+export interface LlmOpts { url: string; model: string }
+
+const MAX_CONCURRENT = 3;
+
+// [LLM-Erfassung] every request + answer is appended to data/llm-capture.jsonl (purpose, prompts, params,
+// answer, tokens, latency): usage analysis and a possible distillation dataset. Off when the file grows past 1 GB.
+import { appendFile, stat } from "node:fs/promises";
+export const CAPTURE = { file: "", maxBytes: 1024 ** 3, off: false };
+function callerTag(): string {
+  const st = (new Error().stack ?? "").split("\n").slice(2);
+  for (const l of st) {
+    const m = l.match(/\/server\/(?:ai\/)?([\w-]+)\.ts/);
+    if (m && m[1] !== "llm") { const fn = l.match(/at (?:async )?([\w.<>]+) /)?.[1]; return fn ? `${m[1]}:${fn.split(".").pop()}` : m[1]!; }
+  }
+  return "?";
+}
+let capChecked = 0;
+async function capture(rec: object) {
+  if (!CAPTURE.file || CAPTURE.off) return;
+  try {
+    if (Date.now() - capChecked > 600_000) { capChecked = Date.now(); const z = await stat(CAPTURE.file).catch(() => null); if (z && z.size > CAPTURE.maxBytes) { CAPTURE.off = true; console.log("[ai] LLM-Erfassung gestoppt (Datei > 1 GB)"); return; } }
+    await appendFile(CAPTURE.file, JSON.stringify(rec) + "\n");
+  } catch { /* never break the sim for logging */ }
+}
+
+export class Llm {
+  private active = 0;
+  private queue: (() => void)[] = [];
+  private downUntil = 0;
+  private fails = 0;
+  stats = { requests: 0, errors: 0, ms: 0 };
+
+  constructor(private o: LlmOpts) {}
+
+  get available() { return Date.now() >= this.downUntil; }
+  get busy() { return this.active + this.queue.length; }
+
+  private async slot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= MAX_CONCURRENT) await new Promise<void>((res) => this.queue.push(res));
+    this.active++;
+    try { return await fn(); } finally {
+      this.active--;
+      this.queue.shift()?.();
+    }
+  }
+
+  private lastErrLog = 0;
+  private async post(body: object, timeoutMs: number): Promise<any> {
+    const tag = callerTag(), tq = performance.now(); // [LLM-Erfassung]
+    if (!this.available) { void capture({ ts: Date.now(), tag, status: "backoff" }); throw new Error("llm backoff"); }
+    return this.slot(async () => {
+      const t0 = performance.now();
+      this.stats.requests++;
+      try {
+        const res = await fetch(`${this.o.url}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: this.o.model, chat_template_kwargs: { enable_thinking: false }, ...body }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) throw new Error(`llm HTTP ${res.status}`);
+        const j = await res.json();
+        this.fails = 0;
+        this.stats.ms += performance.now() - t0;
+        void capture({ ts: Date.now(), tag, model: this.o.model, status: "ok", req: body, out: j.choices?.[0]?.message?.content ?? null, top: j.choices?.[0]?.logprobs?.content?.[0]?.top_logprobs?.slice(0, 8), usage: j.usage, finish: j.choices?.[0]?.finish_reason, ms: Math.round(performance.now() - t0), waitMs: Math.round(t0 - tq), timeoutMs }); // [LLM-Erfassung]
+        return j;
+      } catch (e) {
+        this.stats.errors++;
+        this.fails++;
+        void capture({ ts: Date.now(), tag, status: String(e).includes("TimeoutError") || String(e).includes("timed out") ? "timeout" : "error", err: String(e).slice(0, 200), req: body, ms: Math.round(performance.now() - t0), waitMs: Math.round(t0 - tq), timeoutMs }); // [LLM-Erfassung]
+        if (Date.now() - this.lastErrLog > 60_000) { this.lastErrLog = Date.now(); console.error(`[ai] LLM-Fehler nach ${Math.round(performance.now() - t0)} ms: ${String(e).slice(0, 200)}`); }
+        // back off: 5 s, 10 s, 20 s … max 5 min
+        this.downUntil = Date.now() + Math.min(300_000, 5000 * 2 ** Math.min(6, this.fails - 1));
+        throw e;
+      }
+    });
+  }
+
+  /** plain chat completion, returns the text */
+  async chat(system: string, user: string, maxTokens: number, timeoutMs = 8000, temperature = 0.8): Promise<string> {
+    const j = await this.post({
+      messages: [{ role: "system", content: system }, { role: "user", content: user }],
+      max_tokens: maxTokens, temperature,
+    }, timeoutMs);
+    return String(j.choices?.[0]?.message?.content ?? "");
+  }
+
+  /**
+   * One forward pass, read the probability of each option letter from the logprobs of the
+   * first generated token ("letter readout"). Returns normalised probabilities per letter.
+   */
+  async letterProbs(system: string, user: string, letters: string[], timeoutMs = 4000): Promise<Record<string, number>> {
+    const j = await this.post({
+      messages: [{ role: "system", content: system }, { role: "user", content: user }],
+      max_tokens: 1, temperature: 0, logprobs: true, top_logprobs: 20,
+    }, timeoutMs);
+    const top: { token: string; logprob: number }[] = j.choices?.[0]?.logprobs?.content?.[0]?.top_logprobs ?? [];
+    const p: Record<string, number> = {};
+    for (const L of letters) p[L] = 0;
+    for (const t of top) {
+      const k = t.token.trim().replace(/[).:]/g, "").toUpperCase();
+      if (k in p) p[k] += Math.exp(t.logprob);
+    }
+    const sum = Object.values(p).reduce((a, b) => a + b, 0);
+    if (sum < 1e-4) throw new Error("no letter in logprobs");
+    for (const L of letters) p[L] /= sum;
+    return p;
+  }
+}
+
+/** Tolerant JSON extraction for small-model output: repairs bad escapes, trailing commas, truncation. */
+export function looseJson(txt: string): any {
+  const start = txt.indexOf("{");
+  if (start < 0) return null;
+  let s = txt.slice(start);
+  const end = s.lastIndexOf("}");
+  const tryParse = (x: string) => { try { return JSON.parse(x); } catch { return undefined; } };
+  if (end >= 0) { const r = tryParse(s.slice(0, end + 1)); if (r !== undefined) return r; }
+  // repairs: invalid escapes (\' etc.), typographic quotes as delimiters, trailing commas
+  s = s.replace(/\\(?!["\\/bfnrtu])/g, "").replace(/,\s*([\]}])/g, "$1");
+  const e2 = s.lastIndexOf("}");
+  if (e2 >= 0) { const r = tryParse(s.slice(0, e2 + 1)); if (r !== undefined) return r; }
+  // truncated: cut after the last complete object and close open brackets
+  const lastObj = s.lastIndexOf("}");
+  if (lastObj >= 0) {
+    let t = s.slice(0, lastObj + 1);
+    const stack: string[] = []; let inStr = false;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (inStr) { if (ch === "\\") i++; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') inStr = true; else if (ch === "{" || ch === "[") stack.push(ch); else if (ch === "}" || ch === "]") stack.pop();
+    }
+    t += stack.reverse().map((c) => (c === "{" ? "}" : "]")).join("");
+    const r = tryParse(t); if (r !== undefined) return r;
+  }
+  // last resort for dialogues: pick "wer"/"text" pairs
+  const zeilen = [...s.matchAll(/"wer"\s*:\s*"([^"]*)"\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"/g)].map((m) => ({ wer: m[1], text: m[2] }));
+  return zeilen.length ? { zeilen } : null;
+}

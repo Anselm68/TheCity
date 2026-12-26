@@ -1,0 +1,39 @@
+# Abhängigkeiten
+node_modules/
+__pycache__/
+*.pyc
+
+# Laufzeitdaten, Spielstände, Logs, Passwörter – nie veröffentlichen
+data/
+*.log
+*.jsonl
+data-server.log
+
+# Lokale Einstellungen
+.claude/
+.env
+.env.*
+*.bak*
+
+# Alte Screenshots
+before/
+
+# Persönliche Entwürfe
+docs/reddit-*.md
+
+# KI: nur Skripte veröffentlichen, keine Modelle, venvs, Trainingsdaten, Fremd-Repos
+ai/*
+!ai/run-jeff.sh
+!ai/run-dorf.sh
+!ai/bench/
+!ai/distill/
+ai/distill/*
+!ai/distill/scripts/
+!ai/distill/serve.py
+ai/distill/scripts/*.bak*
+
+# Modelldateien allgemein
+*.gguf
+*.safetensors
+*.bin
+*.pt

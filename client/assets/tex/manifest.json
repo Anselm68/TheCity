@@ -1,0 +1,180 @@
+{
+  "grass": {
+    "size": 1024,
+    "source_prompt": "lush short green lawn grass, small blades, subtle colour variation, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 546736876
+  },
+  "meadow": {
+    "size": 1024,
+    "source_prompt": "green meadow grass with tiny scattered white and yellow wildflowers and clover, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1728950161
+  },
+  "forest_floor": {
+    "size": 1024,
+    "source_prompt": "forest floor with moss, pine needles, small fallen leaves and twigs, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1074394167
+  },
+  "dirt_road": {
+    "size": 1024,
+    "source_prompt": "uniform patch of bare packed brown earth with fine gravel and small pebbles, dry soil, random isotropic pattern without stripes, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 261247115
+  },
+  "cobble": {
+    "size": 1024,
+    "source_prompt": "top view of a cobblestone pavement made of small round domed grey and beige river stones, like a medieval street, densely packed, sand in the joints, uniform everywhere, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1760483988
+  },
+  "field_soil": {
+    "size": 1024,
+    "source_prompt": "freshly ploughed dark brown farmland soil, crumbly clods of earth in soft parallel ridges and furrows running horizontally, organic irregular, a few small stones, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1917321909
+  },
+  "field_wheat": {
+    "size": 1024,
+    "source_prompt": "dense uniform ripe golden wheat ears and stalks seen from directly above, evenly distributed, random isotropic, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1290653269
+  },
+  "sand": {
+    "size": 1024,
+    "source_prompt": "fine light river sand with tiny pebbles, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1205145702
+  },
+  "rock": {
+    "size": 1024,
+    "source_prompt": "rough weathered grey stone surface of a natural rock outcrop, irregular facets, soft cracks, patches of green moss and pale lichen, no tiles, no pattern, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1541745122
+  },
+  "snow": {
+    "size": 1024,
+    "source_prompt": "fresh soft snow surface, gentle bumps, slightly blue-white, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1952260135
+  },
+  "riverbed": {
+    "size": 1024,
+    "source_prompt": "wet river bank with small rounded grey and brown pebbles mixed with dark sand and silt, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 483975110
+  },
+  "roof_tiles": {
+    "size": 1024,
+    "source_prompt": "old clay beaver-tail roof tiles with rounded ends in neat overlapping horizontal rows, warm light terracotta, each tile a little different, soft shading under each row, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 1783704260,
+    "normal": "roof_tiles_n.jpg"
+  },
+  "roof_slate": {
+    "size": 1024,
+    "source_prompt": "natural slate roof, small rectangular grey-blue slates in neat overlapping horizontal rows with staggered joints, soft shading under each row, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 1343503791,
+    "normal": "roof_slate_n.jpg"
+  },
+  "roof_thatch": {
+    "size": 1024,
+    "source_prompt": "thick thatched reed roof, dense golden-brown straw bundles laid in rows, straw ends pointing down, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 1859093453,
+    "normal": "roof_thatch_n.jpg"
+  },
+  "plaster": {
+    "size": 1024,
+    "source_prompt": "uniform pale off-white lime plaster wall, rough hand-trowelled texture, fine sand grain, faint patches, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 852485293,
+    "normal": "plaster_n.jpg"
+  },
+  "timber_frame": {
+    "size": 1024,
+    "source_prompt": "extreme close-up of one continuous solid oak timber surface, long straight horizontal wood grain lines running across the whole image, small drying cracks, no boards, no gaps, no seams, medium brown, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 914637182,
+    "normal": "timber_frame_n.jpg"
+  },
+  "wood_planks": {
+    "size": 1024,
+    "source_prompt": "weathered vertical wooden boards of a barn wall, grey-brown planks with visible grain, knots and thin dark gaps between boards, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 696576564,
+    "normal": "wood_planks_n.jpg"
+  },
+  "stone_wall": {
+    "size": 1024,
+    "source_prompt": "old rubble masonry wall of flat-faced irregular grey and beige quarry stones of varied sizes, roughly coursed, light lime mortar joints, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 1808792080,
+    "normal": "stone_wall_n.jpg"
+  },
+  "bark": {
+    "size": 1024,
+    "source_prompt": "oak tree bark with vertical furrows, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1271967154
+  },
+  "foliage": {
+    "size": 1024,
+    "source_prompt": "dense green tree leaves cluster, many small overlapping leaves, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 214283421
+  },
+  "leaves_broad": {
+    "size": 512,
+    "source_prompt": "a round dense bushy cluster of many small fresh green broad leaves on thin twigs, like a piece of a tree crown, filling most of the image, isolated on a plain pure white background, seen from above, flat even lighting, no shadow, hand-painted miniature diorama style, painterly, soft natural colours, high detail",
+    "seed": 632809798,
+    "kind": "card",
+    "by": "gen-natur.py"
+  },
+  "leaves_needle": {
+    "size": 512,
+    "source_prompt": "a flat spruce branch with dense short green needles, many small side twigs, fan shaped, filling most of the image, isolated on a plain pure white background, seen from above, flat even lighting, no shadow, hand-painted miniature diorama style, painterly, soft natural colours, high detail",
+    "seed": 1961691768,
+    "kind": "card",
+    "by": "gen-natur.py"
+  },
+  "leaves_willow": {
+    "size": 512,
+    "source_prompt": "a bunch of long thin hanging willow twigs with many narrow slender green leaves, drooping downwards, filling most of the image, isolated on a plain pure white background, seen from above, flat even lighting, no shadow, hand-painted miniature diorama style, painterly, soft natural colours, high detail",
+    "seed": 1045137555,
+    "kind": "card",
+    "by": "gen-natur.py"
+  },
+  "leaves_birch": {
+    "size": 512,
+    "source_prompt": "a loose airy cluster of small light green triangular birch leaves on thin dark twigs, filling most of the image, isolated on a plain pure white background, seen from above, flat even lighting, no shadow, hand-painted miniature diorama style, painterly, soft natural colours, high detail",
+    "seed": 379294546,
+    "kind": "card",
+    "by": "gen-natur.py"
+  },
+  "bark_birch": {
+    "size": 512,
+    "source_prompt": "white birch tree bark with black horizontal marks and dark knots, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 411888792,
+    "kind": "bark",
+    "by": "gen-natur.py"
+  },
+  "bark_pine": {
+    "size": 512,
+    "source_prompt": "reddish brown pine tree bark with large flaky plates and deep cracks, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1250976997,
+    "kind": "bark",
+    "by": "gen-natur.py"
+  },
+  "brick": {
+    "size": 1024,
+    "source_prompt": "old hand-made red brick wall in running bond, warm red and orange bricks with slight colour variation, light grey mortar joints, neat horizontal courses, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 1686543798,
+    "normal": "brick_n.jpg"
+  },
+  "ashlar": {
+    "size": 1024,
+    "source_prompt": "dressed sandstone block wall, neat rectangular light beige stone blocks in regular courses with thin mortar joints, slightly weathered edges, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 810055772,
+    "normal": "ashlar_n.jpg"
+  },
+  "loam": {
+    "size": 1024,
+    "source_prompt": "smooth hand-applied clay daub wall surface, light ochre loam plaster with fine straw fibres and subtle hairline cracks, uniform, no holes, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 1355336634,
+    "normal": "loam_n.jpg"
+  },
+  "roof_shingle": {
+    "size": 1024,
+    "source_prompt": "wooden shake shingle roof, small split oak shingles in neat overlapping horizontal rows, silver-brown weathered wood, soft shading under each row, seamless tileable texture, flat frontal orthographic view of a wall or roof surface, even soft diffuse lighting, no cast shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, crisp detail",
+    "seed": 485181206,
+    "normal": "roof_shingle_n.jpg"
+  },
+  "field_stubble": {
+    "size": 1024,
+    "source_prompt": "harvested grain field seen from directly above, short pale golden straw stubble stalks and scattered loose straw on brown earth, uniform, random isotropic, seamless tileable texture, flat top-down orthographic view, even soft diffuse lighting, no shadows, no perspective, no horizon, fills the entire frame edge to edge, hand-painted miniature diorama style, painterly, soft warm natural colours, high detail",
+    "seed": 1229962558
+  }
+}

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TheCity</title>
+  <link rel="preload" href="/assets/fonts/yrsa-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/fonts/yrsa-semibold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/fonts/cantarell-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style3d.css">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+</head>
+<body>
+  <div id="stage"></div>
+  <div id="overlay"></div>
+
+  <header id="topbar">
+    <div class="brand" title="TheCity – ein Dorf, das sich selbst erzählt"><span class="crest" id="crest"></span><span class="bn">TheCity</span></div>
+    <div id="clock">
+      <svg id="dial" viewBox="0 0 44 44" width="44" height="44" aria-hidden="true"></svg>
+      <div id="date">verbinde…</div>
+    </div>
+    <div id="speed" class="seg" role="group" aria-label="Geschwindigkeit"></div>
+    <div id="stats"></div>
+    <div class="spacer"></div>
+    <button id="dashBtn" class="tb" title="Übersicht: Zustand der Zivilisation"><span class="tl">Übersicht</span></button>
+    <button id="godBtn" class="tb" title="Gott-Modus: von außen eingreifen"><span class="tl">Gott-Modus</span></button>
+  </header>
+  <div id="godPanel"></div>
+
+  <div id="banner">Verbindung getrennt… versuche neu zu verbinden</div>
+
+  <aside id="panel" class="card">
+    <a id="pBack" class="back"></a>
+    <div class="ph">
+      <div class="portrait"><span id="pFace" class="face"></span><span id="pSwatch" class="swatch" title="Kleidungsfarbe"></span></div>
+      <div class="pt"><div id="pName"></div><div id="pSub"></div></div>
+      <button id="followBtn" class="ib" title="Kamera folgt dieser Person"></button>
+      <button id="panelClose" class="x" title="Schließen (Esc)"></button>
+    </div>
+    <nav class="tabs" id="pTabs">
+      <button data-tab="jetzt" class="on">Jetzt</button><button data-tab="wesen">Wesen</button><button data-tab="wissen">Wissen</button><button data-tab="leben">Leben</button>
+    </nav>
+    <div class="pb" id="pBody" data-tab="jetzt">
+      <div class="pane" data-pane="jetzt">
+        <section id="pNow"></section>
+        <h4>Bedürfnisse</h4><section id="pNeeds"></section>
+      </div>
+      <div class="pane" data-pane="wesen">
+        <h4>Temperament</h4><section id="pTemp"></section>
+        <h4>Überzeugungen</h4><section id="pBel"></section>
+      </div>
+      <div class="pane" data-pane="wissen">
+        <h4>Wissen &amp; Vermutungen</h4><ul id="pIdeas" class="list ideas"></ul>
+      </div>
+      <div class="pane" data-pane="leben">
+        <h4>Lebensziele</h4><ul id="pGoals" class="list goals"></ul><!-- [Leben] -->
+        <h4>Beziehungen</h4><ul id="pRel" class="list rel"></ul>
+        <h4>Erinnerungen</h4><ul id="pMem" class="list mem"></ul>
+      </div>
+    </div>
+  </aside>
+
+  <aside id="bpanel" class="card">
+    <div class="ph">
+      <span id="bIcon" class="bicon"></span>
+      <div class="pt"><div id="bName"></div><div id="bSub"></div></div>
+      <button id="bClose" class="x" title="Schließen (Esc)"></button>
+    </div>
+    <div class="pb">
+      <section id="bSum"></section>
+      <h4 id="bInH">Gerade drinnen</h4><div id="bIn" class="rows"></div>
+      <div id="bTalkWrap"><h4>Gespräche drinnen</h4><ul id="bTalk" class="list talk"></ul></div>
+      <h4 id="bResH">Bewohner</h4><div id="bRes" class="rows"></div>
+      <div id="bHouse"></div><!-- [Häuser] Hausgeschichte -->
+    </div>
+  </aside>
+
+  <section id="chronicle">
+    <div class="ch" id="chronToggle" title="Chronik ein-/ausklappen"><span class="chi" id="chronIco"></span>Chronik des Dorfes <span id="chronCount" class="count">0</span><span class="chev" id="chronChev"></span></div>
+    <ul id="chronList"></ul>
+  </section>
+
+  <div id="mapFrame">
+    <div class="mh"><span id="mapIco"></span>Karte<span class="compass" title="Norden">N</span></div>
+    <canvas id="minimap" width="220" height="165" title="Klicken oder ziehen: Kamera springt dorthin"></canvas>
+  </div>
+
+  <section id="dashboard" class="card" data-tab="verlauf">
+    <div class="dh"><span class="dt">Zustand der Zivilisation</span><span id="dashKpi" class="kpi"></span><button id="dashClose" class="x" title="Schließen"></button></div>
+    <nav class="tabs" id="dashTabs">
+      <button data-tab="verlauf" class="on">Verlauf</button><button data-tab="dorf">Dorfordnung</button><button data-tab="land">Land</button><button data-tab="wirtschaft">Wirtschaft</button><button data-tab="schmiede">Schmiede</button><button data-tab="seelen">Seelenwaage</button><button data-tab="wesen">Das Wesen</button><!-- [Wesen] --><button data-tab="gilden">Gilden</button><!-- [Gilden] --><button data-tab="entw">Entwicklung</button><!-- [Entwicklung] --><button data-tab="kasse">Kasse</button><!-- [Geld] -->
+    </nav>
+    <div id="dashGrid"></div>
+    <div id="dashFoot"></div>
+  </section>
+
+  <div id="help"><kbd>Ziehen</kbd> verschieben · <kbd>Rechts ziehen</kbd> drehen &amp; neigen · <kbd>Q</kbd><kbd>E</kbd> drehen · <kbd>R</kbd><kbd>F</kbd> neigen · <kbd>Pos1</kbd> zurück · <kbd>Rad</kbd> zoomen · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> bewegen · <kbd>Leertaste</kbd> Pause · <kbd>Esc</kbd> schließen</div>
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>
