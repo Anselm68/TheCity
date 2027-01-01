@@ -25,6 +25,7 @@ docs/reddit-*.md
 ai/*
 !ai/run-jeff.sh
 !ai/run-dorf.sh
+!ai/run-qwen4.sh
 !ai/bench/
 !ai/distill/
 ai/distill/*

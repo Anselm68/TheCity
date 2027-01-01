@@ -3,6 +3,7 @@
 import type { AgentDetail, GodEvent, VillageView } from "../shared/protocol.ts";
 
 export const GOD_DRAMA: { ev: GodEvent; label: string; tip: string }[] = [
+  { ev: "comet", label: "Komet", tip: "Ein Komet am Himmel – Zeichen Gottes, Unheil oder ein Stein?" },
   { ev: "fire", label: "Brand", tip: "Ein Haus brennt nieder – wer nimmt die Familie auf?" },
   { ev: "flood", label: "Hochwasser", tip: "Der Fluss tritt über die Ufer: Felder und Mühle beschädigt" },
   { ev: "wolves", label: "Wölfe", tip: "Ein Wolfsrudel streift am Waldrand umher" },

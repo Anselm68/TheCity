@@ -17,6 +17,7 @@ import { clamp } from "./rng.ts";
 import { astar } from "./astar.ts";
 import { HYP, convinced } from "./knowledge.ts";
 import { JOB_DE, STRANGER_SURNAMES } from "./speech.ts";
+import { IMP } from "./memory.ts"; // [Memory] importance levels
 
 type Task = Parameters<Sim["assign"]>[1];
 interface Pt { x: number; y: number }
@@ -481,6 +482,7 @@ export class Life {
             s.setRel(tgt, x, like + d);
             s.setRel(x, tgt, (x.rel[tgt.info.id] ?? 0) + 0.04);
             if (d > 0.04) this.addJoy(x, 0.03);
+            if (!s.naehe.datingPartnerOf(x) && s.naehe.courtFromGoal(x, tgt)) this.cnt("courtships"); // [Romance] courting visits lead to dates
             g.progress = clamp(s.mutual(x, tgt) / 0.5);
           } }));
         return true;
@@ -741,8 +743,11 @@ export class Life {
     const single = !a.spouse || !s.agents.get(a.spouse)?.alive;
     const d = this.day();
     const cands: { kind: GoalKind; w: number; target?: string; base?: number; aim?: number; horizon: number }[] = [];
+    // [Romance] a sweetheart is a goal to keep (courtship, then the wedding)
+    const sweet = s.naehe.datingPartnerOf(a);
+    if (sweet && !has("familie")) cands.push({ kind: "familie", w: 2.5, target: sweet.info.id, horizon: 220 });
     // familie: single → partner
-    if (single && age >= 17 && age < 42 && a.info.job !== "priest" && !has("familie")) {
+    if (!sweet && single && age >= 17 && age < 42 && a.info.job !== "priest" && !has("familie")) {
       const opts = s.living().filter((o) => o.info.sex !== a.info.sex && (!o.spouse || !s.agents.get(o.spouse)?.alive) && s.age(o) >= 17 && Math.abs(s.age(o) - age) < 13 && !s.related(a, o) && o.info.job !== "priest" && (o.rel[a.info.id] ?? 0) > -0.3);
       const best = opts.map((o) => ({ o, v: (a.rel[o.info.id] ?? 0) + r.range(0, 0.35) })).sort((p, q) => q.v - p.v)[0];
       if (best) cands.push({ kind: "familie", w: 1.2 + t.sociability + (b.Teilen ?? 0) * 0.3 + (age < 30 ? 0.6 : 0), target: best.o.info.id, horizon: 220 });
@@ -1113,15 +1118,17 @@ export class Life {
   }
 
   /** a household leaves the village: walks to the edge, then is gone */
-  depart(who: Agent[], why: "welt" | "unglücklich") {
+  depart(who: Agent[], why: "welt" | "unglücklich" | "scandal") {
     const s = this.sim, r = this.r;
     const a = who[0]!;
-    this.lastDeparture = this.day();
+    if (why !== "scandal") this.lastDeparture = this.day(); // [Romance] a scandal does not hold back other departures
     this.cnt("departures"); this.cnt("departedPeople", who.length);
     const names = who.length > 1 ? `${a.info.name} und ${who.length === 2 ? s.agents.get(who[1]!.info.id)!.info.name : `${this.ihr(a)}e Familie`}` : a.info.name;
     s.addChron("arrival", why === "welt"
       ? `${a.info.name} schnürt das Bündel und zieht hinaus in die Welt. Viele kommen zum Abschied an den Dorfrand.`
-      : `${names} ${who.length > 1 ? "kehren" : "kehrt"} dem Dorf den Rücken und ${who.length > 1 ? "ziehen" : "zieht"} fort – hier ${who.length > 1 ? "waren sie" : `war ${this.er(a)}`} nicht mehr glücklich.`, who.map((x) => x.info.id), 0);
+      : why === "scandal" // [Romance] after a divorce scandal with nowhere to live
+        ? (who[1] ? `Nach dem Skandal können ${a.info.name} und ${who[1].info.name} nicht länger im Dorf bleiben und ziehen gemeinsam fort.` : `Nach dem Skandal kann ${a.info.name} nicht länger im Dorf bleiben und zieht fort.`)
+        : `${names} ${who.length > 1 ? "kehren" : "kehrt"} dem Dorf den Rücken und ${who.length > 1 ? "ziehen" : "zieht"} fort – hier ${who.length > 1 ? "waren sie" : `war ${this.er(a)}`} nicht mehr glücklich.`, who.map((x) => x.info.id), 0);
     const edge = r.chance(0.5) ? s.tiles.eastEdge : s.tiles.westEdge;
     for (const x of who) {
       // grief for close ones
@@ -1421,6 +1428,7 @@ export class Life {
     let dowry = 0;
     for (const p of brideParents) { const g = Math.min(p.coins * 0.1, 80); p.coins -= g; dowry += g; }
     f.coins += dowry;
+    s.remember(m, `Habe ${s.first(f)} geheiratet.`, IMP.important); s.remember(f, `Habe ${s.first(m)} geheiratet.`, IMP.important); // [Memory]
     if (dowry >= 10) s.remember(f, `Habe ${Math.round(dowry)} Taler Mitgift bekommen.`);
     for (const p of [...brideParents, ...m.info.parents.map((id) => s.agents.get(id)).filter((p): p is Agent => !!p?.alive)]) this.addJoy(p, 0.15);
     // feast the next afternoon
@@ -1447,7 +1455,7 @@ export class Life {
         : outside(s.tiles.plaza, "talking", r.range(100, 170), `geht zur Hochzeit von ${s.first(m)} und ${s.first(f)}`, `tanzt auf der Hochzeit von ${s.first(m)} und ${s.first(f)}`, { kind: "wedding" });
       if (g.convId !== undefined) s.endConv(g.convId);
       s.assign(g, t);
-      if (g !== m && g !== f) { this.addJoy(g, 0.08); s.setRel(g, m, (g.rel[m.info.id] ?? 0) + 0.02); s.setRel(g, f, (g.rel[f.info.id] ?? 0) + 0.02); }
+      if (g !== m && g !== f) { this.addJoy(g, 0.08); s.setRel(g, m, (g.rel[m.info.id] ?? 0) + 0.02); s.setRel(g, f, (g.rel[f.info.id] ?? 0) + 0.02); s.remember(g, `Auf der Hochzeit von ${s.first(m)} und ${s.first(f)} gewesen.`, IMP.medium); /* [Memory] */ }
     }
     // the families pay for the feast
     let cost = 0;
@@ -1470,7 +1478,7 @@ export class Life {
       const g = p.life?.goals.find((x) => x.state === "aktiv" && x.kind === "kind");
       if (g) this.endGoal(p, g, "erreicht");
     }
-    for (const id of [...m.info.parents, ...f.info.parents]) { const gp = s.agents.get(id); if (gp?.alive) this.addJoy(gp, 0.15); }
+    for (const id of [...m.info.parents, ...f.info.parents]) { const gp = s.agents.get(id); if (gp?.alive) { this.addJoy(gp, 0.15); s.remember(gp, `Mein Enkelkind ${s.first(baby)} ist geboren.`, IMP.important); /* [Memory] */ } }
     this.ensure(baby);
     const at = (this.day() + r.int(2, 6)) * MINUTES_PER_DAY + r.range(15, 16.5) * 60;
     this.schedule({ at, kind: "geburt", ids: [baby.info.id, m.info.id, f.info.id] });

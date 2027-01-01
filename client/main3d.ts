@@ -1,4 +1,5 @@
 // TheCity 3D client entry: WebSocket + state (same protocol as the 2D client), input, main loop.
+import { fpsLimit } from "./three/quality.ts"; // [Sparen]
 import { REAL_SECONDS_PER_VILLAGE_MINUTE, WS_PATH, type AgentInfo, type AgentState, type ClientMsg, type Season, type ServerMsg } from "../shared/protocol.ts";
 import { S, type AgentView } from "./state.ts";
 import { World3D } from "./three/scene.ts";
@@ -216,7 +217,7 @@ function handle(m: ServerMsg) {
       break;
     }
     case "cart": transportFx.addCart(m.cart); break; // [Transport]
-    case "heart": transportFx.addHeart(S.buildingById.get(m.building)); break; // [Transport]
+    case "heart": transportFx.addHeart(S.buildingById.get(m.building), !!m.secret); break; // [Transport] [Romance]
     case "building": { // [Wohnen] stufe / capacity / construction progress of one building changed: rebuild only it
       const old = S.buildingById.get(m.building.id);
       if (old) {
@@ -323,7 +324,15 @@ window.addEventListener("keyup", (e: KeyboardEvent) => keys.delete(e.key.toLower
 // ---------------------------------------------------------------- loop
 let lastFrame = performance.now();
 let lastUi = 0, lastHover = 0;
+// [Sparen] frame-rate limit; after 20 s without input at most 30 frames/s
+let lastInput = performance.now();
+for (const ev of ["pointerdown", "pointermove", "wheel", "keydown"]) window.addEventListener(ev, () => { lastInput = performance.now(); }, { passive: true });
 function frame(now: number) {
+  {
+    let lim = fpsLimit;
+    if (now - lastInput > 20000 && keys.size === 0) lim = lim ? Math.min(lim, 30) : 30;
+    if (lim && now - lastFrame < 1000 / lim - 1.5) { requestAnimationFrame(frame); return; }
+  }
   const dt = Math.min(0.1, (now - lastFrame) / 1000);
   lastFrame = now;
 

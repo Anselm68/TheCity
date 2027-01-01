@@ -1,0 +1,152 @@
+namespace cityrender.fx.weather
+
+// Tests for the weather module: deterministic weather state, fx section parsing, chimney
+// placement, fog-of-war mesh and program sources.
+
+priv fn small_world() -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+    let terrain: Vec<u8> = Vec.filled(24 * 20, 0)
+    // a pond and a field
+    for y in 2..6 {
+        for x in 2..7 {
+            terrain[y * 24 + x] = cityrender.world.T_WATER
+        }
+    }
+    for y in 12..16 {
+        for x in 2..8 {
+            terrain[y * 24 + x] = cityrender.world.T_FIELD
+        }
+    }
+    let elev: Vec<f32> = Vec.filled(24 * 20, 0.3)
+    let b: Vec<f32> = Vec.filled(20, 0.0)
+    b[0] = 10.0
+    b[1] = 8.0
+    b[2] = 2.0
+    b[3] = 2.0
+    b[4] = 10.0
+    b[5] = 10.0
+    b[7] = 1234.0
+    b[8] = 1.0
+    b[9] = 1.0
+    b[15] = -1.0
+    (terrain, elev, b)
+}
+
+test "weather state is bounded and deterministic" {
+    let fx: Vec<f32> = Vec.filled(64, 0.0)
+    for s in 0..4 {
+        for d in 0..40 {
+            let a = state(420.0 + d.to_f32() * 20.0, s.to_u32(), 100.0, d.to_f32() * 9.0 + 1.0, 0.0, fx)
+            let b = state(420.0 + d.to_f32() * 20.0, s.to_u32(), 100.0, d.to_f32() * 9.0 + 1.0, 0.0, fx)
+            assert a.rain == b.rain && a.snow == b.snow && a.cover == b.cover
+            assert a.rain >= 0.0 && a.rain <= 1.0
+            assert a.snow >= 0.0 && a.snow <= 1.0
+            assert a.cover >= 0.0 && a.cover <= 1.0
+            assert a.mist >= 0.0 && a.mist <= 1.0
+            assert a.moon_phase >= 0.0 && a.moon_phase < 1.0
+            // rain only outside winter, snow only in winter
+            if s == 3 { assert a.rain == 0.0 } else { assert a.snow == 0.0 }
+        }
+    }
+}
+
+test "fx section drives the storm and forced precipitation" {
+    let fx: Vec<f32> = Vec.filled(4096, 0.0)
+    fx[22] = 4000.0
+    fx[23] = 8.0
+    fx[4000] = 1.0
+    fx[4001] = 1.0
+    fx[4002] = 120.0
+    fx[4005] = -1.0
+    let w = state(720.0, 1, 10.0, 1.0, 0.0, fx)
+    assert w.storm == 1.0
+    assert w.rain == 1.0
+    assert w.wet == 1.0
+    assert w.overcast == 1.0
+    assert w.day == 120.0
+    fx[4000] = 0.0
+    fx[4001] = 0.0
+    fx[4005] = 0.5
+    let s = state(720.0, 3, 10.0, 1.0, 0.0, fx)
+    assert s.snow == 0.5 && s.rain == 0.0
+}
+
+test "lightning only in storms and decays" {
+    let any = false
+    for i in 0..4000 {
+        let t = i.to_f32() * 0.05
+        assert lightning(t, 0.0) == 0.0
+        let f = lightning(t, 1.0)
+        assert f >= 0.0 && f < 3.0
+        if f > 0.5 { any = true }
+    }
+    assert any
+}
+
+test "wind packing round-trips" {
+    let p = pack2(1.25, -0.5)
+    let a = (p / 1000.0).floor()
+    let b = p - a * 1000.0
+    assert cityrender.absf(a / 100.0 - 4.0 - 1.25) < 0.011
+    assert cityrender.absf(b / 100.0 - 4.0 + 0.5) < 0.011
+}
+
+test "chimney sits above the house roof inside its footprint" {
+    let (terrain, elev, b) = small_world()
+    let g = cityrender.world.build_ground(terrain, elev, 24, 20, b)
+    let ch = chimneys(b, g)
+    assert ch.len() == 3
+    assert ch[0] > 9.8 && ch[0] < 12.2
+    assert ch[2] > 7.8 && ch[2] < 10.2
+    assert ch[1] > g.height(11.0, 9.0) + 1.0
+}
+
+test "build emits quad, particles, smoke, mist and fog-of-war records" {
+    let (terrain, elev, b) = small_world()
+    let g = cityrender.world.build_ground(terrain, elev, 24, 20, b)
+    // unexplored strip on the right
+    let props: Vec<f32> = [0.0, 3.0, 3.0, 0.5]
+    for y in 0..20 {
+        for x in 18..24 {
+            props.push(KNOWN_KIND.to_f32())
+            props.push(x.to_f32())
+            props.push(y.to_f32())
+            props.push(0.0)
+        }
+    }
+    let out: Vec<f32> = []
+    build(terrain, props, b, g, mut out)
+    assert out[0] == 1.0 && out[1] == M_QUAD.to_f32()
+    // walk the records
+    let i: u64 = 0
+    let seen_smoke = false
+    let seen_mist = false
+    let fow_tris: u64 = 0
+    while i < out.len() {
+        let id = out[i + 1].to_u32()
+        if out[i] == 1.0 {
+            let vc = out[i + 2].to_u64()
+            let ic = out[i + 3].to_u64()
+            if id == M_FOW { fow_tris = ic / 3 }
+            i += 4 + vc * cityrender.mesh.STRIDE + ic
+        } else {
+            let n = out[i + 2].to_u64()
+            if id == M_SMOKE { seen_smoke = n == PUFFS }
+            if id == M_MIST { seen_mist = n > 0 }
+            i += 4 + n * 16
+        }
+    }
+    assert seen_smoke
+    assert seen_mist
+    assert fow_tris > 100
+}
+
+test "every weather program has both stages" {
+    for id in 120..129 {
+        let vs = cityrender.registry.program_src(id.to_u32(), 0)
+        let fs = cityrender.registry.program_src(id.to_u32(), 1)
+        assert vs.len() > 200
+        assert fs.len() > 200
+        assert vs.contains("void main()")
+        assert fs.contains("out vec4 o;")
+    }
+}

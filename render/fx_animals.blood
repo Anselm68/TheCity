@@ -1,0 +1,914 @@
+// Animals: chickens, sheep, cows, pigs, geese, ducks, cats, horses, dogs, birds and jumping fish.
+// Every species is one small mesh drawn instanced with the nature program (P_NATURE); the gait
+// (legs, head, tail, wings) AND the wandering itself run in the vertex shader as a pure function of
+// time (ANIMAL_VS), so the herds cost nothing per frame. Only the dogs (following their owners, from
+// the fx section packed by client/blood/fx_animals.ts) and the bird flocks crossing the valley at
+// dawn / dusk are dynamic instances.
+//
+// Vertex aux: a0 = 20 + part (0 body, 1..4 legs FL FR BL BR, 5 head/neck, 6 tail, 7/8 wings L/R,
+//             9 splash ring), a1 = floor((pivotZ + 1) * 500) + pivotY (pivotY < 1).
+// Instance: i0 = (x, y, z, yaw)  i1 = (scale, seed, variation, species)
+//           i2 = (radius, period, mode, steps/s) for wanderers; dynamic: (gait, head, mode, steps/s)
+//           i3 = (tint rgb, graze head pitch)
+//   modes: 0 wander on land, 1 dynamic walker, 2 circling bird, 3 jumping fish, 4 swimming, 5 flying (dynamic)
+// fx section (k = 12: fx[24] = offset, fx[25] = floats): per dog 8 floats
+//   owner [x, y, z, heading (rad), moving 0/1, inside 0/1, colour 0xRRGGBB, valid 0/1]
+namespace cityrender.fx.animals
+
+pub const A_CHICKEN: u32 = 0
+pub const A_SHEEP: u32 = 1
+pub const A_COW: u32 = 2
+pub const A_PIG: u32 = 3
+pub const A_GOOSE: u32 = 4
+pub const A_DUCK: u32 = 5
+pub const A_CAT: u32 = 6
+pub const A_HORSE: u32 = 7
+pub const A_DOG: u32 = 8
+pub const A_BIRD: u32 = 9
+pub const A_FISH: u32 = 10
+pub const SPECIES: u32 = 11
+
+/// meshes 280..290 (= species), dynamic instance buffers: dogs 288, flock birds 292; fences 291
+pub const M_ANIMAL0: u32 = 280
+pub const M_FENCE: u32 = 291
+pub const B_FLOCK: u32 = 292
+pub const FX_SLOT: u64 = 12
+pub const DOG_STRIDE: u64 = 8
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+
+// ---------------------------------------------------------------- geometry kit
+priv fn part(mut m: cityrender.mesh.Mesh, code: u32, py: f32, pz: f32) {
+    m.aux(20.0 + code.to_f32(), ((pz + 1.0) * 500.0).floor() + cityrender.clampf(py, 0.0, 0.999))
+}
+
+/// Ellipsoid centred at `ctr` with radii r, pitched about X (positive = nose down).
+priv fn ell(mut m: cityrender.mesh.Mesh, ctr: cityrender.V3, r: cityrender.V3, pitch: f32, rings0: u64, segs0: u64, col: cityrender.V3) {
+    // smoother silhouettes for the larger parts (bodies, heads); tiny parts keep their count
+    let big = r.x + r.y + r.z > 0.06
+    let rings = if big { rings0 * 2 } else { rings0 }
+    let segs = if big { segs0 * 2 } else { segs0 }
+    let base = m.vcount().to_u32()
+    let cp = std.f32.cos(pitch)
+    let sp = std.f32.sin(pitch)
+    for j in 0..(rings + 1) {
+        let phi = j.to_f32() / rings.to_f32() * cityrender.PI
+        let sy = std.f32.cos(phi)
+        let sr = std.f32.sin(phi)
+        for s in 0..(segs + 1) {
+            let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+            let dx = std.f32.cos(a) * sr
+            let dz = std.f32.sin(a) * sr
+            let d = v(dx * r.x, sy * r.y, dz * r.z)
+            let nn = v(dx / r.x, sy / r.y, dz / r.z).norm()
+            // rotate about X: y' = y cos - z sin, z' = y sin + z cos (nose down for positive pitch)
+            let dr = v(d.x, d.y * cp - d.z * sp, d.y * sp + d.z * cp)
+            let nr = v(nn.x, nn.y * cp - nn.z * sp, nn.y * sp + nn.z * cp)
+            let k = 0.8 + 0.2 * cityrender.maxf(0.0, nr.y)
+            m.raw(ctr.add(dr), nr, col.scale(k))
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for j in 0..rings {
+        for s in 0..segs {
+            let a = base + j.to_u32() * row + s.to_u32()
+            let b = a + row
+            m.tri(a, b, a + 1)
+            m.tri(a + 1, b, b + 1)
+        }
+    }
+}
+
+/// Four legs (codes 1..4) with hooves / paws.
+priv fn legs(mut m: cityrender.mesh.Mesh, xs: f32, zf: f32, zb: f32, h: f32, r: f32, col: cityrender.V3, hoof: cityrender.V3) {
+    let xx: [f32; 4] = [-xs, xs, -xs, xs]
+    let zz: [f32; 4] = [zf, zf, zb, zb]
+    for k in 0..4 {
+        part(mut m, (k + 1).to_u32(), h, zz[k])
+        cityrender.nature.limb(mut m, v(xx[k], h * 0.1, zz[k]), v(xx[k], h + r, zz[k]), r * 0.85, r, 6, col)
+        cityrender.nature.limb(mut m, v(xx[k], -0.005, zz[k]), v(xx[k], h * 0.12, zz[k]), r * 1.05, r * 0.95, 6, hoof)
+    }
+}
+
+priv fn cone(mut m: cityrender.mesh.Mesh, a: cityrender.V3, b: cityrender.V3, r: f32, col: cityrender.V3) {
+    cityrender.nature.limb(mut m, a, b, r, 0.0005, 5, col)
+}
+
+/// forward = +Z, feet on y = 0, sizes in tiles (a villager is ~0.7 tall)
+pub fn chicken() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = c(0xffffff)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.075, 0.0), v(0.042, 0.04, 0.055), 0.15, 5, 8, w)
+    ell(mut m, v(0.0, 0.095, -0.05), v(0.018, 0.032, 0.014), -0.5, 3, 6, w.scale(0.92))
+    ell(mut m, v(0.035, 0.08, -0.005), v(0.012, 0.025, 0.04), 0.2, 3, 6, w.scale(0.9))
+    ell(mut m, v(-0.035, 0.08, -0.005), v(0.012, 0.025, 0.04), 0.2, 3, 6, w.scale(0.9))
+    part(mut m, 5, 0.09, 0.03)
+    ell(mut m, v(0.0, 0.118, 0.042), v(0.021, 0.024, 0.022), 0.0, 4, 7, w)
+    ell(mut m, v(0.0, 0.143, 0.044), v(0.005, 0.012, 0.013), 0.0, 3, 5, c(0xd02a20))
+    ell(mut m, v(0.0, 0.1, 0.056), v(0.005, 0.009, 0.006), 0.0, 2, 4, c(0xd02a20))
+    cone(mut m, v(0.0, 0.115, 0.058), v(0.0, 0.11, 0.08), 0.007, c(0xe8a030))
+    ell(mut m, v(0.017, 0.123, 0.052), v(0.004, 0.004, 0.004), 0.0, 2, 4, c(0x101010))
+    ell(mut m, v(-0.017, 0.123, 0.052), v(0.004, 0.004, 0.004), 0.0, 2, 4, c(0x101010))
+    part(mut m, 1, 0.045, 0.0)
+    cityrender.nature.limb(mut m, v(-0.015, 0.0, 0.0), v(-0.015, 0.045, 0.0), 0.004, 0.005, 4, c(0xe8a030))
+    part(mut m, 2, 0.045, 0.0)
+    cityrender.nature.limb(mut m, v(0.015, 0.0, 0.0), v(0.015, 0.045, 0.0), 0.004, 0.005, 4, c(0xe8a030))
+    m
+}
+
+pub fn sheep() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let wool = c(0xffffff)
+    let face = c(0x4a3e38)
+    part(mut m, 0, 0.0, 0.0)
+    cityrender.nature.lump(mut m, v(0.0, 0.17, 0.0), v(0.095, 0.085, 0.14), 9, 16, 0.12, 21, v(0.0, 0.17, 0.0), 0.05, 0.25, wool)
+    cityrender.nature.lump(mut m, v(0.0, 0.2, 0.05), v(0.075, 0.065, 0.08), 7, 12, 0.15, 22, v(0.0, 0.17, 0.0), 0.05, 0.25, wool)
+    part(mut m, 6, 0.17, -0.13)
+    ell(mut m, v(0.0, 0.17, -0.145), v(0.025, 0.03, 0.02), 0.0, 3, 5, wool.scale(0.95))
+    part(mut m, 5, 0.19, 0.12)
+    ell(mut m, v(0.0, 0.2, 0.17), v(0.035, 0.04, 0.055), 0.45, 4, 7, face)
+    cityrender.nature.lump(mut m, v(0.0, 0.235, 0.14), v(0.04, 0.025, 0.035), 3, 6, 0.15, 23, v(0.0, 0.2, 0.14), 0.0, 0.3, wool)
+    ell(mut m, v(0.042, 0.215, 0.145), v(0.025, 0.008, 0.012), 0.0, 2, 5, face)
+    ell(mut m, v(-0.042, 0.215, 0.145), v(0.025, 0.008, 0.012), 0.0, 2, 5, face)
+    ell(mut m, v(0.022, 0.215, 0.195), v(0.006, 0.006, 0.006), 0.0, 2, 4, c(0x101010))
+    ell(mut m, v(-0.022, 0.215, 0.195), v(0.006, 0.006, 0.006), 0.0, 2, 4, c(0x101010))
+    legs(mut m, 0.05, 0.08, -0.08, 0.1, 0.014, face, c(0x2a2420))
+    m
+}
+
+pub fn cow() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = c(0xffffff)
+    let pale = c(0xf4f0e6)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.29, 0.0), v(0.11, 0.105, 0.21), 0.0, 6, 10, w)
+    ell(mut m, v(0.0, 0.31, -0.13), v(0.1, 0.095, 0.1), 0.0, 4, 8, w)
+    ell(mut m, v(0.0, 0.2, -0.06), v(0.045, 0.03, 0.05), 0.0, 3, 6, c(0xf0b8a8))
+    // a couple of pale patches (unaffected by the per-cow tint)
+    ell(mut m, v(0.07, 0.31, 0.06), v(0.045, 0.06, 0.07), 0.0, 3, 6, pale)
+    ell(mut m, v(-0.06, 0.33, -0.08), v(0.055, 0.06, 0.06), 0.0, 3, 6, pale)
+    part(mut m, 6, 0.33, -0.21)
+    cityrender.nature.limb(mut m, v(0.0, 0.33, -0.21), v(0.0, 0.15, -0.25), 0.008, 0.006, 4, w)
+    ell(mut m, v(0.0, 0.14, -0.25), v(0.015, 0.025, 0.015), 0.0, 2, 5, c(0x3a2a20))
+    part(mut m, 5, 0.32, 0.2)
+    ell(mut m, v(0.0, 0.32, 0.27), v(0.058, 0.062, 0.09), 0.55, 5, 8, w)
+    ell(mut m, v(0.0, 0.26, 0.335), v(0.045, 0.035, 0.035), 0.4, 3, 6, c(0xe8c0b0))
+    ell(mut m, v(0.072, 0.35, 0.25), v(0.035, 0.012, 0.02), 0.0, 2, 5, w)
+    ell(mut m, v(-0.072, 0.35, 0.25), v(0.035, 0.012, 0.02), 0.0, 2, 5, w)
+    cone(mut m, v(0.035, 0.365, 0.255), v(0.07, 0.41, 0.25), 0.012, c(0xe8dcc0))
+    cone(mut m, v(-0.035, 0.365, 0.255), v(-0.07, 0.41, 0.25), 0.012, c(0xe8dcc0))
+    ell(mut m, v(0.04, 0.33, 0.31), v(0.008, 0.008, 0.008), 0.0, 2, 4, c(0x101010))
+    ell(mut m, v(-0.04, 0.33, 0.31), v(0.008, 0.008, 0.008), 0.0, 2, 4, c(0x101010))
+    legs(mut m, 0.065, 0.14, -0.14, 0.19, 0.026, w, c(0x2a2420))
+    m
+}
+
+pub fn pig() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let p = c(0xffffff)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.13, 0.0), v(0.07, 0.066, 0.12), 0.0, 5, 9, p)
+    part(mut m, 6, 0.15, -0.12)
+    ell(mut m, v(0.0, 0.16, -0.125), v(0.008, 0.012, 0.008), 0.0, 2, 4, p)
+    part(mut m, 5, 0.13, 0.1)
+    ell(mut m, v(0.0, 0.135, 0.125), v(0.052, 0.05, 0.05), 0.2, 4, 8, p)
+    cityrender.nature.limb(mut m, v(0.0, 0.125, 0.16), v(0.0, 0.12, 0.19), 0.024, 0.026, 7, p.scale(0.92))
+    ell(mut m, v(0.01, 0.12, 0.191), v(0.005, 0.006, 0.002), 0.0, 2, 4, c(0x5a3030))
+    ell(mut m, v(-0.01, 0.12, 0.191), v(0.005, 0.006, 0.002), 0.0, 2, 4, c(0x5a3030))
+    cone(mut m, v(0.03, 0.17, 0.115), v(0.04, 0.2, 0.135), 0.016, p)
+    cone(mut m, v(-0.03, 0.17, 0.115), v(-0.04, 0.2, 0.135), 0.016, p)
+    ell(mut m, v(0.024, 0.15, 0.162), v(0.005, 0.005, 0.005), 0.0, 2, 4, c(0x101010))
+    ell(mut m, v(-0.024, 0.15, 0.162), v(0.005, 0.005, 0.005), 0.0, 2, 4, c(0x101010))
+    legs(mut m, 0.04, 0.06, -0.06, 0.07, 0.016, p, c(0x5a3a30))
+    m
+}
+
+pub fn goose() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = c(0xffffff)
+    let o = c(0xe8902a)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.09, 0.0), v(0.042, 0.04, 0.066), 0.1, 5, 8, w)
+    ell(mut m, v(0.0, 0.1, -0.06), v(0.02, 0.018, 0.03), -0.5, 3, 5, w.scale(0.93))
+    part(mut m, 5, 0.09, 0.04)
+    cityrender.nature.limb(mut m, v(0.0, 0.095, 0.045), v(0.0, 0.17, 0.065), 0.014, 0.011, 6, w)
+    ell(mut m, v(0.0, 0.178, 0.072), v(0.018, 0.019, 0.025), 0.0, 4, 6, w)
+    cone(mut m, v(0.0, 0.175, 0.092), v(0.0, 0.168, 0.12), 0.008, o)
+    ell(mut m, v(0.014, 0.183, 0.08), v(0.003, 0.003, 0.003), 0.0, 2, 4, c(0x101010))
+    ell(mut m, v(-0.014, 0.183, 0.08), v(0.003, 0.003, 0.003), 0.0, 2, 4, c(0x101010))
+    part(mut m, 1, 0.055, 0.0)
+    cityrender.nature.limb(mut m, v(-0.018, 0.0, 0.0), v(-0.018, 0.055, 0.0), 0.004, 0.005, 4, o)
+    part(mut m, 2, 0.055, 0.0)
+    cityrender.nature.limb(mut m, v(0.018, 0.0, 0.0), v(0.018, 0.055, 0.0), 0.004, 0.005, 4, o)
+    m
+}
+
+pub fn duck() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.025, 0.0), v(0.036, 0.028, 0.06), 0.05, 5, 8, c(0x9a8468))
+    ell(mut m, v(0.0, 0.035, -0.05), v(0.018, 0.016, 0.025), -0.5, 3, 5, c(0x5a4a3a))
+    ell(mut m, v(0.03, 0.035, 0.0), v(0.01, 0.018, 0.04), 0.0, 3, 5, c(0x6a6a72))
+    ell(mut m, v(-0.03, 0.035, 0.0), v(0.01, 0.018, 0.04), 0.0, 3, 5, c(0x6a6a72))
+    part(mut m, 5, 0.04, 0.035)
+    ell(mut m, v(0.0, 0.06, 0.045), v(0.016, 0.02, 0.016), 0.0, 3, 6, c(0xf0f0e8))
+    ell(mut m, v(0.0, 0.085, 0.05), v(0.019, 0.019, 0.023), 0.0, 4, 6, c(0x2a6a3a))
+    cone(mut m, v(0.0, 0.082, 0.068), v(0.0, 0.078, 0.092), 0.009, c(0xe0b030))
+    m
+}
+
+pub fn cat() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = c(0xffffff)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.085, -0.01), v(0.036, 0.042, 0.055), -0.25, 5, 8, w)
+    part(mut m, 6, 0.06, -0.05)
+    cityrender.nature.limb(mut m, v(0.0, 0.06, -0.05), v(0.05, 0.015, -0.03), 0.008, 0.007, 4, w)
+    cityrender.nature.limb(mut m, v(0.05, 0.015, -0.03), v(0.07, 0.03, 0.03), 0.007, 0.006, 4, w)
+    part(mut m, 5, 0.12, 0.02)
+    ell(mut m, v(0.0, 0.14, 0.03), v(0.03, 0.028, 0.028), 0.0, 4, 7, w)
+    cone(mut m, v(-0.017, 0.155, 0.03), v(-0.02, 0.18, 0.03), 0.011, w)
+    cone(mut m, v(0.017, 0.155, 0.03), v(0.02, 0.18, 0.03), 0.011, w)
+    ell(mut m, v(0.0, 0.132, 0.056), v(0.012, 0.009, 0.006), 0.0, 2, 5, w.scale(0.95))
+    ell(mut m, v(-0.012, 0.145, 0.054), v(0.005, 0.006, 0.003), 0.0, 2, 4, c(0x8ac040))
+    ell(mut m, v(0.012, 0.145, 0.054), v(0.005, 0.006, 0.003), 0.0, 2, 4, c(0x8ac040))
+    legs(mut m, 0.02, 0.03, -0.035, 0.05, 0.009, w, w)
+    m
+}
+
+pub fn horse() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = c(0xffffff)
+    let mane = c(0x3a2a20)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.42, 0.0), v(0.115, 0.12, 0.25), 0.0, 6, 10, w)
+    part(mut m, 6, 0.44, -0.24)
+    cityrender.nature.limb(mut m, v(0.0, 0.45, -0.24), v(0.0, 0.25, -0.33), 0.03, 0.018, 5, mane)
+    part(mut m, 5, 0.48, 0.18)
+    ell(mut m, v(0.0, 0.56, 0.22), v(0.065, 0.15, 0.07), -0.65, 5, 8, w)
+    ell(mut m, v(0.0, 0.66, 0.33), v(0.05, 0.055, 0.12), 0.55, 5, 8, w)
+    ell(mut m, v(0.0, 0.6, 0.41), v(0.04, 0.04, 0.04), 0.0, 3, 6, c(0xd8c8b8))
+    ell(mut m, v(0.0, 0.61, 0.19), v(0.018, 0.14, 0.05), -0.7, 3, 5, mane)
+    cone(mut m, v(-0.03, 0.72, 0.27), v(-0.035, 0.77, 0.26), 0.015, w)
+    cone(mut m, v(0.03, 0.72, 0.27), v(0.035, 0.77, 0.26), 0.015, w)
+    ell(mut m, v(0.045, 0.67, 0.36), v(0.01, 0.01, 0.01), 0.0, 2, 4, c(0x101010))
+    ell(mut m, v(-0.045, 0.67, 0.36), v(0.01, 0.01, 0.01), 0.0, 2, 4, c(0x101010))
+    legs(mut m, 0.07, 0.17, -0.17, 0.31, 0.03, w, c(0x2a2420))
+    m
+}
+
+pub fn dog() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = c(0xffffff)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.13, 0.0), v(0.042, 0.045, 0.1), 0.0, 5, 8, w)
+    ell(mut m, v(0.0, 0.135, 0.07), v(0.045, 0.05, 0.05), 0.0, 4, 7, w)
+    part(mut m, 6, 0.16, -0.09)
+    cityrender.nature.limb(mut m, v(0.0, 0.15, -0.09), v(0.0, 0.22, -0.15), 0.01, 0.006, 4, w)
+    part(mut m, 5, 0.16, 0.08)
+    ell(mut m, v(0.0, 0.2, 0.11), v(0.042, 0.042, 0.045), 0.0, 4, 7, w)
+    ell(mut m, v(0.0, 0.185, 0.16), v(0.022, 0.02, 0.03), 0.0, 3, 6, w)
+    ell(mut m, v(0.0, 0.192, 0.19), v(0.01, 0.009, 0.007), 0.0, 2, 4, c(0x1a1414))
+    ell(mut m, v(-0.035, 0.215, 0.1), v(0.012, 0.03, 0.02), 0.4, 3, 5, c(0x6a5040))
+    ell(mut m, v(0.035, 0.215, 0.1), v(0.012, 0.03, 0.02), -0.4, 3, 5, c(0x6a5040))
+    ell(mut m, v(0.018, 0.21, 0.145), v(0.005, 0.005, 0.005), 0.0, 2, 4, c(0x101010))
+    ell(mut m, v(-0.018, 0.21, 0.145), v(0.005, 0.005, 0.005), 0.0, 2, 4, c(0x101010))
+    legs(mut m, 0.028, 0.065, -0.06, 0.09, 0.012, w, w)
+    m
+}
+
+pub fn bird() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let col = c(0x2a2622)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.0, 0.0), v(0.014, 0.013, 0.036), 0.0, 3, 6, col)
+    for side in 0..2 {
+        let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+        part(mut m, 7 + side.to_u32(), 0.0, 0.0)
+        let up = v(0.0, 1.0, 0.0)
+        let a = m.raw(v(0.0, 0.0, 0.03), up, col)
+        let b = m.raw(v(s * 0.16, 0.0, -0.025), up, col.scale(1.2))
+        let d = m.raw(v(0.0, 0.0, -0.03), up, col)
+        if side == 0 { m.tri(a, b, d) } else { m.tri(a, d, b) }
+    }
+    m
+}
+
+pub fn fish() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let silver = c(0xb8c4c8)
+    part(mut m, 0, 0.0, 0.0)
+    ell(mut m, v(0.0, 0.0, 0.0), v(0.018, 0.03, 0.085), 0.0, 4, 7, silver)
+    ell(mut m, v(0.0, 0.015, 0.0), v(0.01, 0.018, 0.07), 0.0, 3, 5, c(0x4a5a5a))
+    part(mut m, 6, 0.0, -0.07)
+    let up = v(1.0, 0.0, 0.0)
+    let a = m.raw(v(0.0, 0.0, -0.07), up, silver)
+    let b = m.raw(v(0.0, 0.04, -0.12), up, silver.scale(0.9))
+    let d = m.raw(v(0.0, -0.04, -0.12), up, silver.scale(0.9))
+    m.tri(a, b, d)
+    // splash ring on the water (part 9): flat annulus
+    part(mut m, 9, 0.0, 0.0)
+    let base = m.vcount().to_u32()
+    let segs: u64 = 16
+    for s in 0..(segs + 1) {
+        let ang = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        m.raw(v(ca * 0.07, 0.0, sa * 0.07), v(0.0, 1.0, 0.0), c(0xe8f0f4))
+        m.raw(v(ca * 0.085, 0.0, sa * 0.085), v(0.0, 1.0, 0.0), c(0xe8f0f4))
+    }
+    for s in 0..segs {
+        let i = base + (s * 2).to_u32()
+        m.tri(i, i + 1, i + 3)
+        m.tri(i, i + 3, i + 2)
+    }
+    m
+}
+
+pub fn mesh_for(sp: u32) -> cityrender.mesh.Mesh {
+    if sp == A_CHICKEN { chicken() }
+    else if sp == A_SHEEP { sheep() }
+    else if sp == A_COW { cow() }
+    else if sp == A_PIG { pig() }
+    else if sp == A_GOOSE { goose() }
+    else if sp == A_DUCK { duck() }
+    else if sp == A_CAT { cat() }
+    else if sp == A_HORSE { horse() }
+    else if sp == A_DOG { dog() }
+    else if sp == A_BIRD { bird() }
+    else { fish() }
+}
+
+// ---------------------------------------------------------------- placement
+priv fn put(mut o: Vec<f32>, x: f32, y: f32, z: f32, yaw: f32, sc: f32, seed: f32, var: f32, sp: u32, radius: f32, period: f32, mode: f32, rate: f32, tint: u32, graze: f32) {
+    let t = cityrender.rgb(tint)
+    o.push(x)
+    o.push(y)
+    o.push(z)
+    o.push(yaw)
+    o.push(sc)
+    o.push(seed)
+    o.push(var)
+    o.push(sp.to_f32())
+    o.push(radius)
+    o.push(period)
+    o.push(mode)
+    o.push(rate)
+    o.push(t.x)
+    o.push(t.y)
+    o.push(t.z)
+    o.push(graze)
+}
+
+priv fn tat(terrain: [u8], w: u64, h: u64, x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { return 255 }
+    terrain[y.to_u64() * w + x.to_u64()]
+}
+
+priv fn green(t: u8) -> bool { t == cityrender.world.T_GRASS || t == cityrender.world.T_MEADOW }
+
+/// A rail fence around a square pen (posts + two rails), appended to `m` (wood material).
+priv fn fence(mut m: cityrender.mesh.Mesh, g: cityrender.world.Ground, cx: f32, cz: f32, half: f32) {
+    let wood = c(0x7a5a3a)
+    m.aux(0.0, 0.0)
+    let n: u64 = 6
+    for side in 0..4 {
+        for i in 0..n {
+            let t0 = i.to_f32() / n.to_f32() * 2.0 - 1.0
+            let t1 = (i + 1).to_f32() / n.to_f32() * 2.0 - 1.0
+            let (x0, z0, x1, z1) = if side == 0 { (cx + t0 * half, cz - half, cx + t1 * half, cz - half) }
+                else if side == 1 { (cx + half, cz + t0 * half, cx + half, cz + t1 * half) }
+                else if side == 2 { (cx - t0 * half, cz + half, cx - t1 * half, cz + half) }
+                else { (cx - half, cz - t0 * half, cx - half, cz - t1 * half) }
+            // leave a gate gap in the middle of the south side
+            if side == 2 && (i == 2 || i == 3) { continue }
+            let y0 = g.height(x0, z0)
+            let y1 = g.height(x1, z1)
+            cityrender.nature.limb(mut m, v(x0, y0 - 0.05, z0), v(x0, y0 + 0.2, z0), 0.016, 0.014, 5, wood)
+            cityrender.nature.limb(mut m, v(x0, y0 + 0.08, z0), v(x1, y1 + 0.08, z1), 0.008, 0.008, 4, wood.scale(1.1))
+            cityrender.nature.limb(mut m, v(x0, y0 + 0.16, z0), v(x1, y1 + 0.16, z1), 0.008, 0.008, 4, wood.scale(1.1))
+            if i + 1 == n || (side == 2 && i == 1) {
+                cityrender.nature.limb(mut m, v(x1, y1 - 0.05, z1), v(x1, y1 + 0.2, z1), 0.016, 0.014, 5, wood)
+            }
+        }
+    }
+}
+
+/// Nearest free n x n green block within `rmax` of (fx, fz), at least `keep` tiles from the village
+/// square (px, pz). Returns (found, centre x, centre z).
+priv fn find_pen(terrain: [u8], occ: [u8], w: u64, h: u64, fx: f32, fz: f32, px: f32, pz: f32, rmax: f32, n: i64, keep: f32) -> (bool, f32, f32) {
+    let best: f32 = 1000000.0
+    let bx: f32 = 0.0
+    let bz: f32 = 0.0
+    let x0 = cityrender.maxf(fx - rmax, 0.0).to_i64()
+    let z0 = cityrender.maxf(fz - rmax, 0.0).to_i64()
+    let x1 = std.num.min((fx + rmax).to_i64(), w.to_i64() - n)
+    let z1 = std.num.min((fz + rmax).to_i64(), h.to_i64() - n)
+    let half = n.to_f32() * 0.5
+    for y in z0..(z1 + 1) {
+        for x in x0..(x1 + 1) {
+            let cx = x.to_f32() + half
+            let cz = y.to_f32() + half
+            let d2 = (cx - fx) * (cx - fx) + (cz - fz) * (cz - fz)
+            if d2 >= best || d2 > rmax * rmax { continue }
+            if (cx - px) * (cx - px) + (cz - pz) * (cz - pz) < keep * keep { continue }
+            let bad: i64 = 0
+            for yy in y..(y + n) {
+                for xx in x..(x + n) {
+                    if !green(tat(terrain, w, h, xx, yy)) { bad += 3 }
+                    else if occ[yy.to_u64() * w + xx.to_u64()] != 0 { bad += 1 }
+                }
+            }
+            if bad > n - 1 { continue }
+            best = d2
+            bx = cx
+            bz = cz
+        }
+    }
+    (best < 1000000.0, bx, bz)
+}
+
+/// First green (or sandy) tile in the rings 1..3 around a building that is not under a building.
+priv fn find_yard(terrain: [u8], bocc: [u8], w: u64, h: u64, bx: f32, by: f32, bw: f32, bh: f32) -> (bool, f32, f32) {
+    for d in 1..4 {
+        let x0 = bx.to_i64() - d.to_i64()
+        let y0 = by.to_i64() - d.to_i64()
+        let x1 = bx.to_i64() + bw.to_i64() - 1 + d.to_i64()
+        let y1 = by.to_i64() + bh.to_i64() - 1 + d.to_i64()
+        for y in y0..(y1 + 1) {
+            for x in x0..(x1 + 1) {
+                if !(x == x0 || x == x1 || y == y0 || y == y1) { continue }
+                let t = tat(terrain, w, h, x, y)
+                if !(green(t) || t == cityrender.world.T_SAND) { continue }
+                if bocc[y.to_u64() * w + x.to_u64()] != 0 { continue }
+                return (true, x.to_f32() + 0.5, y.to_f32() + 0.5)
+            }
+        }
+    }
+    (false, 0.0, 0.0)
+}
+
+/// Grazing herd in a pen (fence half size `half`) at (cx, cz): sheep, cows with a calf, or horses with sheep (by farm).
+priv fn herd(mut lists: Vec<Vec<f32>>, g: cityrender.world.Ground, mut r: cityrender.nature.Rng, farm_i: u64, cx: f32, cz: f32, half: f32) {
+    let kind = farm_i % 3
+    let small = half < 1.2
+    let n: u64 = if small { 3 } else if kind == 0 { 6 } else { 4 }
+    // spawn spread + wander radius + half body length stay inside the fence
+    // each animal keeps its own corner of the pen so the herd does not pile up
+    let spread: f32 = if small { 0.3 } else { 0.55 }
+    let roam = cityrender.maxf(half - spread - 0.45, 0.12)
+    let a0 = r.next() * cityrender.TAU
+    for k in 0..n {
+        let ang = a0 + k.to_f32() / n.to_f32() * cityrender.TAU
+        let ax = cx + std.f32.cos(ang) * spread
+        let az = cz + std.f32.sin(ang) * spread
+        let ay = g.height(ax, az)
+        let yaw = r.next() * cityrender.TAU
+        let sheep = kind == 0 || (kind == 2 && k >= 2)
+        if sheep {
+            let pick = r.next()
+            let tint: u32 = if pick < 0.15 { 0x4a4040 } else if pick < 0.55 { 0xf4efe4 } else { 0xe4dcca }
+            let lamb = kind == 0 && k == n - 1
+            put(mut lists[A_SHEEP.to_u64()], ax, ay, az, yaw, if lamb { 0.8 } else { 1.25 + r.next() * 0.1 }, r.next() * 100.0, r.next(), A_SHEEP, roam + 0.08, 9.0 + r.next() * 6.0, 0.0, 1.8, tint, 0.9)
+        } else if kind == 1 {
+            let tints: [u32; 4] = [0x9a5a30, 0xd8c8b8, 0x6a4a34, 0xb88a60]
+            let calf = k == n - 1
+            put(mut lists[A_COW.to_u64()], ax, ay, az, yaw, if calf { 0.8 } else { 1.25 + r.next() * 0.1 }, r.next() * 100.0, r.next(), A_COW, roam, 14.0 + r.next() * 8.0, 0.0, 1.1, tints[k % 4], 0.85)
+        } else {
+            let tints: [u32; 2] = [0x8a5a34, 0xc8b8a0]
+            put(mut lists[A_HORSE.to_u64()], ax, ay, az, yaw, 1.15, r.next() * 100.0, r.next(), A_HORSE, roam - 0.05, 16.0 + r.next() * 8.0, 0.0, 1.3, tints[k % 2], 0.9)
+        }
+    }
+}
+
+/// Static herds + fences (B_FX): one instance buffer per species; dogs and the flock are dynamic.
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    let w = g.w
+    let h = g.h
+    let lists: Vec<Vec<f32>> = []
+    for k in 0..SPECIES {
+        let e: Vec<f32> = []
+        lists.push(e)
+        let _ = k
+    }
+    let pens = cityrender.mesh.Mesh.new()
+    // occupied tiles (buildings + 1 margin)
+    let occ: Vec<u8> = Vec.filled(w * h, 0)
+    let nb = buildings.len() / cityrender.world.BS
+    for i in 0..nb {
+        let o = i * cityrender.world.BS
+        let bx = buildings[o].to_i64()
+        let by = buildings[o + 1].to_i64()
+        for y in (by - 1)..(by + buildings[o + 3].to_i64() + 1) {
+            for x in (bx - 1)..(bx + buildings[o + 2].to_i64() + 1) {
+                if x >= 0 && y >= 0 && x < w.to_i64() && y < h.to_i64() { occ[y.to_u64() * w + x.to_u64()] = 1 }
+            }
+        }
+    }
+    // building footprints only (no margin): yard search
+    let bocc: Vec<u8> = Vec.filled(w * h, 0)
+    for i in 0..nb {
+        let o = i * cityrender.world.BS
+        let bx = buildings[o].to_i64()
+        let by = buildings[o + 1].to_i64()
+        for y in by..(by + buildings[o + 3].to_i64()) {
+            for x in bx..(bx + buildings[o + 2].to_i64()) {
+                if x >= 0 && y >= 0 && x < w.to_i64() && y < h.to_i64() { bocc[y.to_u64() * w + x.to_u64()] = 1 }
+            }
+        }
+    }
+    let n_props = props.len() / cityrender.world.PS
+    for i in 0..n_props {
+        let o = i * cityrender.world.PS
+        let k = props[o].to_u32()
+        if k == 0 || k == 1 || k == 3 {
+            let x = props[o + 1].to_i64()
+            let y = props[o + 2].to_i64()
+            if x >= 0 && y >= 0 && x < w.to_i64() && y < h.to_i64() { occ[y.to_u64() * w + x.to_u64()] = 1 }
+        }
+    }
+    let r = cityrender.nature.rng(4242)
+    let farm_i: u64 = 0
+    let house_i: u64 = 0
+    let cats: u64 = 0
+    // village centre: mean of the plaza tiles (map centre if there is none)
+    let psx: f32 = 0.0
+    let psz: f32 = 0.0
+    let psn: f32 = 0.0
+    for k in 0..(w * h) {
+        if terrain[k] == cityrender.world.T_PLAZA {
+            psx += (k % w).to_f32() + 0.5
+            psz += (k / w).to_f32() + 0.5
+            psn += 1.0
+        }
+    }
+    let px = if psn > 0.0 { psx / psn } else { w.to_f32() * 0.5 }
+    let pz = if psn > 0.0 { psz / psn } else { h.to_f32() * 0.5 }
+    for i in 0..nb {
+        let o = i * cityrender.world.BS
+        let kind = buildings[o + cityrender.world.B_KIND].to_u32()
+        let bx = buildings[o]
+        let by = buildings[o + 1]
+        let bw = buildings[o + 2]
+        let bh = buildings[o + 3]
+        let dx = buildings[o + cityrender.world.B_DOORX] + 0.5
+        let dz = buildings[o + cityrender.world.B_DOORY] + 0.5
+        // outward direction from the building centre through the door
+        let ox = dx - (bx + bw * 0.5)
+        let oz = dz - (by + bh * 0.5)
+        let ol = std.f32.sqrt(ox * ox + oz * oz) + 0.001
+        let ux = ox / ol
+        let uz = oz / ol
+        if kind == 4 {
+            // pasture: nearest free 3x3 green block within 16 tiles of the farm (not on the square)
+            let fcx = bx + bw * 0.5
+            let fcz = by + bh * 0.5
+            let (f3, c3x, c3z) = find_pen(terrain, occ, w, h, fcx, fcz, px, pz, 16.0, 3, 8.0)
+            // crowded farms: a small 2x2 paddock close by instead
+            let small_pen = find_pen(terrain, occ, w, h, fcx, fcz, px, pz, if f3 { 0.0 } else { 12.0 }, 2, 6.0)
+            let (f2, c2x, c2z) = small_pen
+            if f3 || f2 {
+                let n: u64 = if f3 { 3 } else { 2 }
+                let cx = if f3 { c3x } else { c2x }
+                let cz = if f3 { c3z } else { c2z }
+                let half = n.to_f32() * 0.5
+                for yy in 0..n {
+                    for xx in 0..n {
+                        let tx = (cx - half).to_u64() + xx
+                        let ty = (cz - half).to_u64() + yy
+                        occ[ty * w + tx] = 1
+                    }
+                }
+                fence(mut pens, g, cx, cz, half - 0.05)
+                herd(mut lists, g, mut r, farm_i, cx, cz, half - 0.05)
+            }
+            // yard: first free green tile next to the farm (pigs in a small sty, or geese)
+            let (yard, yx, yz) = find_yard(terrain, bocc, w, h, bx, by, bw, bh)
+            let sx = if yard { yx } else { dx + ux * 1.2 }
+            let sz = if yard { yz } else { dz + uz * 1.2 }
+            if yard {
+                let tx = sx.to_u64()
+                let ty = sz.to_u64()
+                occ[ty * w + tx] = 1
+            }
+            // chickens scratching in front of the farm door
+            for k in 0..7 {
+                let ax = dx + ux * 0.9 + (r.next() - 0.5) * 0.8
+                let az = dz + uz * 0.9 + (r.next() - 0.5) * 0.8
+                let tint: u32 = if k % 3 == 0 { 0xb06a30 } else if k % 3 == 1 { 0xf4efe6 } else { 0x8a5a30 }
+                put(mut lists[A_CHICKEN], ax, g.height(ax, az), az, 0.0, 1.25, r.next() * 100.0, r.next(), A_CHICKEN, 0.55, 3.5 + r.next() * 2.5, 0.0, 3.6, tint, 0.9)
+            }
+            if farm_i % 2 == 0 && yard {
+                fence(mut pens, g, sx, sz, 0.5)
+                for k in 0..3 {
+                    let ax = sx + (r.next() - 0.5) * 0.3
+                    let az = sz + (r.next() - 0.5) * 0.3
+                    put(mut lists[A_PIG], ax, g.height(ax, az), az, 0.0, 1.3, r.next() * 100.0, r.next(), A_PIG, 0.18, 8.0 + r.next() * 5.0, 0.0, 2.6, if k == 0 { 0xe8a8a0 } else { 0xf4c0b8 }, 0.6)
+                }
+            } else {
+                for k in 0..5 {
+                    let ax = sx + (r.next() - 0.5) * 0.5
+                    let az = sz + (r.next() - 0.5) * 0.5
+                    put(mut lists[A_GOOSE], ax, g.height(ax, az), az, 0.0, 1.3, r.next() * 100.0, r.next(), A_GOOSE, 0.6, 6.0 + r.next() * 4.0, 0.0, 2.8, if k == 0 { 0xd8d0c4 } else { 0xffffff }, 0.7)
+                }
+            }
+            farm_i += 1
+        } else if kind == 0 {
+            if house_i % 3 == 1 && cats < 9 {
+                let tints: [u32; 7] = [0x3a3434, 0xe89a50, 0xf4efe6, 0x8a8a8a, 0xc8a070, 0x2a2420, 0xe8b070]
+                let ax = dx + ux * 0.3 + (r.next() - 0.5) * 0.6
+                let az = dz + uz * 0.3 + (r.next() - 0.5) * 0.3
+                put(mut lists[A_CAT], ax, g.height(ax, az), az, 0.0, 1.15, r.next() * 100.0, r.next(), A_CAT, 0.9, 16.0 + r.next() * 10.0, 0.0, 2.2, tints[cats % 7], -0.15)
+                cats += 1
+            }
+            house_i += 1
+        } else if kind == 2 {
+            // two horses tied at the inn: they stand and only move head and tail
+            for k in 0..2 {
+                let side: f32 = if k == 0 { -1.0 } else { 1.0 }
+                let ax = dx + ux * 0.55 + uz * side * 0.9
+                let az = dz + uz * 0.55 - ux * side * 0.9
+                let yaw = std.f32.atan2(-ux, -uz) + side * 0.3
+                put(mut lists[A_HORSE], ax, g.height(ax, az), az, yaw, 1.0, r.next() * 100.0, r.next(), A_HORSE, 0.0, 10.0, 0.0, 1.4, if k == 0 { 0x8a5a34 } else { 0x4a3a30 }, 0.5)
+            }
+        }
+    }
+    // water animals: ducks near the village, fish everywhere in open water
+    let ducks: u64 = 0
+    let fish: u64 = 0
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let k = y * w + x
+            if terrain[k] != cityrender.world.T_WATER { continue }
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let open = tat(terrain, w, h, xi + 1, yi) == cityrender.world.T_WATER && tat(terrain, w, h, xi - 1, yi) == cityrender.world.T_WATER && tat(terrain, w, h, xi, yi + 1) == cityrender.world.T_WATER && tat(terrain, w, h, xi, yi - 1) == cityrender.world.T_WATER
+            if !open { continue }
+            let fx = x.to_f32() + 0.5
+            let fz = y.to_f32() + 0.5
+            let wl = cityrender.world.grid_height(g.lv, g.vw, g.vh, fx, fz)
+            let hsh = cityrender.hash1(k.to_u32() * 13 + 5)
+            let dpl = std.f32.sqrt((fx - px) * (fx - px) + (fz - pz) * (fz - pz))
+            if ducks < 4 && dpl < 30.0 && hsh < 0.12 {
+                for j in 0..3 {
+                    let female = j > 0
+                    put(mut lists[A_DUCK], fx + (r.next() - 0.5) * 0.3, wl - 0.005, fz + (r.next() - 0.5) * 0.3, 0.0, 1.15, r.next() * 100.0, r.next(), A_DUCK, 0.4, 7.0 + r.next() * 5.0, 4.0, 1.0, if female { 0xc8b090 } else { 0xffffff }, 0.0)
+                }
+                ducks += 1
+            } else if fish < 18 && hsh > 0.9 {
+                put(mut lists[A_FISH], fx, wl, fz, r.next() * cityrender.TAU, 1.2, r.next() * 100.0, r.next(), A_FISH, 0.0, 9.0 + r.next() * 9.0, 3.0, 1.0, 0xffffff, 0.0)
+                fish += 1
+            }
+        }
+    }
+    // circling birds (kites / crows) over the meadows around the village
+    for k in 0..2 {
+        let ccx = px + (if k == 0 { 9.0 } else { -11.0 })
+        let ccz = pz + (if k == 0 { 6.0 } else { 9.0 })
+        let gy = g.height(ccx, ccz)
+        for j in 0..4 {
+            put(mut lists[A_BIRD], ccx, gy + 6.5 + j.to_f32() * 0.4, ccz, 0.0, 2.2, j.to_f32() * 0.25 + k.to_f32() * 0.5, r.next(), A_BIRD, 3.0 + j.to_f32() * 0.8, 22.0 + j.to_f32() * 3.0, 2.0, 1.0, 0x3a3430, 0.0)
+        }
+    }
+    for sp in 0..SPECIES {
+        let id = M_ANIMAL0 + sp
+        cityrender.mesh.emit_mesh(mut out, id, mesh_for(sp))
+        if sp != A_DOG { cityrender.mesh.emit_instances(mut out, id, lists[sp.to_u64()]) }
+    }
+    cityrender.mesh.emit_mesh(mut out, M_FENCE, pens)
+    let one: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 9.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+    cityrender.mesh.emit_instances(mut out, M_FENCE, one)
+}
+
+// ---------------------------------------------------------------- per frame
+/// Dogs from the fx section + bird flocks crossing at dawn / dusk → dynamic instances.
+priv fn dynamic(f: cityrender.frame.Frame, fx: [f32], mut inst: Vec<f32>) -> (u64, u64, u64) {
+    let dogs_at = inst.len()
+    let n_dogs: u64 = 0
+    if fx.len() > FX_SLOT * 2 + 1 {
+        let off = fx[FX_SLOT * 2].to_u64()
+        let cnt = fx[FX_SLOT * 2 + 1].to_u64()
+        if off >= 64 && off + cnt <= fx.len() {
+            let nd = cnt / DOG_STRIDE
+            for i in 0..nd {
+                let o = off + i * DOG_STRIDE
+                if fx[o + 7] < 0.5 { continue }
+                let moving = fx[o + 4]
+                let inside = fx[o + 5] > 0.5
+                let a = fx[o + 3]
+                let fwx = std.f32.sin(a)
+                let fwz = std.f32.cos(a)
+                let side: f32 = if i % 2 == 1 { 1.0 } else { -1.0 }
+                // trot behind and beside the owner; sit by the door while the owner is inside
+                let back: f32 = if moving > 0.5 { 0.45 } else { 0.3 }
+                let x = if inside { fx[o] + side * 0.3 } else { fx[o] - fwx * back + fwz * side * 0.25 }
+                let z = if inside { fx[o + 2] } else { fx[o + 2] - fwz * back - fwx * side * 0.25 }
+                let yaw = if inside { 0.0 } else if moving > 0.5 { a } else { a + side * 0.6 }
+                let head: f32 = if moving > 0.5 { 0.0 } else { -0.15 + std.f32.sin(f.time * 0.7 + i.to_f32()) * 0.1 }
+                put(mut inst, x, fx[o + 1], z, yaw, 1.15, i.to_f32() * 1.7, 0.5, A_DOG, moving, head, 1.0, if moving > 0.5 { 3.2 } else { 2.2 }, fx[o + 6].to_u32(), 0.0)
+                n_dogs += 1
+            }
+        }
+    }
+    let flock_at = inst.len()
+    let n_flock: u64 = 0
+    let m = f.minute
+    let k0: f32 = if m > 330.0 && m < 480.0 { (m - 330.0) / 150.0 } else if m > 1050.0 && m < 1170.0 { (m - 1050.0) / 120.0 } else { -1.0 }
+    if k0 >= 0.0 && f.season != 3 {
+        let dir: f32 = if m < 720.0 { 1.0 } else { -1.0 }
+        let tg = f.target
+        for i in 0..15 {
+            let row = ((i + 1) / 2).to_f32()
+            let side: f32 = if i % 2 == 1 { 1.0 } else { -1.0 }
+            let along = (k0 - 0.5) * 120.0 * dir - row * 0.7 * dir
+            let lat = side * row * 0.6 + std.f32.sin(f.time * 0.7 + i.to_f32()) * 0.15
+            let x = tg.x + along * 0.8 + lat * 0.6
+            let z = tg.z - along * 0.6 + lat * 0.8
+            let y = tg.y + 9.0 + std.f32.sin(f.time * 0.9 + i.to_f32() * 0.7) * 0.25 + row * 0.05
+            let yaw = std.f32.atan2(0.8 * dir, -0.6 * dir)
+            put(mut inst, x, y, z, yaw, 1.5, i.to_f32() * 1.3, 0.5, A_BIRD, 1.0, 0.0, 5.0, 1.0, 0x2a2622, 0.0)
+            n_flock += 1
+        }
+    }
+    let _ = dogs_at
+    (n_dogs, flock_at, n_flock)
+}
+
+priv fn casts(sp: u32) -> bool { sp == A_SHEEP || sp == A_COW || sp == A_PIG || sp == A_HORSE || sp == A_DOG || sp == A_CAT }
+
+/// Draws (registry.draw_modules). Dynamic instances are uploaded once, in the shadow pass.
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let none = cityrender.cmd.NONE
+    let season = f.season.to_f32()
+    let dog_buf = M_ANIMAL0 + A_DOG
+    if pass == cityrender.frame.PASS_SHADOW {
+        let dogs_at = inst.len()
+        let (nd, flock_at, nf) = dynamic(f, fx, mut inst)
+        if nd > 0 { c.upload(dog_buf, dogs_at.to_u32(), (nd * 16).to_u32()) }
+        if nf > 0 { c.upload(B_FLOCK, flock_at.to_u32(), (nf * 16).to_u32()) }
+        // remember the counts for the opaque pass in two spare command-free floats: re-derive instead
+        c.prog(cityrender.registry.P_SH_NATURE)
+        c.param(season, 1.0, 1.0, 0.0)
+        for sp in 0..SPECIES {
+            if !casts(sp) || sp == A_DOG { continue }
+            c.draw(M_ANIMAL0 + sp, M_ANIMAL0 + sp, 0, none)
+        }
+        if nd > 0 { c.draw(dog_buf, dog_buf, 0, nd.to_u32()) }
+        c.draw(M_FENCE, M_FENCE, 0, none)
+    } else if pass == cityrender.frame.PASS_OPAQUE {
+        let (nd, nf) = counts(f, fx)
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        c.prog(cityrender.registry.P_NATURE)
+        c.param(season, 1.0, 0.0, 0.0)
+        for sp in 0..SPECIES {
+            if sp == A_DOG { continue }
+            c.draw(M_ANIMAL0 + sp, M_ANIMAL0 + sp, 0, none)
+        }
+        if nd > 0 { c.draw(dog_buf, dog_buf, 0, nd.to_u32()) }
+        if nf > 0 { c.draw(M_ANIMAL0 + A_BIRD, B_FLOCK, 0, nf.to_u32()) }
+        c.draw(M_FENCE, M_FENCE, 0, none)
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_CULL_BACK)
+    }
+}
+
+/// Instance counts of the dynamic buffers (same rules as `dynamic`, without writing).
+priv fn counts(f: cityrender.frame.Frame, fx: [f32]) -> (u64, u64) {
+    let nd: u64 = 0
+    if fx.len() > FX_SLOT * 2 + 1 {
+        let off = fx[FX_SLOT * 2].to_u64()
+        let cnt = fx[FX_SLOT * 2 + 1].to_u64()
+        if off >= 64 && off + cnt <= fx.len() {
+            for i in 0..(cnt / DOG_STRIDE) {
+                if fx[off + i * DOG_STRIDE + 7] > 0.5 { nd += 1 }
+            }
+        }
+    }
+    let m = f.minute
+    let flying = ((m > 330.0 && m < 480.0) || (m > 1050.0 && m < 1170.0)) && f.season != 3
+    (nd, if flying { 15 } else { 0 })
+}
+
+/// Vertex stage of the animals (called from natureVertex for codes >= 20).
+pub const ANIMAL_VS: str = r#"
+#if defined(MODE_NATURE)
+vec2 aWpt(float seed, float s, float r) {
+  float a = hash12(vec2(seed * 1.37 + s * 0.113, s * 1.71 + 3.1)) * 6.2831;
+  float d = sqrt(hash12(vec2(s * 2.31 + 1.7, seed + 9.2))) * r;
+  return vec2(cos(a), sin(a)) * d;
+}
+float aWrap(float a) { return atan(sin(a), cos(a)); }
+vec3 aRotX(vec3 p, float a, vec2 piv) { p.yz -= piv; float c = cos(a), s = sin(a); p.yz = vec2(c * p.y - s * p.z, s * p.y + c * p.z); p.yz += piv; return p; }
+void animalVertex(inout vec3 p, inout vec3 n, inout vec3 col, vec2 ax, inout vec4 vi, vec4 iA, vec4 iB, vec4 iC, vec4 iD) {
+  float part = floor(ax.x + 0.5) - 20.0;
+  float pzq = floor(ax.y);
+  vec2 piv = vec2(ax.y - pzq, pzq / 500.0 - 1.0);
+  float t = U_TIME;
+  float seed = iB.y;
+  float mode = iC.z;
+  int sp = int(iB.w + 0.5);
+  int si = int(uP.x + 0.5);
+  float var = iB.z;
+  vec3 pos = iA.xyz;
+  float yaw = iA.w;
+  float gait = 0.0, head = 0.0, rate = iC.w, show = 1.0, pitch = 0.0, bank = 0.0, flap = 0.0;
+  if (mode < 0.5 || (mode > 3.5 && mode < 4.5)) {
+    // stateless wandering: stand at waypoint s, then walk to s + 1 (turn first, ease in / out)
+    float r = iC.x;
+    if (r > 0.01) {
+      float tt = t / iC.y + seed * 7.31;
+      float s = floor(tt), u = tt - s;
+      vec2 a0 = aWpt(seed, s - 1.0, r), a1 = aWpt(seed, s, r), a2 = aWpt(seed, s + 1.0, r);
+      float wu = clamp((u - 0.6) / 0.4, 0.0, 1.0);
+      float mv = smoothstep(0.15, 1.0, wu);
+      vec2 d0 = a1 - a0, d1 = a2 - a1;
+      float hp = atan(d0.x, d0.y), hn = atan(d1.x, d1.y);
+      yaw = hp + aWrap(hn - hp) * smoothstep(0.0, 0.18, wu);
+      gait = clamp(sin(3.1416 * clamp((wu - 0.15) / 0.85, 0.0, 1.0)) * 1.6, 0.0, 1.0) * clamp(length(d1) * 4.0, 0.0, 1.0);
+      pos.xz += mix(a1, a2, mv);
+    }
+    // grazing: head down and chewing, now and then the head comes up to look around
+    float lc = fract(t * 0.045 + seed * 0.37);
+    float look = smoothstep(0.76, 0.82, lc) * (1.0 - smoothstep(0.93, 0.99, lc));
+    head = iD.w * (1.0 - gait) * (0.8 + 0.2 * sin(t * 0.6 + seed * 3.0)) * (1.0 - look * 0.95);
+    head += step(0.5, iD.w) * (1.0 - gait) * (1.0 - look) * sin(t * 6.0 + seed * 5.0) * 0.035;
+    if (sp == 0) head = (1.0 - gait) * (fract(t * 0.7 + seed) < 0.35 ? 0.9 : 0.05);
+    if (mode > 3.5) pos.y += sin(t * 2.0 + seed) * 0.004;
+  } else if (mode < 1.5) {
+    gait = iC.x; head = iC.y;
+  } else if (mode < 2.5) {
+    float a = t * 6.2831 / iC.y + seed * 6.2831;
+    pos.xz += vec2(cos(a), sin(a)) * iC.x;
+    pos.y += sin(t * 0.7 + seed * 5.0) * 0.4;
+    yaw = atan(-sin(a), cos(a));
+    bank = 0.35;
+    flap = fract(t * 0.13 + seed) < 0.3 ? 1.0 : 0.12;
+    if (U_NIGHT > 0.45 + 0.3 * var || si == 3) show = 0.0;
+  } else if (mode < 3.5) {
+    float tt = t / iC.y + seed * 3.7;
+    float u = fract(tt);
+    yaw += floor(tt) * 2.4;
+    vec2 fw = vec2(sin(yaw), cos(yaw));
+    if (part > 8.5) {
+      float kr = (u - 0.06) / 0.3;
+      if (kr < 0.0 || kr > 1.0) show = 0.0;
+      p.xz *= 0.4 + kr * 2.4;
+      col *= 1.0 - kr * 0.4;
+      pos.xz += fw * 0.17;
+      pos.y += 0.006;
+    } else {
+      float k = u / 0.07;
+      if (k > 1.0) show = 0.0;
+      pos.y += sin(3.1416 * clamp(k, 0.0, 1.0)) * 0.24 - 0.04;
+      pitch = (k - 0.5) * 2.2;
+      pos.xz += fw * (k - 0.5) * 0.34;
+    }
+    if (si == 3) show = 0.0;
+  } else {
+    gait = iC.x; flap = 1.0;
+  }
+  // rest: farm animals sleep in the barn at night, most stay inside in winter
+  float hideNight = (sp <= 5 || sp == 7) ? step(0.5 + 0.3 * var, U_NIGHT) : 0.0;
+  float hideWinter = (si == 3 && (sp >= 1 && sp <= 5)) ? 1.0 : 0.0;
+  show *= 1.0 - max(hideNight, hideWinter);
+  // ---- gait
+  float ph = t * rate * 6.2831 + seed * 11.0;
+  vec3 q = p;
+  vec3 nn = n;
+  if (part > 0.5 && part < 4.5) {
+    float off = (part < 1.5 || part > 3.5) ? 0.0 : 3.1416;
+    float a = sin(ph + off) * 0.55 * gait;
+    q = aRotX(q, a, vec2(piv.x, q.z));
+    nn = aRotX(nn, a, vec2(0.0));
+  } else if (part > 4.5 && part < 5.5) {
+    float a = head + sin(ph * 2.0) * 0.06 * gait + sin(t * 0.9 + seed) * 0.04;
+    q = aRotX(q, a, piv);
+    nn = aRotX(nn, a, vec2(0.0));
+  } else if (part > 5.5 && part < 6.5) {
+    float a = sin(t * (sp == 10 ? 14.0 : 5.0) + seed * 3.0) * 0.45;
+    float c = cos(a), s = sin(a);
+    float z = q.z - piv.y;
+    q.xz = vec2(c * q.x + s * z, -s * q.x + c * z + piv.y);
+  } else if (part > 6.5 && part < 8.5) {
+    float a = sin(t * 9.0 + seed) * 0.55 * (part > 7.5 ? 1.0 : -1.0) * max(flap, 0.12);
+    float c = cos(a), s = sin(a);
+    q.xy = vec2(c * q.x - s * q.y, s * q.x + c * q.y);
+  }
+  if (part < 0.5 || (part > 4.5 && part < 6.5)) q.y += abs(cos(ph)) * 0.008 * gait;
+  if (pitch != 0.0) { q = aRotX(q, pitch, vec2(0.0)); nn = aRotX(nn, pitch, vec2(0.0)); }
+  if (bank != 0.0) { float c = cos(bank), s = sin(bank); q.xy = vec2(c * q.x - s * q.y, s * q.x + c * q.y); }
+  // birds in the air fade out when they would pass right in front of the camera
+  if (sp == 9) show *= smoothstep(6.0, 11.0, distance(pos, U_CAM));
+  vec3 lp = q;
+  q *= iB.x * show;
+  float cy = cos(yaw), sy = sin(yaw);
+  q = vec3(q.x * cy + q.z * sy, q.y, -q.x * sy + q.z * cy);
+  nn = vec3(nn.x * cy + nn.z * sy, nn.y, -nn.x * sy + nn.z * cy);
+  p = q + pos;
+  n = nn;
+  col *= iD.rgb;
+  vi = vec4(lp, 30.0 + float(sp));
+}
+#endif
+"#

@@ -1,6 +1,7 @@
 // German names and template-based speech (placeholder until real LLM dialogue).
 import type { Emotion, Season } from "../shared/protocol.ts";
 import type { Rng } from "./rng.ts";
+import { SEED_BY_ID, type SeedId } from "./romance-seeds.ts"; // [Romance]
 
 export const MALE = [
   "Johann", "Friedrich", "Karl", "Heinrich", "Wilhelm", "Georg", "Ludwig", "Anton", "Josef", "Franz",
@@ -18,7 +19,8 @@ export const SEASON_DE: Record<Season, string> = { spring: "Frühling", summer: 
 
 export type Topic =
   | "greeting" | "weather" | "work" | "food" | "faith" | "gossip" | "discovery"
-  | "grief" | "feelings" | "stranger" | "festival" | "purse" | "fear";
+  | "grief" | "feelings" | "stranger" | "festival" | "purse" | "fear"
+  | "courtship" | "love" | "jealousy" | "customs" | "romance"; // [Romance]
 
 export interface SpeechCtx {
   listener: string;     // first name of the listener
@@ -26,6 +28,8 @@ export interface SpeechCtx {
   news?: string;        // short news text
   season: Season;
   job?: string;         // speaker's work, German
+  romance?: boolean;    // [Romance] talk about feelings for the partner
+  seed?: SeedId;        // [Romance] the talk seed of a "romance" topic
 }
 
 type Tone = "pos" | "neg" | "angry" | "afraid";
@@ -38,7 +42,7 @@ export function toneOf(e: Emotion): Tone {
   }
 }
 
-const T: Record<Topic, Partial<Record<Tone, string[]>> & { any?: string[] }> = {
+const T: Record<Topic, Partial<Record<Tone, string[]>> & { any?: string[]; love?: string[] }> = {
   greeting: {
     pos: ["Grüß dich, {L}!", "Servus {L}, schön dich zu sehen.", "Na {L}, wie geht's?", "Guten Tag, {L}!"],
     neg: ["Ach, {L}… grüß dich.", "Hallo {L}. Kein guter Tag heute."],
@@ -83,6 +87,7 @@ const T: Record<Topic, Partial<Record<Tone, string[]>> & { any?: string[] }> = {
     neg: ["Mir ist schwer ums Herz.", "Ich weiß auch nicht, was mit mir los ist."],
     angry: ["Mir reicht's, {L}!", "Lass mich bloß in Ruhe."],
     afraid: ["Ich kann nachts nicht schlafen.", "Irgendwas stimmt nicht, ich spür's."],
+    love: ["Ich kann an nichts anderes denken als an {T}.", "{T} geht mir den ganzen Tag nicht aus dem Kopf, {L}.", "Meinst du, {T} empfindet auch so für mich?", "Wenn {T} mich anlächelt, wird der ganze Tag hell."], // [Romance]
   },
   stranger: {
     pos: ["Der Neue scheint ganz nett zu sein.", "Ein neues Gesicht tut dem Dorf gut."],
@@ -99,11 +104,27 @@ const T: Record<Topic, Partial<Record<Tone, string[]>> & { any?: string[] }> = {
   fear: {
     any: ["Hoffentlich trifft's uns nicht.", "Bleib gesund, {L}.", "Ich hab Angst um die Kinder."],
   },
+  // [Romance]
+  romance: {}, // lines come from the talk seed (romance-seeds.ts)
+  courtship: {
+    any: ["Du hast schöne Augen, {L}. Hoffentlich verzeihst du, dass ich's sage.", "Ich halte am Brunnen immer nach dir Ausschau, {L}.", "Gehst du ein Stück mit mir, {L}?", "Neben dir vergesse ich, was ich eigentlich wollte."],
+  },
+  love: {
+    any: ["Komm her, {L}. Lass dich einen Augenblick halten.", "Ich habe die Stunden gezählt, bis ich dich sehe.", "Ohne dich ist das Haus kalt.", "Die Nacht verbringe ich lieber mit dir als sonstwo."],
+  },
+  jealousy: {
+    any: ["Wo warst du gestern Abend, {L}?", "Ich hab gesehen, wie du geschaut hast. Tu nicht so.", "Bedeute ich dir nichts mehr?", "Das ganze Dorf redet, {L}. Hältst du mich für dumm?"],
+  },
+  customs: {
+    any: ["Zu meiner Zeit ging ein Mädchen nicht allein mit einem Burschen aus.", "Herzen sollen eine Ehe schließen, nicht die Väter.", "Es schickt sich nicht, was hinter den Scheunen vorgeht.", "Eine Witwe soll ein volles Jahr trauern, keinen Tag weniger."],
+  },
 };
 
 export function speak(rng: Rng, topic: Topic, emotion: Emotion, ctx: SpeechCtx): string {
+  const sd = topic === "romance" && ctx.seed ? SEED_BY_ID.get(ctx.seed) : undefined; // [Romance] a talk seed brings its own lines
+  if (sd) return rng.pick(sd.say).replaceAll("{L}", ctx.listener).replaceAll("{T}", ctx.third ?? "ihn");
   const set = T[topic];
-  const list = set.any ?? set[toneOf(emotion)] ?? set.pos ?? ["…"];
+  const list = (ctx.romance ? set.love : undefined) ?? set.any ?? set[toneOf(emotion)] ?? set.pos ?? ["…"];
   return rng.pick(list)
     .replaceAll("{L}", ctx.listener)
     .replaceAll("{T}", ctx.third ?? "ihn")

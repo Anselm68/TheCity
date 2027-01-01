@@ -1,0 +1,37 @@
+namespace cityrender
+
+priv fn near(a: f32, b: f32) -> bool { absf(a - b) < 0.001 }
+
+test "mat4 inverse times matrix is identity" {
+    let p = perspective(0.6, 1.5, 0.1, 300.0)
+    let v = look_at(v3(10.0, 8.0, 12.0), v3(2.0, 0.0, 1.0), v3(0.0, 1.0, 0.0))
+    let vp = p.mul(v)
+    let i = vp.inverse().mul(vp)
+    assert near(i.m[0], 1.0) && near(i.m[5], 1.0) && near(i.m[10], 1.0) && near(i.m[15], 1.0)
+    assert near(i.m[1], 0.0) && near(i.m[4], 0.0) && near(i.m[14], 0.0)
+}
+
+test "look_at puts the target in the screen centre" {
+    let p = perspective(0.6, 1.5, 0.1, 300.0)
+    let v = look_at(v3(10.0, 8.0, 12.0), v3(2.0, 0.0, 1.0), v3(0.0, 1.0, 0.0))
+    let c = p.mul(v).project(v3(2.0, 0.0, 1.0))
+    assert near(c.x, 0.0) && near(c.y, 0.0)
+    assert c.z > -1.0 && c.z < 1.0
+}
+
+test "noise stays in range and is deterministic" {
+    for i in 0..50 {
+        let x = i.to_f32() * 0.37
+        let n = fbm(x, x * 0.5, 3, 4)
+        assert n >= 0.0 && n <= 1.0
+        assert n == fbm(x, x * 0.5, 3, 4)
+    }
+    assert hash1(1) != hash1(2)
+}
+
+test "rgb converts srgb to linear" {
+    let w = rgb(0xffffff)
+    assert near(w.x, 1.0) && near(w.y, 1.0)
+    let g = rgb(0x808080)
+    assert g.x > 0.2 && g.x < 0.23
+}

@@ -1,0 +1,116 @@
+namespace cityrender.abi
+
+// WP3 tests: smooth cart headings, fx section parsing, money tuft buffer, and an end-to-end
+// frame in which the transport / smithy / money modules upload and draw their instances.
+
+test "cart heading along a stair-step path is continuous" {
+    // L-shaped tile path with a right-angle corner at (3, 0)
+    let fx: Vec<f32> = [0.5, 0.5, 1.5, 0.5, 2.5, 0.5, 3.5, 0.5, 3.5, 1.5, 3.5, 2.5, 3.5, 3.5]
+    let cum = cityrender.fx.transport.path_cum(fx, 0, 7)
+    assert cityrender.absf(cum[6] - 6.0) < 0.001
+    let prev = cityrender.fx.transport.heading_at(fx, 0, 7, cum, 0.0)
+    let s: f32 = 0.05
+    loop {
+        if s > 6.0 { break }
+        let h = cityrender.fx.transport.heading_at(fx, 0, 7, cum, s)
+        let d = h - prev
+        // no jump larger than ~6 degrees per 5 cm of travel
+        assert cityrender.absf(d) < 0.1
+        prev = h
+        s += 0.05
+    }
+    // start heads +X (yaw pi/2), end heads +Z (yaw 0)
+    assert cityrender.absf(cityrender.fx.transport.heading_at(fx, 0, 7, cum, 0.5) - cityrender.PI * 0.5) < 0.01
+    assert cityrender.absf(cityrender.fx.transport.heading_at(fx, 0, 7, cum, 5.5)) < 0.01
+}
+
+test "fx sections are bounds checked" {
+    let fx: Vec<f32> = Vec.filled(128, 0.0)
+    fx[4] = 64.0
+    fx[5] = 20.0
+    let (o, n) = cityrender.fx.transport.section(fx, 2)
+    assert o == 64 && n == 20
+    fx[5] = 1000.0
+    let (_, n2) = cityrender.fx.transport.section(fx, 2)
+    assert n2 == 0
+    let (_, n3) = cityrender.fx.transport.section(fx, 8)
+    assert n3 == 0
+}
+
+priv fn wp3_buildings() -> Vec<f32> {
+    let b: Vec<f32> = Vec.filled(20, 0.0)
+    b[0] = 10.0
+    b[1] = 8.0
+    b[2] = 2.0
+    b[3] = 2.0
+    b[4] = 10.0
+    b[5] = 10.0
+    b[7] = 1234.0
+    b[8] = 1.0
+    b[9] = 1.0
+    b[15] = -1.0
+    b
+}
+
+priv fn has_draw(cmds: [u32], words: u64, mesh: u32) -> bool {
+    for i in 0..words {
+        if cmds[i] == cityrender.cmd.DRAW && i + 1 < words && cmds[i + 1] == mesh { return true }
+    }
+    false
+}
+
+test "transport, smithy and money modules draw through cr_frame" {
+    let cache: Vec<f32> = Vec.filled(cr_cache_size(24, 20, 1).to_u64(), 0.0)
+    let out: Vec<f32> = Vec.filled(6000000, 0.0)
+    let props: Vec<f32> = []
+    let terrain: Vec<u8> = Vec.filled(24 * 20, 0)
+    let elev: Vec<f32> = Vec.filled(24 * 20, 0.3)
+    let n = cr_build(terrain, elev, props, wp3_buildings(), 24, 20, cityrender.registry.B_ALL, mut cache, mut out)
+    assert n > 0
+    let cam: Vec<f32> = Vec.filled(cr_cam_size().to_u64(), 0.0)
+    cr_cam_init(mut cam, cache)
+    cr_cam_input(mut cam, cityrender.camera.OP_JUMP, 12.0, 12.0, 1.0)
+    cr_cam_input(mut cam, cityrender.camera.OP_DIST, 14.0, 1.0, 0.0)
+    cr_cam_snap(mut cam, cache)
+    let agents: Vec<f32> = Vec.filled(cityrender.people.AG, 0.0)
+    let ast: Vec<f32> = Vec.filled(cityrender.people.AS, 0.0)
+    let input: Vec<f32> = Vec.filled(cityrender.frame.INPUT_SIZE, 0.0)
+    input[cityrender.frame.I_DT] = 0.016
+    input[cityrender.frame.I_W] = 800.0
+    input[cityrender.frame.I_H] = 600.0
+    input[cityrender.frame.I_MINUTE] = 720.0
+    input[cityrender.frame.I_SELECTED] = -1.0
+    input[cityrender.frame.I_HOVER] = -1.0
+    input[cityrender.frame.I_CSSW] = 800.0
+    input[cityrender.frame.I_CSSH] = 600.0
+    let fx: Vec<f32> = Vec.filled(4096, 0.0)
+    // money section (k = 8): centre (12, 12), Denkmal + Brunnenfigur, festival bunting
+    fx[16] = 64.0
+    fx[17] = 16.0
+    fx[64] = 12.0
+    fx[65] = 12.0
+    fx[66] = 10.0
+    fx[67] = 1.0
+    fx[69] = 3.0
+    let uni: Vec<f32> = Vec.filled(cityrender.frame.U_COUNT, 0.0)
+    let inst: Vec<f32> = Vec.filled(1088 * 16, 0.0)
+    let cmds: Vec<u32> = Vec.filled(16384, 0)
+    let words = cr_frame(mut cam, input, agents, mut ast, cache, fx, mut uni, mut inst, mut cmds).to_u64()
+    assert words > 10
+    assert cmds[words - 1] == cityrender.cmd.END
+    assert has_draw(cmds, words, cityrender.fx.money.M_DENKMAL)
+    assert has_draw(cmds, words, cityrender.fx.money.M_BRUNNEN)
+    assert has_draw(cmds, words, cityrender.fx.money.M_PENNANT)
+    // without the section nothing of the money module is drawn
+    fx[17] = 0.0
+    let w2 = cr_frame(mut cam, input, agents, mut ast, cache, fx, mut uni, mut inst, mut cmds).to_u64()
+    assert !has_draw(cmds, w2, cityrender.fx.money.M_DENKMAL)
+}
+
+test "WP3 programs have both stages" {
+    let buf: Vec<u8> = Vec.filled(200000, 0)
+    for id in 40..43 {
+        assert cr_program_src(id.to_u32(), 0, mut buf) > 100
+        assert cr_program_src(id.to_u32(), 1, mut buf) > 100
+    }
+}

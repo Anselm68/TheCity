@@ -1,0 +1,955 @@
+// Village development (server/entwicklung.ts, Stats.entw.fx) and the village square:
+//   • Steinwege: road tiles around the village centre get cobbles (terrain overlay, see paving)
+//   • Laternen: lantern posts along the paved streets (heads glow at night; see lantern_lights for WP lights)
+//   • Stadtmauer: ring wall with towers and gates (low, ragged and scaffolded while it is being built)
+//   • Marktplatz: market stalls with striped awnings around the plaza + two flag poles
+//   • Steinbrücke: stone arch bridges replace the wooden road bridges
+//   • Karawane: covered wagons (Planwagen) with horses next to the market while traders are in town
+//   • always: maypole and benches on the village square
+// Centre and wall radius are derived exactly like the server does (plaza mean / 85th percentile of the
+// house distances), so all geometry is built once in build(); draw() only switches parts on and off from
+// the fx section (module k = 9, packed by client/blood/fx_development.ts).
+namespace cityrender.fx.development
+
+// ---------------------------------------------------------------- ids (registry range 220..259)
+pub const M_PAVE: u32 = 220
+pub const M_LANTERN: u32 = 221
+/// lantern heads in 4 groups (lit share from the fx section): glowing 222..225, dark 226..229
+pub const M_HEAD_LIT: u32 = 222
+pub const M_HEAD_DARK: u32 = 226
+pub const M_WALL_LOW: u32 = 230
+pub const M_WALL_DONE: u32 = 231
+pub const M_MARKET: u32 = 232
+pub const M_BRIDGE_WOOD: u32 = 233
+pub const M_BRIDGE_STONE: u32 = 234
+/// caravan variants with 1..4 wagons: 235..238
+pub const M_WAGONS: u32 = 235
+pub const M_SQUARE: u32 = 239
+/// street lantern point lights (lights.blood records), 4 groups like the heads: 240..243
+pub const I_LIGHT0: u32 = 240
+/// plaza-only paving overlay (always drawn; M_PAVE = plaza + paved streets, drawn once paved)
+pub const M_PAVE_PLAZA: u32 = 244
+
+// ---------------------------------------------------------------- fx section (k = 9)
+pub const K: u64 = 9
+pub const F_PAVED: u32 = 1
+pub const F_LANTERNS: u32 = 2
+pub const F_WALL: u32 = 4
+pub const F_WALL_DONE: u32 = 8
+pub const F_MARKET: u32 = 16
+pub const F_BRIDGE: u32 = 32
+/// section layout: [flags, wagons, lit (0..1), era]
+pub const S_FLAGS: u64 = 0
+pub const S_WAGONS: u64 = 1
+pub const S_LIT: u64 = 2
+pub const S_ERA: u64 = 3
+pub const S_LEN: u64 = 4
+
+pub const MAX_WAGONS: u32 = 4
+pub const MAX_LANTERNS: u64 = 60
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+priv fn rnd(seed: u32, k: u32) -> f32 { cityrender.hash1(seed.wrapping_mul(7919).wrapping_add(k.wrapping_mul(104729))) }
+priv fn hxy(x: u64, y: u64, k: u32) -> f32 { rnd((x * 4099 + y * 131).to_u32(), k) }
+
+priv fn mat_plain() -> f32 { cityrender.houses.M_PLAIN }
+priv fn mat_stone() -> f32 { cityrender.houses.M_STONE }
+priv fn mat_wood() -> f32 { cityrender.houses.M_WOOD }
+priv fn mat_roof() -> f32 { cityrender.houses.M_ROOF }
+priv fn mat_glow() -> f32 { cityrender.houses.M_GLOW }
+
+/// Terrain code at tile (x, y); 255 outside the map.
+priv fn tt(terrain: [u8], g: cityrender.world.Ground, x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 || x >= g.w.to_i64() || y >= g.h.to_i64() { return 255 }
+    terrain[y.to_u64() * g.w + x.to_u64()]
+}
+
+/// Read module k's fx section: (flags, wagons, lit share, present).
+pub fn section(fx: [f32]) -> (u32, u32, f32, bool) {
+    if fx.len() < 2 * K + 2 { return (0, 0, 1.0, false) }
+    let off = fx[2 * K].to_u64()
+    let n = fx[2 * K + 1].to_u64()
+    if n < S_LEN || off < 64 || off + S_LEN > fx.len() { return (0, 0, 1.0, false) }
+    let flags = fx[off + S_FLAGS].to_u32()
+    let wag = cityrender.minf(fx[off + S_WAGONS], MAX_WAGONS.to_f32()).to_u32()
+    let lit = cityrender.clampf(fx[off + S_LIT], 0.0, 1.0)
+    (flags, wag, lit, true)
+}
+
+// ---------------------------------------------------------------- village centre and wall radius
+
+/// Centre of the village (mean of the plaza tiles + 0.5, as server Entwicklung.center()).
+pub fn centre(terrain: [u8], g: cityrender.world.Ground) -> (f32, f32) {
+    let sx: f32 = 0.0
+    let sz: f32 = 0.0
+    let n: f32 = 0.0
+    for y in 0..g.h {
+        for x in 0..g.w {
+            if terrain[y * g.w + x] == cityrender.world.T_PLAZA {
+                sx += x.to_f32()
+                sz += y.to_f32()
+                n += 1.0
+            }
+        }
+    }
+    if n < 1.0 { return (26.0, 22.0) }
+    (sx / n + 0.5, sz / n + 0.5)
+}
+
+/// Wall radius (server Entwicklung.wallRadius()): 85th percentile of the distances of houses, church,
+/// tavern and market from the centre, + 2.5, at most 26, rounded.
+pub fn wall_radius(buildings: [f32], cx: f32, cz: f32) -> f32 {
+    let ds: Vec<f32> = []
+    let nb = buildings.len() / cityrender.world.BS
+    for bi in 0..nb {
+        let o = bi * cityrender.world.BS
+        let k = buildings[o + cityrender.world.B_KIND].to_u32()
+        if k != cityrender.houses.K_HOUSE && k != cityrender.houses.K_CHURCH && k != cityrender.houses.K_TAVERN && k != cityrender.houses.K_MARKET { continue }
+        let bx = buildings[o + cityrender.world.B_X] + buildings[o + cityrender.world.B_W] * 0.5 - cx
+        let bz = buildings[o + cityrender.world.B_Y] + buildings[o + cityrender.world.B_H] * 0.5 - cz
+        ds.push(std.f32.sqrt(bx * bx + bz * bz))
+    }
+    // insertion sort (a few dozen values)
+    let n = ds.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && ds[j - 1] > ds[j] {
+            let t = ds[j]
+            ds[j] = ds[j - 1]
+            ds[j - 1] = t
+            j -= 1
+        }
+    }
+    let q: f32 = if n == 0 { 12.0 } else { ds[(n.to_f32() * 0.85).floor().to_u64()] }
+    (cityrender.minf(26.0, q + 2.5) + 0.5).floor()
+}
+
+priv fn in_building(buildings: [f32], x: f32, z: f32, margin: f32) -> bool {
+    let nb = buildings.len() / cityrender.world.BS
+    for bi in 0..nb {
+        let o = bi * cityrender.world.BS
+        let bx = buildings[o + cityrender.world.B_X]
+        let bz = buildings[o + cityrender.world.B_Y]
+        if x >= bx - margin && x <= bx + buildings[o + cityrender.world.B_W] + margin && z >= bz - margin && z <= bz + buildings[o + cityrender.world.B_H] + margin { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- Steinwege
+
+/// Paved tiles: the plaza, plus (streets = true) every road tile within radius r of the centre
+/// that is not a bridge.
+pub fn pave_mask(terrain: [u8], g: cityrender.world.Ground, cx: f32, cz: f32, r: f32, streets: bool) -> Vec<u8> {
+    let mask: Vec<u8> = Vec.filled(g.w * g.h, 0)
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let k = y * g.w + x
+            let t = terrain[k]
+            if t == cityrender.world.T_PLAZA { mask[k] = 1 }
+            if !streets || t != cityrender.world.T_ROAD || g.bridge[k] != 0 { continue }
+            let dx = x.to_f32() + 0.5 - cx
+            let dz = y.to_f32() + 0.5 - cz
+            if dx * dx + dz * dz <= r * r { mask[k] = 1 }
+        }
+    }
+    mask
+}
+
+/// Cobbled streets and plaza: a copy of the terrain cells around the paved tiles whose terrain
+/// shader draws procedural cobbles (terrain.build_pave_overlay, TERRAIN_FS).
+pub fn paving(terrain: [u8], g: cityrender.world.Ground, cx: f32, cz: f32, r: f32) -> cityrender.mesh.Mesh {
+    cityrender.terrain.build_pave_overlay(terrain, g, pave_mask(terrain, g, cx, cz, r, true))
+}
+
+/// Quad in world coordinates (no frame transform), normal from the corners.
+pub fn cityrender.mesh.Mesh.raw_quad(mut m: cityrender.mesh.Mesh, a: cityrender.V3, b: cityrender.V3, cc: cityrender.V3, d: cityrender.V3, col: cityrender.V3) {
+    let n = b.sub(a).cross(d.sub(a)).norm()
+    let ia = m.raw(a, n, col)
+    let ib = m.raw(b, n, col)
+    let ic = m.raw(cc, n, col)
+    let id = m.raw(d, n, col)
+    m.tri(ia, ib, ic)
+    m.tri(ia, ic, id)
+}
+
+// ---------------------------------------------------------------- Laternen
+
+/// Lantern spots along the streets around the centre (same rule as the Three.js client): [x, z] pairs.
+pub fn lantern_spots(terrain: [u8], g: cityrender.world.Ground, cx: f32, cz: f32, r: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if g.w < 3 || g.h < 3 { return out }
+    for y in 1..(g.h - 1) {
+        for x in 1..(g.w - 1) {
+            if terrain[y * g.w + x] != cityrender.world.T_ROAD || (x * 7 + y * 3) % 5 != 0 { continue }
+            let dx = x.to_f32() + 0.5 - cx
+            let dz = y.to_f32() + 0.5 - cz
+            if dx * dx + dz * dz > r * r { continue }
+            let found = false
+            let sx: f32 = 0.0
+            let sz: f32 = 0.0
+            for d in 0..4 {
+                if found { continue }
+                let ddx: i64 = if d == 0 { 1 } else if d == 1 { -1 } else { 0 }
+                let ddy: i64 = if d == 2 { 1 } else if d == 3 { -1 } else { 0 }
+                let t2 = tt(terrain, g, x.to_i64() + ddx, y.to_i64() + ddy)
+                if t2 != cityrender.world.T_ROAD && t2 != cityrender.world.T_WATER && t2 != cityrender.world.T_PLAZA && t2 != 255 {
+                    found = true
+                    sx = ddx.to_f32()
+                    sz = ddy.to_f32()
+                }
+            }
+            if !found { continue }
+            let near = false
+            let k: u64 = 0
+            while k + 1 < out.len() {
+                let ox = (out[k] - 0.5).floor()
+                let oz = (out[k + 1] - 0.5).floor()
+                if cityrender.absf(ox - x.to_f32()) + cityrender.absf(oz - y.to_f32()) < 3.5 { near = true }
+                k += 2
+            }
+            if near { continue }
+            out.push(x.to_f32() + 0.5 + sx * 0.45)
+            out.push(y.to_f32() + 0.5 + sz * 0.45)
+            if out.len() >= MAX_LANTERNS * 2 { return out }
+        }
+    }
+    out
+}
+
+/// World positions of the street lantern heads, for the light pass (WP1 lights): [x, y, z] per lantern,
+/// in the same order as the head groups (lantern i belongs to group i % 4; group g burns when
+/// g < lit_groups(fx)). Empty when there is no plaza (no village centre).
+pub fn lantern_lights(terrain: [u8], buildings: [f32], g: cityrender.world.Ground) -> Vec<f32> {
+    let (cx, cz) = centre(terrain, g)
+    let r = wall_radius(buildings, cx, cz)
+    let spots = lantern_spots(terrain, g, cx, cz, r + 1.0)
+    let out: Vec<f32> = []
+    let n = spots.len() / 2
+    for i in 0..n {
+        let x = spots[i * 2]
+        let z = spots[i * 2 + 1]
+        out.push(x)
+        out.push(g.height(x, z) + 0.7)
+        out.push(z)
+    }
+    out
+}
+
+/// How many of the 4 lantern groups burn this frame (0 when the Laternen project is not built).
+pub fn lit_groups(fx: [f32]) -> u32 {
+    let (flags, _, lit, ok) = section(fx)
+    if !ok || (flags & F_LANTERNS) == 0 { return 0 }
+    (lit * 4.0 + 0.5).floor().to_u32()
+}
+
+priv fn lantern_post(mut m: cityrender.mesh.Mesh, seed: u32) {
+    let iron = c(0x2c2824)
+    m.aux(mat_stone(), 0.5)
+    m.box(v(-0.05, -0.1, -0.05), v(0.05, 0.06, 0.05), c(0x8e8678))
+    m.aux(mat_wood(), 0.5)
+    m.box(v(-0.016, 0.06, -0.016), v(0.016, 0.6, 0.016), iron)
+    m.box(v(-0.024, 0.06, -0.024), v(0.024, 0.12, 0.024), iron.scale(1.2))
+    // cage: bottom plate, corner rods, roof
+    m.box(v(-0.045, 0.6, -0.045), v(0.045, 0.62, 0.045), iron)
+    for k in 0..4 {
+        let sx: f32 = if k % 2 == 0 { -0.038 } else { 0.038 }
+        let sz: f32 = if k < 2 { -0.038 } else { 0.038 }
+        m.box(v(sx - 0.006, 0.62, sz - 0.006), v(sx + 0.006, 0.72, sz + 0.006), iron)
+    }
+    m.cone(v(0.0, 0.72, 0.0), 0.06, 0.07, 4, iron.scale(1.1), iron)
+    m.box(v(-0.006, 0.79, -0.006), v(0.006, 0.82, 0.006), iron)
+    let _ = seed
+}
+
+// ---------------------------------------------------------------- Stadtmauer
+
+pub fn wall(terrain: [u8], g: cityrender.world.Ground, cx: f32, cz: f32, r: f32, done: bool) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let n_f = cityrender.maxf(48.0, (r * 2.0 * cityrender.PI / 0.7 + 0.5).floor())
+    let n = n_f.to_u64()
+    // segment types: 0 none (outside / water), 1 wall, 2 road (gate)
+    let kinds: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n {
+        let a = (i.to_f32() + 0.5) / n_f * cityrender.TAU
+        let mx = cx + std.f32.cos(a) * r
+        let mz = cz + std.f32.sin(a) * r
+        let t = tt(terrain, g, mx.floor().to_i64(), mz.floor().to_i64())
+        kinds[i] = if t == 255 || t == cityrender.world.T_WATER { 0 } else if t == cityrender.world.T_ROAD || t == cityrender.world.T_PLAZA { 2 } else { 1 }
+    }
+    let stone = c(0x948a78)
+    for i in 0..n {
+        let a0 = i.to_f32() / n_f * cityrender.TAU
+        let a1 = (i + 1).to_f32() / n_f * cityrender.TAU
+        let x0 = cx + std.f32.cos(a0) * r
+        let z0 = cz + std.f32.sin(a0) * r
+        let x1 = cx + std.f32.cos(a1) * r
+        let z1 = cz + std.f32.sin(a1) * r
+        let mx = (x0 + x1) * 0.5
+        let mz = (z0 + z1) * 0.5
+        let dx = x1 - x0
+        let dz = z1 - z0
+        let len = std.f32.sqrt(dx * dx + dz * dz) + 0.03
+        let yaw = std.f32.atan2(-dz, dx)
+        let y = g.height(mx, mz)
+        let seed = (i * 977 + 13).to_u32()
+        m.frame(v(mx, y, mz), yaw)
+        let k = kinds[i]
+        if k == 0 { continue }
+        if k == 2 {
+            if done {
+                // gate: towers on the wall segments either side of the road, an arch over it
+                let prev = kinds[(i + n - 1) % n]
+                if prev == 1 { gate_tower(mut m, -len * 0.5 - 0.12, seed) }
+                let next = kinds[(i + 1) % n]
+                if next == 1 { gate_tower(mut m, len * 0.5 + 0.12, seed + 1) }
+                m.aux(mat_stone(), 0.5)
+                m.box(v(-len * 0.5 - 0.05, 0.92, -0.15), v(len * 0.5 + 0.05, 1.12, 0.15), stone.scale(0.95))
+                m.box(v(-len * 0.5 - 0.06, 1.12, -0.17), v(len * 0.5 + 0.06, 1.16, 0.17), stone.scale(1.06))
+                for q in 0..3 {
+                    let qx = -len * 0.5 + (q.to_f32() + 0.5) * len / 3.0
+                    m.box(v(qx - 0.05, 1.16, -0.17), v(qx + 0.05, 1.26, -0.07), stone)
+                }
+            }
+            continue
+        }
+        let h: f32 = if done { 0.62 } else { 0.18 + rnd(seed, 1) * 0.2 }
+        m.aux(mat_stone(), 0.5)
+        m.box_ao(v(-len * 0.5, -0.4, -0.1), v(len * 0.5, h, 0.1), stone.scale(0.9 + rnd(seed, 2) * 0.12), 0.7)
+        // masonry courses (thin darker joints) on both faces
+        let nc = (h / 0.12).to_u32()
+        for q in 1..(nc + 1) {
+            let yq = q.to_f32() * 0.12 - 0.05
+            if yq >= h - 0.03 { continue }
+            m.box(v(-len * 0.5, yq, -0.104), v(len * 0.5, yq + 0.012, 0.104), stone.scale(0.68))
+        }
+        if done {
+            // walkway coping + merlons on the outer side (-Z faces outwards)
+            m.box(v(-len * 0.5 - 0.005, h - 0.035, -0.125), v(len * 0.5 + 0.005, h, 0.125), stone.scale(1.08))
+            for f in 0..2 {
+                let fx = (f.to_f32() - 0.5) * len * 0.5
+                m.box(v(fx - 0.075, h, -0.125), v(fx + 0.075, h + 0.13, -0.06), stone.scale(1.02))
+            }
+            m.box(v(-len * 0.5, h, 0.08), v(len * 0.5, h + 0.05, 0.125), stone.scale(1.0))
+            if i % 12 == 0 {
+                round_tower(mut m, 0.0, -0.02, seed)
+            }
+        } else {
+            // ragged top: a few loose stones, scaffolding and stone piles at intervals
+            if rnd(seed, 3) < 0.5 {
+                m.box(v(-0.08, h, -0.06), v(0.06, h + 0.07, 0.07), stone.scale(0.85))
+            }
+            if i % 9 == 0 {
+                m.aux(mat_wood(), 0.5)
+                for p in 0..2 {
+                    let px = (p.to_f32() - 0.5) * len * 0.8
+                    m.box(v(px - 0.015, -0.1, 0.18), v(px + 0.015, 0.75, 0.21), c(0x8e6e48))
+                    m.box(v(px - 0.015, -0.1, -0.21), v(px + 0.015, 0.75, -0.18), c(0x8e6e48))
+                }
+                m.box(v(-len * 0.5, 0.42, 0.14), v(len * 0.5, 0.45, 0.26), c(0x9a7a50))
+                m.box(v(-len * 0.5, 0.42, -0.26), v(len * 0.5, 0.45, -0.14), c(0x9a7a50))
+                m.box(v(-len * 0.4, 0.72, 0.16), v(len * 0.4, 0.74, 0.2), c(0x7e6040))
+                m.aux(mat_stone(), 0.5)
+                for s5 in 0..5 {
+                    let s = s5.to_u32()
+                    let sx = (rnd(seed, 10 + s) - 0.5) * 0.4
+                    let sz = 0.32 + rnd(seed, 20 + s) * 0.15
+                    m.blob(v(sx, 0.03, sz), v(0.06, 0.045, 0.05), 2, 5, stone.scale(0.8 + rnd(seed, 30 + s) * 0.3), 0.2, 0.7, seed + s)
+                }
+            }
+        }
+    }
+    m
+}
+
+priv fn round_tower(mut m: cityrender.mesh.Mesh, x: f32, z: f32, seed: u32) {
+    let stone = c(0x9e927e)
+    m.aux(mat_stone(), 0.5)
+    m.cylinder(v(x, -0.4, z), 0.32, 0.29, 1.62, 12, stone)
+    m.cylinder(v(x, 1.18, z), 0.33, 0.33, 0.06, 12, stone.scale(1.1))
+    // arrow slits
+    m.aux(mat_plain(), 0.0)
+    for k in 0..3 {
+        let a = k.to_f32() * 2.1 + 0.5
+        let px = x + std.f32.cos(a) * 0.3
+        let pz = z + std.f32.sin(a) * 0.3
+        m.box(v(px - 0.015, 0.55, pz - 0.015), v(px + 0.015, 0.75, pz + 0.015), c(0x141210))
+    }
+    m.aux(mat_roof(), 0.5)
+    m.cone(v(x, 1.22, z), 0.4, 0.55, 12, c(0x6e463a), c(0x5a382e))
+    m.aux(mat_stone(), 0.5)
+    m.blob(v(x, 1.79, z), v(0.025, 0.025, 0.025), 2, 5, c(0xb8902e), 0.0, 1.0, seed)
+}
+
+priv fn gate_tower(mut m: cityrender.mesh.Mesh, x: f32, seed: u32) {
+    let stone = c(0xa09480)
+    m.aux(mat_stone(), 0.5)
+    m.box_ao(v(x - 0.2, -0.4, -0.22), v(x + 0.2, 1.3, 0.22), stone, 0.7)
+    m.box(v(x - 0.22, 1.25, -0.24), v(x + 0.22, 1.32, 0.24), stone.scale(1.1))
+    for q in 0..4 {
+        let sx: f32 = if q % 2 == 0 { -0.16 } else { 0.16 }
+        let sz: f32 = if q < 2 { -0.18 } else { 0.18 }
+        m.box(v(x + sx - 0.05, 1.32, sz - 0.05), v(x + sx + 0.05, 1.44, sz + 0.05), stone)
+    }
+    m.aux(mat_plain(), 0.0)
+    m.box(v(x - 0.02, 0.7, -0.225), v(x + 0.02, 0.9, 0.225), c(0x141210))
+    let _ = seed
+}
+
+// ---------------------------------------------------------------- Marktplatz
+
+/// Plaza tiles on the edge of the square (with a non-plaza neighbour), outside buildings: [x, z] tile pairs.
+priv fn plaza_ring(terrain: [u8], buildings: [f32], g: cityrender.world.Ground) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for y in 0..g.h {
+        for x in 0..g.w {
+            if terrain[y * g.w + x] != cityrender.world.T_PLAZA { continue }
+            let edge = false
+            for d in 0..4 {
+                let ddx: i64 = if d == 0 { 1 } else if d == 1 { -1 } else { 0 }
+                let ddy: i64 = if d == 2 { 1 } else if d == 3 { -1 } else { 0 }
+                if tt(terrain, g, x.to_i64() + ddx, y.to_i64() + ddy) != cityrender.world.T_PLAZA { edge = true }
+            }
+            if !edge { continue }
+            if in_building(buildings, x.to_f32() + 0.5, y.to_f32() + 0.5, 0.1) { continue }
+            out.push(x)
+            out.push(y)
+        }
+    }
+    out
+}
+
+const AWNING: [u32; 6] = [0xa84a3c, 0xc8a450, 0x4a6a96, 0x5e8a4a, 0xe0d8c8, 0x8a5a8a]
+const GOODS: [u32; 8] = [0xc89040, 0x9a3a2e, 0x7a9a44, 0xd8c070, 0x6a4a8a, 0xe0d8c0, 0xb86a30, 0x5a7a3a]
+
+/// Market stall in the local frame (front +Z): table with goods, four posts, striped awning, crates.
+pub fn stall(mut m: cityrender.mesh.Mesh, col: cityrender.V3, seed: u32) {
+    let wood = c(0x6a4c32)
+    m.aux(mat_wood(), 0.5)
+    m.box_ao(v(-0.27, 0.24, -0.15), v(0.27, 0.29, 0.15), wood.scale(1.1), 0.9)
+    m.box(v(-0.25, 0.0, -0.13), v(0.25, 0.24, -0.11), wood.scale(0.8))
+    for k in 0..4 {
+        let sx: f32 = if k % 2 == 0 { -0.24 } else { 0.24 }
+        let sz: f32 = if k < 2 { -0.13 } else { 0.13 }
+        let top: f32 = if k < 2 { 0.66 } else { 0.54 }
+        m.box(v(sx - 0.014, 0.0, sz - 0.014), v(sx + 0.014, top, sz + 0.014), wood)
+    }
+    // striped awning, sloping to the front, with a scalloped valance
+    m.aux(mat_plain(), 0.5)
+    let ns: u32 = 7
+    for i in 0..ns {
+        let x0 = -0.31 + i.to_f32() * (0.62 / ns.to_f32())
+        let x1 = x0 + 0.62 / ns.to_f32()
+        let sc = if i % 2 == 0 { col } else { c(0xece4d2) }
+        m.quad(v(x0, 0.52, 0.22), v(x1, 0.52, 0.22), v(x1, 0.68, -0.18), v(x0, 0.68, -0.18), sc)
+        m.quad(v(x1, 0.515, 0.22), v(x0, 0.515, 0.22), v(x0, 0.675, -0.18), v(x1, 0.675, -0.18), sc.scale(0.6))
+        m.quad(v(x0, 0.46, 0.225), v(x1, 0.46, 0.225), v(x1, 0.52, 0.22), v(x0, 0.52, 0.22), sc.scale(0.92))
+    }
+    // goods: baskets of produce, cloth rolls, jugs
+    let kind = rnd(seed, 1)
+    for k in 0..3 {
+        let gx = -0.16 + k.to_f32() * 0.16
+        let gc = c(GOODS[(rnd(seed, 10 + k.to_u32()) * 8.0).floor().to_u64() % 8])
+        if kind < 0.5 {
+            m.aux(mat_wood(), 0.5)
+            m.cylinder(v(gx, 0.29, 0.0), 0.06, 0.07, 0.04, 8, c(0x9a7a48))
+            m.aux(mat_plain(), 0.5)
+            m.blob(v(gx, 0.34, 0.0), v(0.06, 0.035, 0.06), 3, 6, gc, 0.3, 0.75, seed + k.to_u32())
+        } else if kind < 0.8 {
+            m.aux(mat_plain(), 0.5)
+            m.box(v(gx - 0.06, 0.29, -0.08), v(gx + 0.06, 0.33, 0.08), gc)
+            m.box(v(gx - 0.05, 0.33, -0.07), v(gx + 0.05, 0.36, 0.07), gc.scale(0.85))
+        } else {
+            m.aux(mat_stone(), 0.5)
+            m.cylinder(v(gx, 0.29, 0.0), 0.035, 0.025, 0.08, 7, c(0xa86a44))
+        }
+    }
+    // crates beside the stall
+    m.aux(mat_wood(), 0.5)
+    m.box_ao(v(0.3, 0.0, -0.1), v(0.44, 0.13, 0.04), c(0x8a6a44), 0.8)
+    m.box_ao(v(0.32, 0.13, -0.08), v(0.42, 0.22, 0.02), c(0x7a5a3a), 0.9)
+    m.aux(mat_plain(), 0.5)
+    m.blob(v(0.37, 0.14, -0.03), v(0.05, 0.025, 0.05), 3, 5, c(GOODS[(seed % 8).to_u64()]), 0.3, 0.8, seed + 7)
+}
+
+pub fn market(terrain: [u8], buildings: [f32], g: cityrender.world.Ground, cx: f32, cz: f32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let ring = plaza_ring(terrain, buildings, g)
+    let nr = ring.len() / 2
+    if nr == 0 { return m }
+    let n = if nr < 8 { nr } else { 8 }
+    for i in 0..n {
+        let k = (i * nr) / n
+        let px = ring[k * 2].to_f32() + 0.5
+        let pz = ring[k * 2 + 1].to_f32() + 0.5
+        let yaw = std.f32.atan2(cx - px, cz - pz)
+        m.frame(v(px, g.height(px, pz), pz), yaw)
+        stall(mut m, c(AWNING[i % 6]), (i * 37 + 5).to_u32())
+    }
+    // two tall poles with the village flag at opposite sides of the square
+    if nr >= 2 {
+        for f in 0..2 {
+            let k = if f == 0 { 0 } else { nr / 2 }
+            let tx = ring[k * 2].to_f32() + 0.5
+            let tz = ring[k * 2 + 1].to_f32() + 0.5
+            let px = tx + (cx - tx) * 0.25
+            let pz = tz + (cz - tz) * 0.25
+            m.frame(v(px, g.height(px, pz), pz), 0.0)
+            cityrender.houses.flag_pole(mut m, v(0.0, 0.0, 0.0), 2.1, 0.4 + f.to_f32() * 2.3, 0.54, f.to_f32() * 1.7)
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------- bridges
+
+/// Stone arch bridges for every run of road-over-water tiles (one deck per run, arches per ~1.6 tiles).
+pub fn stone_bridges(terrain: [u8], g: cityrender.world.Ground) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let seen: Vec<u8> = Vec.filled(g.w * g.h, 0)
+    let stone = c(0x8e8576)
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let k0 = y * g.w + x
+            if g.bridge[k0] == 0 || seen[k0] != 0 { continue }
+            let left = tt(terrain, g, x.to_i64() - 1, y.to_i64())
+            let right = tt(terrain, g, x.to_i64() + 1, y.to_i64())
+            let horiz = left != cityrender.world.T_WATER || right != cityrender.world.T_WATER || (g.bridge[k0] != 0 && x + 1 < g.w && g.bridge[k0 + 1] != 0)
+            // extent of the run along the road axis
+            let n: u64 = 0
+            let lvl: f32 = 0.0
+            loop {
+                let xx = if horiz { x + n } else { x }
+                let yy = if horiz { y } else { y + n }
+                if xx >= g.w || yy >= g.h { break }
+                let kk = yy * g.w + xx
+                if g.bridge[kk] == 0 { break }
+                seen[kk] = 1
+                lvl = cityrender.maxf(lvl, g.lv[(yy * cityrender.world.R) * g.vw + xx * cityrender.world.R])
+                n += 1
+            }
+            if n == 0 { continue }
+            let len = n.to_f32() + 0.6
+            let deck = lvl + 0.32
+            let water = lvl - 0.05
+            let mx = if horiz { x.to_f32() + n.to_f32() * 0.5 } else { x.to_f32() + 0.5 }
+            let mz = if horiz { y.to_f32() + 0.5 } else { y.to_f32() + n.to_f32() * 0.5 }
+            let yaw: f32 = if horiz { 0.0 } else { cityrender.PI * 0.5 }
+            m.frame(v(mx, 0.0, mz), yaw)
+            let hl = len * 0.5
+            let wid: f32 = 0.46
+            let seed = (k0 * 31 + 7).to_u32()
+            m.aux(mat_stone(), 0.5)
+            // deck (paved) + kerbs
+            m.box(v(-hl, deck - 0.06, -wid), v(hl, deck + 0.03, wid), stone.scale(0.92))
+            let nsl = (len / 0.2).to_u32()
+            for s in 0..nsl {
+                let x0 = -hl + s.to_f32() * 0.2
+                m.box(v(x0 + 0.005, deck + 0.03, -wid + 0.1), v(x0 + 0.195, deck + 0.045, wid - 0.1), stone.scale(0.78 + rnd(seed, s) * 0.18))
+            }
+            // parapets with coping
+            for sgi in 0..2 {
+                let sg: f32 = if sgi == 0 { 1.0 } else { -1.0 }
+                let z0 = if sg > 0.0 { wid - 0.08 } else { -wid }
+                let z1 = if sg > 0.0 { wid } else { -wid + 0.08 }
+                m.box(v(-hl, deck + 0.03, z0), v(hl, deck + 0.2, z1), stone.scale(0.95))
+                m.box(v(-hl - 0.02, deck + 0.2, z0 - 0.015), v(hl + 0.02, deck + 0.24, z1 + 0.015), stone.scale(1.1))
+            }
+            // arches: spandrel walls on both faces + the barrel underneath + voussoirs
+            let na = cityrender.maxf(1.0, (len / 1.6 + 0.5).floor()).to_u32()
+            let span = len / na.to_f32()
+            let segs: u32 = 8
+            for a in 0..na {
+                let ax0 = -hl + a.to_f32() * span
+                for s in 0..segs {
+                    let t0 = s.to_f32() / segs.to_f32()
+                    let t1 = (s + 1).to_f32() / segs.to_f32()
+                    let x0 = ax0 + t0 * span
+                    let x1 = ax0 + t1 * span
+                    let crown = deck - 0.14
+                    let spring = water - 0.25
+                    let yb0 = spring + (crown - spring) * std.f32.pow(std.f32.sin(t0 * cityrender.PI), 0.5)
+                    let yb1 = spring + (crown - spring) * std.f32.pow(std.f32.sin(t1 * cityrender.PI), 0.5)
+                    let sc = stone.scale(0.88 + rnd(seed, a * 20 + s) * 0.14)
+                    m.quad(v(x0, yb0, wid), v(x1, yb1, wid), v(x1, deck - 0.06, wid), v(x0, deck - 0.06, wid), sc)
+                    m.quad(v(x1, yb1, -wid), v(x0, yb0, -wid), v(x0, deck - 0.06, -wid), v(x1, deck - 0.06, -wid), sc)
+                    // intrados (underside of the arch), facing down
+                    m.quad(v(x0, yb0, -wid), v(x1, yb1, -wid), v(x1, yb1, wid), v(x0, yb0, wid), sc.scale(0.55))
+                    // voussoirs: alternating ring stones standing a little proud
+                    let vc = if s % 2 == 0 { stone.scale(1.08) } else { stone.scale(0.82) }
+                    m.quad(v(x0, yb0, wid + 0.012), v(x1, yb1, wid + 0.012), v(x1, yb1 + 0.09, wid + 0.012), v(x0, yb0 + 0.09, wid + 0.012), vc)
+                    m.quad(v(x1, yb1, -wid - 0.012), v(x0, yb0, -wid - 0.012), v(x0, yb0 + 0.09, -wid - 0.012), v(x1, yb1 + 0.09, -wid - 0.012), vc)
+                }
+                // pier with cutwater between arches and at the abutments
+                let px = ax0
+                m.box_ao(v(px - 0.1, water - 0.7, -wid - 0.04), v(px + 0.1, deck - 0.1, wid + 0.04), stone.scale(0.85), 0.5)
+            }
+            m.box_ao(v(hl - 0.1, water - 0.7, -wid - 0.04), v(hl + 0.1, deck - 0.1, wid + 0.04), stone.scale(0.85), 0.5)
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------- Karawane
+
+/// Wheel: disc on the local X axis at c, radius r, thickness w, with spokes.
+priv fn wheel(mut m: cityrender.mesh.Mesh, cc: cityrender.V3, r: f32, w: f32, col: cityrender.V3) {
+    let segs: u32 = 10
+    for s in 0..segs {
+        let a0 = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let a1 = (s + 1).to_f32() / segs.to_f32() * cityrender.TAU
+        let p0 = v(0.0, std.f32.sin(a0) * r, std.f32.cos(a0) * r)
+        let p1 = v(0.0, std.f32.sin(a1) * r, std.f32.cos(a1) * r)
+        let i0 = p0.scale(0.78)
+        let i1 = p1.scale(0.78)
+        let hw = v(w * 0.5, 0.0, 0.0)
+        // rim: outer tread and both ring faces
+        m.quad(cc.add(p0).sub(hw), cc.add(p1).sub(hw), cc.add(p1).add(hw), cc.add(p0).add(hw), col.scale(0.8))
+        m.quad(cc.add(i0).add(hw), cc.add(p0).add(hw), cc.add(p1).add(hw), cc.add(i1).add(hw), col)
+        m.quad(cc.add(i1).sub(hw), cc.add(p1).sub(hw), cc.add(p0).sub(hw), cc.add(i0).sub(hw), col)
+        if s % 2 == 0 {
+            let q = p0.scale(0.8)
+            let lo = cc.add(v(-w * 0.3, 0.0, 0.0))
+            let hi = cc.add(q).add(v(w * 0.3, 0.0, 0.0))
+            m.box(v(lo.x, cityrender.minf(lo.y, hi.y) - 0.006, cityrender.minf(lo.z, hi.z) - 0.006), v(hi.x, cityrender.maxf(lo.y, hi.y) + 0.006, cityrender.maxf(lo.z, hi.z) + 0.006), col.scale(0.9))
+        }
+    }
+    m.box(cc.sub(v(w * 0.7, 0.025, 0.025)), cc.add(v(w * 0.7, 0.025, 0.025)), col.scale(0.7))
+}
+
+/// Covered wagon (Planwagen) with a horse, local frame: drawbar towards +Z.
+pub fn wagon(mut m: cityrender.mesh.Mesh, seed: u32) {
+    let wood = c(0x6a4a2e)
+    m.aux(mat_wood(), 0.5)
+    m.box_ao(v(-0.2, 0.13, -0.35), v(0.2, 0.27, 0.35), wood, 0.8)
+    for k in 0..3 {
+        let y = 0.16 + k.to_f32() * 0.04
+        m.box(v(-0.204, y, -0.35), v(0.204, y + 0.006, 0.35), wood.scale(0.7))
+    }
+    for k in 0..4 {
+        let sx: f32 = if k % 2 == 0 { -0.23 } else { 0.23 }
+        let sz: f32 = if k < 2 { -0.24 } else { 0.24 }
+        wheel(mut m, v(sx, 0.11, sz), 0.11, 0.03, wood.scale(0.9))
+    }
+    m.box(v(-0.24, 0.1, -0.25), v(0.24, 0.12, -0.23), wood.scale(0.6))
+    m.box(v(-0.24, 0.1, 0.23), v(0.24, 0.12, 0.25), wood.scale(0.6))
+    // canvas cover: half cylinder over hoops
+    m.aux(mat_plain(), 0.5)
+    let canvas = c(0xe2d6bc).scale(0.92 + rnd(seed, 1) * 0.1)
+    let segs: u32 = 8
+    for s in 0..segs {
+        let a0 = s.to_f32() / segs.to_f32() * cityrender.PI
+        let a1 = (s + 1).to_f32() / segs.to_f32() * cityrender.PI
+        let p0 = v(std.f32.cos(a0) * 0.21, 0.27 + std.f32.sin(a0) * 0.22, 0.0)
+        let p1 = v(std.f32.cos(a1) * 0.21, 0.27 + std.f32.sin(a1) * 0.22, 0.0)
+        let z0: f32 = -0.34
+        let z1: f32 = 0.34
+        m.quad(v(p0.x, p0.y, z1), v(p0.x, p0.y, z0), v(p1.x, p1.y, z0), v(p1.x, p1.y, z1), canvas.scale(0.9 + 0.1 * std.f32.sin(a0)))
+        // hoops
+        m.aux(mat_wood(), 0.5)
+        for hi in 0..3 {
+            let hz = -0.3 + hi.to_f32() * 0.3
+            m.box(v(cityrender.minf(p0.x, p1.x) - 0.006, cityrender.minf(p0.y, p1.y) - 0.006, hz - 0.012), v(cityrender.maxf(p0.x, p1.x) + 0.006, cityrender.maxf(p0.y, p1.y) + 0.006, hz + 0.012), wood.scale(0.8))
+        }
+        m.aux(mat_plain(), 0.5)
+    }
+    // drawbar + horse
+    m.aux(mat_wood(), 0.5)
+    m.box(v(-0.015, 0.14, 0.35), v(0.015, 0.17, 0.75), wood)
+    let horse = if rnd(seed, 2) < 0.5 { c(0x6a4a32) } else { c(0x8a7056) }
+    m.aux(mat_plain(), 0.5)
+    m.box_ao(v(-0.07, 0.2, 0.68), v(0.07, 0.36, 1.04), horse, 0.85)
+    m.box(v(-0.045, 0.3, 1.0), v(0.045, 0.46, 1.1), horse)
+    m.box(v(-0.04, 0.4, 1.08), v(0.04, 0.48, 1.22), horse.scale(1.05))
+    m.box(v(-0.012, 0.36, 0.96), v(0.012, 0.5, 1.06), c(0x2a2018))
+    m.box(v(-0.015, 0.22, 0.62), v(0.015, 0.34, 0.68), c(0x2a2018))
+    for k in 0..4 {
+        let sx: f32 = if k % 2 == 0 { -0.045 } else { 0.045 }
+        let sz: f32 = if k < 2 { 0.72 } else { 0.98 }
+        m.box(v(sx - 0.018, 0.0, sz - 0.018), v(sx + 0.018, 0.22, sz + 0.018), horse.scale(0.85))
+        m.box(v(sx - 0.02, 0.0, sz - 0.02), v(sx + 0.02, 0.03, sz + 0.02), c(0x2a2018))
+    }
+    // sacks and a crate at the tail
+    m.blob(v(-0.1, 0.05, -0.48), v(0.07, 0.06, 0.06), 3, 6, c(0xc8b48a), 0.15, 0.75, seed + 3)
+    m.aux(mat_wood(), 0.5)
+    m.box_ao(v(0.02, 0.0, -0.56), v(0.16, 0.12, -0.42), c(0x8a6a44), 0.8)
+}
+
+pub fn wagons(buildings: [f32], g: cityrender.world.Ground, n: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let nb = buildings.len() / cityrender.world.BS
+    let found = false
+    let dx: f32 = 0.0
+    let dz: f32 = 0.0
+    for bi in 0..nb {
+        let o = bi * cityrender.world.BS
+        if !found && buildings[o + cityrender.world.B_KIND].to_u32() == cityrender.houses.K_MARKET {
+            found = true
+            dx = buildings[o + cityrender.world.B_DOORX]
+            dz = buildings[o + cityrender.world.B_DOORY]
+        }
+    }
+    if !found { return m }
+    for i in 0..n {
+        let a = (i.to_f32() / cityrender.maxf(1.0, n.to_f32())) * cityrender.PI * 0.9 - 0.4
+        let x = dx + 0.5 + std.f32.cos(a) * 1.6
+        let z = dz + 0.5 + std.f32.sin(a) * 1.6 + 0.6
+        m.frame(v(x, g.height(x, z), z), a + cityrender.PI * 0.5)
+        wagon(mut m, i + 11)
+    }
+    m
+}
+
+// ---------------------------------------------------------------- village square (always)
+
+priv fn maypole(mut m: cityrender.mesh.Mesh, seed: u32) {
+    let h: f32 = 3.4
+    let n: u32 = 26
+    m.aux(mat_stone(), 0.5)
+    m.cylinder(v(0.0, -0.1, 0.0), 0.2, 0.18, 0.16, 10, c(0x9a9282))
+    m.aux(mat_wood(), 0.5)
+    for i in 0..n {
+        let y0 = i.to_f32() * (h / n.to_f32())
+        let r = 0.05 - i.to_f32() * 0.0009
+        let col = if (i / 2) % 2 == 0 { c(0x3e5e96) } else { c(0xe8e2d4) }
+        m.cylinder(v(0.0, y0, 0.0), r, r - 0.0009, h / n.to_f32(), 8, col)
+    }
+    // wreath with ribbons, crown of green on top
+    m.aux(mat_plain(), 0.5)
+    let wr: f32 = 0.3
+    for k14 in 0..14 {
+        let k = k14.to_u32()
+        let a = k.to_f32() / 14.0 * cityrender.TAU
+        m.blob(v(std.f32.cos(a) * wr, 2.75, std.f32.sin(a) * wr), v(0.06, 0.045, 0.06), 3, 5, c(0x3f6a36), 0.3, 0.75, seed + k)
+        if k % 2 == 0 {
+            let fc = if k % 3 == 0 { c(0xc8403a) } else if k % 3 == 1 { c(0xe8c040) } else { c(0xf0ece4) }
+            m.blob(v(std.f32.cos(a) * wr, 2.79, std.f32.sin(a) * wr), v(0.03, 0.03, 0.03), 2, 5, fc, 0.0, 0.9, seed + k + 40)
+        }
+    }
+    for k in 0..6 {
+        let a = k.to_f32() / 6.0 * cityrender.TAU + 0.3
+        let p0 = v(std.f32.cos(a) * 0.04, 3.3, std.f32.sin(a) * 0.04)
+        let p1 = v(std.f32.cos(a) * wr, 2.72, std.f32.sin(a) * wr)
+        let rc = if k % 3 == 0 { c(0xc8403a) } else if k % 3 == 1 { c(0xe8c040) } else { c(0x3e5e96) }
+        let s = v(-std.f32.sin(a), 0.0, std.f32.cos(a)).scale(0.012)
+        m.quad(p0.sub(s), p0.add(s), p1.add(s), p1.sub(s), rc)
+        m.quad(p0.add(s), p0.sub(s), p1.sub(s), p1.add(s), rc.scale(0.8))
+        // loose ribbon end
+        let p2 = p1.add(v(0.0, -0.32, 0.0)).add(v(std.f32.cos(a), 0.0, std.f32.sin(a)).scale(0.04))
+        m.quad(p1.sub(s), p1.add(s), p2.add(s), p2.sub(s), rc)
+        m.quad(p1.add(s), p1.sub(s), p2.sub(s), p2.add(s), rc.scale(0.8))
+    }
+    m.cone(v(0.0, h - 0.05, 0.0), 0.16, 0.5, 8, c(0x3a6a34), c(0x4a7a3a))
+    m.cone(v(0.0, h + 0.2, 0.0), 0.11, 0.42, 8, c(0x447440), c(0x52864a))
+}
+
+priv fn square_bench(mut m: cityrender.mesh.Mesh, seed: u32) {
+    let wood = c(0x7a5434)
+    m.aux(mat_wood(), 0.5)
+    m.box(v(-0.21, 0.12, -0.05), v(0.21, 0.145, 0.05), wood)
+    m.box(v(-0.21, 0.17, -0.07), v(0.21, 0.23, -0.05), wood.scale(0.92))
+    for k in 0..2 {
+        let x: f32 = if k == 0 { -0.17 } else { 0.17 }
+        m.aux(mat_stone(), 0.5)
+        m.box(v(x - 0.025, -0.05, -0.05), v(x + 0.025, 0.12, 0.05), c(0x8e8678))
+        m.aux(mat_wood(), 0.5)
+        m.box(v(x - 0.012, 0.12, -0.07), v(x + 0.012, 0.23, -0.05), wood.scale(0.8))
+    }
+    let _ = seed
+}
+
+/// Spot of the standing maypole: plaza tile farthest from any building, surrounded by plaza or road.
+/// (x, z, ok); ok = false when no plaza tile is at least 1.5 tiles from the buildings.
+pub fn maypole_spot(terrain: [u8], buildings: [f32], g: cityrender.world.Ground) -> (f32, f32, bool) {
+    // maypole: plaza tile farthest from any building, surrounded by plaza or road
+    let best_d: f32 = 0.0
+    let bx: f32 = 0.0
+    let bz: f32 = 0.0
+    let nb = buildings.len() / cityrender.world.BS
+    for y in 0..g.h {
+        for x in 0..g.w {
+            if terrain[y * g.w + x] != cityrender.world.T_PLAZA { continue }
+            let ok = true
+            for d in 0..4 {
+                let ddx: i64 = if d == 0 { 1 } else if d == 1 { -1 } else { 0 }
+                let ddy: i64 = if d == 2 { 1 } else if d == 3 { -1 } else { 0 }
+                let t = tt(terrain, g, x.to_i64() + ddx, y.to_i64() + ddy)
+                if t != cityrender.world.T_PLAZA && t != cityrender.world.T_ROAD { ok = false }
+            }
+            if !ok { continue }
+            let dmin: f32 = 1000000000.0
+            for bi in 0..nb {
+                let o = bi * cityrender.world.BS
+                let bw = buildings[o + cityrender.world.B_W]
+                let bh = buildings[o + cityrender.world.B_H]
+                let ddx = cityrender.maxf(0.0, cityrender.absf(x.to_f32() + 0.5 - (buildings[o + cityrender.world.B_X] + bw * 0.5)) - bw * 0.5)
+                let ddz = cityrender.maxf(0.0, cityrender.absf(y.to_f32() + 0.5 - (buildings[o + cityrender.world.B_Y] + bh * 0.5)) - bh * 0.5)
+                dmin = cityrender.minf(dmin, ddx + ddz)
+            }
+            if dmin > best_d {
+                best_d = dmin
+                bx = x.to_f32() + 0.5
+                bz = y.to_f32() + 0.5
+            }
+        }
+    }
+    (bx, bz, best_d >= 1.5)
+}
+
+pub fn square(terrain: [u8], buildings: [f32], g: cityrender.world.Ground, cx: f32, cz: f32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let (bx, bz, ok) = maypole_spot(terrain, buildings, g)
+    if ok {
+        m.frame(v(bx, g.height(bx, bz), bz), 0.3)
+        maypole(mut m, 77)
+    }
+    // benches at the plaza edge facing the centre (grass / meadow tiles next to the square)
+    let chosen: Vec<f32> = []
+    for y in 0..g.h {
+        for x in 0..g.w {
+            if chosen.len() >= 8 { continue }
+            let t = terrain[y * g.w + x]
+            if t != cityrender.world.T_GRASS && t != cityrender.world.T_MEADOW { continue }
+            let adj = false
+            for d in 0..4 {
+                let ddx: i64 = if d == 0 { 1 } else if d == 1 { -1 } else { 0 }
+                let ddy: i64 = if d == 2 { 1 } else if d == 3 { -1 } else { 0 }
+                if tt(terrain, g, x.to_i64() + ddx, y.to_i64() + ddy) == cityrender.world.T_PLAZA { adj = true }
+            }
+            if !adj || hxy(x, y, 9) < 0.4 { continue }
+            let px = x.to_f32() + 0.5
+            let pz = y.to_f32() + 0.5
+            if in_building(buildings, px, pz, 0.3) { continue }
+            let near = false
+            let k: u64 = 0
+            while k + 1 < chosen.len() {
+                let ex = chosen[k] - px
+                let ez = chosen[k + 1] - pz
+                if ex * ex + ez * ez < 16.0 { near = true }
+                k += 2
+            }
+            if near { continue }
+            chosen.push(px)
+            chosen.push(pz)
+            m.frame(v(px, g.height(px, pz), pz), std.f32.atan2(cx - px, cz - pz))
+            square_bench(mut m, (x * 7 + y).to_u32())
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------- build + draw
+
+priv fn emit(mut out: Vec<f32>, id: u32, m: cityrender.mesh.Mesh) {
+    if m.i.len() > 0 { cityrender.mesh.emit_mesh(mut out, id, m) }
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    let _ = props
+    let (cx, cz) = centre(terrain, g)
+    let r = wall_radius(buildings, cx, cz)
+    emit(mut out, M_PAVE, paving(terrain, g, cx, cz, r + 3.0))
+    emit(mut out, M_PAVE_PLAZA, cityrender.terrain.build_pave_overlay(terrain, g, pave_mask(terrain, g, cx, cz, 0.0, false)))
+    // lanterns: posts in one mesh, heads in 4 groups (lit / dark variants)
+    let spots = lantern_spots(terrain, g, cx, cz, r + 1.0)
+    let posts = cityrender.mesh.Mesh.new()
+    let lit: Vec<cityrender.mesh.Mesh> = [cityrender.mesh.Mesh.new(), cityrender.mesh.Mesh.new(), cityrender.mesh.Mesh.new(), cityrender.mesh.Mesh.new()]
+    let dark: Vec<cityrender.mesh.Mesh> = [cityrender.mesh.Mesh.new(), cityrender.mesh.Mesh.new(), cityrender.mesh.Mesh.new(), cityrender.mesh.Mesh.new()]
+    let ns = spots.len() / 2
+    for i in 0..ns {
+        let x = spots[i * 2]
+        let z = spots[i * 2 + 1]
+        let p = v(x, g.height(x, z), z)
+        posts.frame(p, (i % 4).to_f32() * 0.4)
+        lantern_post(mut posts, i.to_u32())
+        let grp = i % 4
+        lit[grp].frame(p, 0.0)
+        lit[grp].aux(mat_glow(), 0.5)
+        lit[grp].box(v(-0.032, 0.625, -0.032), v(0.032, 0.715, 0.032), c(0xffc070))
+        dark[grp].frame(p, 0.0)
+        dark[grp].aux(mat_plain(), 0.5)
+        dark[grp].box(v(-0.032, 0.625, -0.032), v(0.032, 0.715, 0.032), c(0x4a4236))
+    }
+    emit(mut out, M_LANTERN, posts)
+    for k in 0..4 {
+        emit(mut out, M_HEAD_LIT + k.to_u32(), std.mem.replace(mut lit[k], cityrender.mesh.Mesh.new()))
+        emit(mut out, M_HEAD_DARK + k.to_u32(), std.mem.replace(mut dark[k], cityrender.mesh.Mesh.new()))
+    }
+    emit(mut out, M_WALL_LOW, wall(terrain, g, cx, cz, r, false))
+    emit(mut out, M_WALL_DONE, wall(terrain, g, cx, cz, r, true))
+    emit(mut out, M_MARKET, market(terrain, buildings, g, cx, cz))
+    let wb = cityrender.mesh.Mesh.new()
+    cityrender.houses.bridges(mut wb, terrain, g)
+    emit(mut out, M_BRIDGE_WOOD, wb)
+    emit(mut out, M_BRIDGE_STONE, stone_bridges(terrain, g))
+    for n in 1..(MAX_WAGONS + 1) {
+        emit(mut out, M_WAGONS + n - 1, wagons(buildings, g, n))
+    }
+    emit(mut out, M_SQUARE, square(terrain, buildings, g, cx, cz))
+    // point lights of the lantern heads (same 4 groups), drawn in PASS_LIGHTS by lights()
+    let lrec: Vec<Vec<f32>> = [[], [], [], []]
+    for i in 0..ns {
+        let x = spots[i * 2]
+        let z = spots[i * 2 + 1]
+        cityrender.lights.lantern(mut lrec[i % 4], v(x, g.height(x, z) + 0.67, z), 2.8, 1.15, i.to_f32() * 1.37 + 11.0)
+    }
+    for k in 0..4 {
+        cityrender.mesh.emit_instances(mut out, I_LIGHT0 + k.to_u32(), std.mem.replace(mut lrec[k], []))
+    }
+}
+
+/// Lights hook (registry.light_modules): the lit lantern groups as static light buffers.
+pub fn lights(fx: [f32], mut lc: cityrender.cmd.Cmds) {
+    let lg = lit_groups(fx)
+    for k in 0..4 {
+        if k.to_u32() < lg { cityrender.lights.draw_static(mut lc, I_LIGHT0 + k.to_u32()) }
+    }
+}
+
+/// Meshes to draw this frame (ids), from the fx section.
+pub fn visible(fx: [f32]) -> Vec<u32> {
+    let (flags, wag, _, ok) = section(fx)
+    let ids: Vec<u32> = [M_SQUARE]
+    let stone_bridge = ok && (flags & F_BRIDGE) != 0
+    ids.push(if stone_bridge { M_BRIDGE_STONE } else { M_BRIDGE_WOOD })
+    if !ok { return ids }
+    if (flags & F_PAVED) != 0 { ids.push(M_PAVE) }
+    if (flags & F_LANTERNS) != 0 {
+        ids.push(M_LANTERN)
+        let lg = lit_groups(fx)
+        for k4 in 0..4 {
+            let k = k4.to_u32()
+            ids.push(if k < lg { M_HEAD_LIT + k } else { M_HEAD_DARK + k })
+        }
+    }
+    if (flags & F_WALL) != 0 { ids.push(if (flags & F_WALL_DONE) != 0 { M_WALL_DONE } else { M_WALL_LOW }) }
+    if (flags & F_MARKET) != 0 { ids.push(M_MARKET) }
+    if wag > 0 { ids.push(M_WAGONS + wag - 1) }
+    ids
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let _ = inst.len()
+    if pass == cityrender.frame.PASS_TRANSPARENT { return }
+    let ids = visible(fx)
+    let none = cityrender.cmd.NONE
+    if pass == cityrender.frame.PASS_SHADOW {
+        c.prog(cityrender.registry.P_SH_STATIC)
+        for id in ids {
+            // paving is a terrain overlay: no shadow caster
+            if id != M_PAVE { c.draw(id, none, 0, 0) }
+        }
+    } else {
+        // paving overlay first: terrain program, identical depth (LEQUAL), marker in uP.w
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_CULL_BACK)
+        c.prog(cityrender.registry.P_TERRAIN)
+        c.param(1.0, if f.quality == 0 { 0.0 } else { 1.0 }, 0.0, cityrender.terrain.PAVE_MAGIC)
+        c.draw(if ids.contains(M_PAVE) { M_PAVE } else { M_PAVE_PLAZA }, none, 0, 0)
+        c.param(0.0, 0.0, 0.0, 0.0)
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        c.prog(cityrender.registry.P_STATIC)
+        for id in ids {
+            if id != M_PAVE { c.draw(id, none, 0, 0) }
+        }
+    }
+}

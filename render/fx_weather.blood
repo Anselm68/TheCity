@@ -1,0 +1,979 @@
+// Weather, sky and atmosphere (WP5): rain, snow, storm lightning, chimney smoke, morning mist,
+// drifting cloud shadows, wet ground with puddles and splash rings, a richer sky (twilight
+// gradients, sun glow, moon phases, twinkling stars, lit clouds, lightning bolts) and the
+// fog of war over unexplored land.
+//
+// Everything animated runs on the GPU from static instance buffers (positions are wrapped around
+// the camera target in the vertex shader), so the per-frame cost in Blood is a few commands.
+// The weather itself is a pure function of (day, minute, season, host-smoothed storm), see `state`.
+//
+// Ids: meshes / instance buffers 300..319, programs 120..129 (fx module k = 11).
+// fx section (k = 11): fx[22] = offset, fx[23] = float count; layout:
+//   0 storm 0..1 (smoothed by the host)   1 storm wetness 0..1 (slow decay, host)
+//   2 day of year (1..360)                3 weather seed (year / crop-weather, any float)
+//   4 forced lightning flash (debug, 0 = off)   5 forced precipitation override (-1 = auto)
+// Fog of war: unexplored tiles arrive in the build `props` as pseudo-props of kind KNOWN_KIND
+// ([KNOWN_KIND, x, y, 0]); other modules ignore unknown prop kinds.
+namespace cityrender.fx.weather
+
+pub const M_QUAD: u32 = 300
+pub const M_PRECIP: u32 = 301
+pub const M_SMOKE: u32 = 302
+pub const M_MIST: u32 = 303
+pub const M_FOW: u32 = 304
+
+pub const P_SKYX: u32 = 120
+pub const P_RAIN: u32 = 121
+pub const P_SNOW: u32 = 122
+pub const P_SMOKE: u32 = 123
+pub const P_GROUND: u32 = 124
+pub const P_MIST: u32 = 125
+pub const P_FLASH: u32 = 126
+pub const P_FOW: u32 = 127
+pub const P_BOVER: u32 = 128
+
+/// fx section index of this module (fx[2k], fx[2k+1])
+pub const FX_K: u64 = 11
+/// pseudo-prop kind carrying one unexplored tile
+pub const KNOWN_KIND: u32 = 97
+/// static precipitation particles (rain uses up to all, snow up to all)
+pub const N_PRECIP: u64 = 6000
+/// smoke puffs per chimney
+pub const PUFFS: u64 = 9
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn clamp01(x: f32) -> f32 { cityrender.clampf(x, 0.0, 1.0) }
+
+/// Weather of the current moment.
+@derive(Copy)
+pub struct Weather {
+    storm: f32
+    rain: f32
+    snow: f32
+    overcast: f32
+    wet: f32
+    cover: f32
+    wind_x: f32
+    wind_z: f32
+    wind: f32
+    mist: f32
+    smoke: f32
+    flash: f32
+    day: f32
+    moon_phase: f32
+}
+
+/// fx section of this module as (offset, count), (0, 0) when absent.
+priv fn section(fx: [f32]) -> (u64, u64) {
+    let zero: u64 = 0
+    if fx.len() < 2 * FX_K + 2 { return (zero, zero) }
+    let off = fx[2 * FX_K]
+    let cnt = fx[2 * FX_K + 1]
+    if off < 1.0 || cnt < 1.0 { return (zero, zero) }
+    let o = off.to_u64()
+    let n = cnt.to_u64()
+    if o + n > fx.len() { return (zero, zero) }
+    (o, n)
+}
+
+priv fn fxv(fx: [f32], k: u64, dflt: f32) -> f32 {
+    let (o, n) = section(fx)
+    if n > k { fx[o + k] } else { dflt }
+}
+
+/// Precipitation base intensity of a whole day (0 = dry day). Winter days snow, others rain.
+pub fn day_precip(day: u32, season: u32, seed: u32) -> f32 {
+    let h = cityrender.hash1(day.wrapping_mul(7919).wrapping_add(seed.wrapping_mul(31337)).wrapping_add(11))
+    let p: f32 = if season == 0 { 0.13 } else if season == 1 { 0.08 } else if season == 2 { 0.17 } else { 0.32 }
+    if h < p { 0.35 + 0.6 * cityrender.hash1(day.wrapping_mul(131).wrapping_add(seed.wrapping_mul(7)).wrapping_add(5)) } else { 0.0 }
+}
+
+/// Showers come and go during a rainy day; snow falls more steadily.
+priv fn shower(day: u32, minute: f32, snowy: bool) -> f32 {
+    let n = cityrender.vnoise(minute / 75.0, day.to_f32() * 3.1, 77)
+    if snowy { 0.55 + 0.45 * cityrender.sstep(0.2, 0.7, n) } else { cityrender.sstep(0.32, 0.62, n) }
+}
+
+/// Precipitation from the calendar at (day, minute), blended across midnight.
+priv fn calendar_precip(day: u32, minute: f32, season: u32, seed: u32) -> f32 {
+    let snowy = season == 3
+    let a = day_precip(day, season, seed) * shower(day, minute, snowy)
+    let b = day_precip(day + 1, season, seed) * shower(day + 1, minute - 1440.0, snowy)
+    cityrender.mixf(a, b, cityrender.sstep(1350.0, 1440.0, minute))
+}
+
+/// Hours of daylight (same table as light.blood) → sunrise minute.
+priv fn sunrise_minute(season: u32) -> f32 {
+    let len: f32 = if season == 0 { 13.5 } else if season == 1 { 16.0 } else if season == 2 { 11.5 } else { 9.0 }
+    (12.6 - len * 0.5) * 60.0
+}
+
+/// Deterministic lightning: per 3.1 s bucket a strike with probability ~storm, double flicker.
+pub fn lightning(time: f32, storm: f32) -> f32 {
+    if storm < 0.05 { return 0.0 }
+    let period: f32 = 3.1
+    let b = (time / period).floor()
+    let bi = (b.to_i64() + 1000000).to_u64().to_u32()
+    let h = cityrender.hash1(bi.wrapping_mul(17).wrapping_add(3))
+    if h > storm * 0.42 { return 0.0 }
+    let t0 = b * period + cityrender.hash1(bi.wrapping_mul(29).wrapping_add(7)) * 1.6
+    let dt = time - t0
+    if dt < 0.0 { return 0.0 }
+    let f1 = std.f32.exp(-dt * 10.0)
+    let d2 = dt - 0.16
+    let f2: f32 = if d2 > 0.0 { 0.75 * std.f32.exp(-d2 * 13.0) } else { 0.0 }
+    (f1 + f2) * (0.6 + 0.6 * cityrender.hash1(bi.wrapping_mul(43).wrapping_add(1)))
+}
+
+/// The weather now. `day_in`/`storm_in` are fallbacks when the host did not fill the fx section.
+pub fn state(minute: f32, season: u32, time: f32, day_in: f32, storm_in: f32, fx: [f32]) -> Weather {
+    let storm = clamp01(fxv(fx, 0, storm_in))
+    let storm_wet = clamp01(fxv(fx, 1, storm))
+    let dayf = cityrender.maxf(1.0, fxv(fx, 2, day_in))
+    let seed = (cityrender.absf(fxv(fx, 3, 0.0)) * 97.0).floor().to_u32()
+    let force_flash = fxv(fx, 4, 0.0)
+    let force_p = fxv(fx, 5, -1.0)
+    let day = dayf.floor().to_u32()
+    let cal = if force_p >= 0.0 { force_p } else { calendar_precip(day, minute, season, seed) }
+    let precip = cityrender.maxf(cal, storm)
+    let winter = season == 3
+    let rain: f32 = if winter { 0.0 } else { precip }
+    let snow: f32 = if winter { precip } else { 0.0 }
+    // wetness lingers after rain: sample the calendar back in time (stateless)
+    let past = cityrender.maxf(calendar_precip(day, minute - 45.0, season, seed) * 0.85,
+        cityrender.maxf(calendar_precip(day, minute - 120.0, season, seed) * 0.6, calendar_precip(day, minute - 240.0, season, seed) * 0.35))
+    let wet: f32 = if winter { 0.0 } else { clamp01(cityrender.maxf(cityrender.maxf(rain * 1.2, past), storm_wet)) }
+    let overcast = clamp01(cityrender.maxf(storm, cityrender.maxf(rain * 0.85, snow * 0.65)))
+    let dn = cityrender.vnoise(dayf * 0.37, 1.7, seed.wrapping_add(5))
+    let cover = clamp01(0.22 + 0.4 * dn + 0.12 * std.f32.sin(time * 0.011 + dayf) + overcast * 0.6)
+    // wind: slowly turning, stronger in storms
+    let wa = cityrender.vnoise(dayf * 0.21 + time * 0.0008, 4.2, seed.wrapping_add(9)) * cityrender.TAU * 2.0
+    let wind = 0.25 + 0.35 * cityrender.vnoise(dayf * 0.5, time * 0.003, seed.wrapping_add(13)) + storm * 0.9 + rain * 0.2
+    // morning mist (bell around sunrise; autumn strongest), a touch at dusk over water
+    let sr = sunrise_minute(season)
+    let morning = cityrender.sstep(sr - 90.0, sr - 10.0, minute) * (1.0 - cityrender.sstep(sr + 60.0, sr + 200.0, minute))
+    let sf: f32 = if season == 0 { 0.8 } else if season == 1 { 0.5 } else if season == 2 { 1.0 } else { 0.65 }
+    let dusk = cityrender.sstep(1140.0, 1290.0, minute) * 0.3
+    let mist = clamp01((morning * sf + dusk) * (0.55 + 0.45 * cityrender.hash1(day.wrapping_add(seed).wrapping_mul(97))) * (1.0 - cityrender.minf(1.0, storm + rain * 0.5)))
+    // chimney smoke: cooking times and cold seasons
+    let cook = cityrender.sstep(330.0, 400.0, minute) * (1.0 - cityrender.sstep(480.0, 560.0, minute))
+        + cityrender.sstep(1000.0, 1080.0, minute) * (1.0 - cityrender.sstep(1320.0, 1400.0, minute))
+    let cold: f32 = if winter { 0.45 } else if season == 2 { 0.2 } else if season == 0 { 0.1 } else { 0.0 }
+    let smoke = clamp01(0.22 + cook * 0.5 + cold)
+    let fl = if force_flash > 0.0 { force_flash } else { lightning(time, storm) }
+    Weather {
+        storm, rain, snow, overcast, wet, cover,
+        wind_x: std.f32.cos(wa) * wind, wind_z: std.f32.sin(wa) * wind, wind,
+        mist, smoke, flash: fl, day: dayf,
+        moon_phase: ((dayf + seed.to_f32() * 0.37) / 29.53) - ((dayf + seed.to_f32() * 0.37) / 29.53).floor(),
+    }
+}
+
+/// Two small signed values (|v| < 4) packed into one float (for the single per-draw vec4).
+pub fn pack2(a: f32, b: f32) -> f32 {
+    let qa = ((cityrender.clampf(a, -3.99, 3.99) + 4.0) * 100.0 + 0.5).floor()
+    let qb = ((cityrender.clampf(b, -3.99, 3.99) + 4.0) * 100.0 + 0.5).floor()
+    qa * 1000.0 + qb
+}
+
+// ---------------------------------------------------------------- scene build
+
+priv fn hrnd(seed: u32, k: u32) -> f32 { cityrender.hash1(seed.wrapping_mul(7919).wrapping_add(k.wrapping_mul(104729))) }
+
+/// Chimney tops of the houses (same placement as houses.house_body), 3 floats each.
+pub fn chimneys(buildings: [f32], g: cityrender.world.Ground) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let bs = cityrender.world.BS
+    let n = buildings.len() / bs
+    for i in 0..n {
+        let o = i * bs
+        if buildings[o + cityrender.world.B_KIND].to_u32() != cityrender.houses.K_HOUSE { continue }
+        let x = buildings[o + cityrender.world.B_X]
+        let y = buildings[o + cityrender.world.B_Y]
+        let bw = buildings[o + cityrender.world.B_W]
+        let bh = buildings[o + cityrender.world.B_H]
+        let seed = buildings[o + cityrender.world.B_SEED].to_u32()
+        let yaw0 = cityrender.world.door_yaw(buildings, o)
+        let sideways = cityrender.absf(std.f32.sin(yaw0)) > 0.5
+        let W = if sideways { bh } else { bw }
+        let D = if sideways { bw } else { bh }
+        let cx = x + bw * 0.5
+        let cz = y + bh * 0.5
+        let base = g.height(cx, cz)
+        let yaw = yaw0 + (hrnd(seed, 99) - 0.5) * 2.0 * 0.16
+        let s = cityrender.houses.house_style(buildings, o)
+        if !s.chimney { continue }
+        let hw = W * 0.5 - s.inset
+        let hd = D * 0.5 - s.inset
+        let wh = s.floors * s.fh + 0.1
+        let diff = cityrender.absf(hw - hd)
+        let along_x = hw > hd + 0.01 || (diff <= 0.01 && hrnd(s.seed, 30) < 0.5)
+        let ridge = wh + (if along_x { hd } else { hw }) * s.pitch
+        let lx = if along_x { (hrnd(s.seed, 31) - 0.5) * hw } else { -hw * 0.3 }
+        let lz = if along_x { -hd * 0.35 } else { 0.0 }
+        let cs = std.f32.cos(yaw)
+        let sn = std.f32.sin(yaw)
+        out.push(cx + lx * cs + lz * sn)
+        out.push(base + ridge + 0.17)
+        out.push(cz - lx * sn + lz * cs)
+    }
+    out
+}
+
+priv fn push16(mut d: Vec<f32>, a: f32, b: f32, c: f32, e: f32, f: f32, g: f32) {
+    d.push(a)
+    d.push(b)
+    d.push(c)
+    d.push(e)
+    d.push(f)
+    d.push(g)
+    for k in 0..10 { d.push(0.0) }
+}
+
+/// Unit quad (corners ±1 in x/y) shared by every particle kind.
+priv fn quad_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let n = v(0.0, 0.0, 1.0)
+    let w = v(1.0, 1.0, 1.0)
+    let a = m.raw(v(-1.0, -1.0, 0.0), n, w)
+    let b = m.raw(v(1.0, -1.0, 0.0), n, w)
+    let c = m.raw(v(1.0, 1.0, 0.0), n, w)
+    let d = m.raw(v(-1.0, 1.0, 0.0), n, w)
+    m.tri(a, b, c)
+    m.tri(a, c, d)
+    m
+}
+
+/// Water surface (or ground) height at a tile centre.
+priv fn surface(g: cityrender.world.Ground, terrain: [u8], x: u64, z: u64) -> f32 {
+    let gh = g.height(x.to_f32() + 0.5, z.to_f32() + 0.5)
+    if terrain[z * g.w + x] == cityrender.world.T_WATER {
+        let ix = x * cityrender.world.R + 1
+        let iz = z * cityrender.world.R + 1
+        let k = iz * g.vw + ix
+        if k < g.lv.len() { return cityrender.maxf(gh, g.lv[k]) }
+    }
+    gh
+}
+
+/// Mist patches: over water, wet meadows and fields near water, low ground.
+priv fn mist_instances(terrain: [u8], g: cityrender.world.Ground) -> Vec<f32> {
+    let d: Vec<f32> = []
+    let w = g.w
+    let h = g.h
+    let step: u64 = 2
+    let z: u64 = 0
+    while z < h {
+        let x: u64 = 0
+        while x < w {
+            let t = terrain[z * w + x]
+            let near_w = g.dist[z * w + x] < 4.0
+            let r = cityrender.hash1((z * w + x).to_u32().wrapping_mul(13).wrapping_add(7))
+            let want = t == cityrender.world.T_WATER || (near_w && (t == cityrender.world.T_MEADOW || t == cityrender.world.T_GRASS || t == cityrender.world.T_FIELD) && r < 0.75)
+                || ((t == cityrender.world.T_FIELD || t == cityrender.world.T_MEADOW) && r < 0.3)
+            if want {
+                let jx = cityrender.hash1((z * w + x).to_u32().wrapping_mul(31).wrapping_add(1)) * 2.0
+                let jz = cityrender.hash1((z * w + x).to_u32().wrapping_mul(37).wrapping_add(2)) * 2.0
+                let px = x.to_f32() + jx
+                let pz = z.to_f32() + jz
+                let y = surface(g, terrain, x, z)
+                let rad = 2.4 + r * 2.2
+                push16(mut d, px, y + 0.12 + r * 0.2, pz, r * 37.0, rad, if t == cityrender.world.T_WATER { 1.0 } else { 0.7 })
+            }
+            x += step
+        }
+        z += step
+    }
+    d
+}
+
+/// Soft cloud bank over unexplored tiles (pseudo-props of kind KNOWN_KIND).
+pub fn fow_mesh(props: [f32], g: cityrender.world.Ground) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = g.w
+    let h = g.h
+    let u: Vec<f32> = Vec.filled(w * h, 0.0)
+    let n = props.len() / cityrender.world.PS
+    let any = false
+    for i in 0..n {
+        let o = i * cityrender.world.PS
+        if props[o].to_u32() != KNOWN_KIND { continue }
+        let x = props[o + 1].to_i64()
+        let y = props[o + 2].to_i64()
+        if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { continue }
+        u[y.to_u64() * w + x.to_u64()] = 1.0
+        any = true
+    }
+    if !any { return m }
+    // soften the border (3 box blurs ≈ gaussian)
+    for pass in 0..3 {
+        let t: Vec<f32> = Vec.filled(w * h, 0.0)
+        for y in 0..h {
+            for x in 0..w {
+                let s: f32 = 0.0
+                let c: f32 = 0.0
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        let xx = x.to_i64() + dx.to_i64() - 1
+                        let yy = y.to_i64() + dy.to_i64() - 1
+                        if xx < 0 || yy < 0 || xx >= w.to_i64() || yy >= h.to_i64() { continue }
+                        s += u[yy.to_u64() * w + xx.to_u64()]
+                        c += 1.0
+                    }
+                }
+                t[y * w + x] = s / c
+            }
+        }
+        u = t
+    }
+    // vertices at tile corners
+    let vw = w + 1
+    let vh = h + 1
+    let val: Vec<f32> = Vec.filled(vw * vh, 0.0)
+    for y in 0..vh {
+        for x in 0..vw {
+            let s: f32 = 0.0
+            for k in 0..4 {
+                let xx = cityrender.clampf(x.to_f32() - 1.0 + (k % 2).to_f32(), 0.0, (w - 1).to_f32()).to_u64()
+                let yy = cityrender.clampf(y.to_f32() - 1.0 + (k / 2).to_f32(), 0.0, (h - 1).to_f32()).to_u64()
+                s += u[yy * w + xx]
+            }
+            val[y * vw + x] = s * 0.25
+        }
+    }
+    let idx: Vec<u32> = Vec.filled(vw * vh, 0)
+    let white = v(1.0, 1.0, 1.0)
+    for y in 0..vh {
+        for x in 0..vw {
+            let a = val[y * vw + x]
+            let xf = x.to_f32()
+            let zf = y.to_f32()
+            let lump = cityrender.fbm(xf * 0.35, zf * 0.35, 23, 3)
+            let lift = std.f32.pow(a, 0.7) * (2.6 + 2.6 * lump)
+            let yv = g.height(xf, zf) + 0.08 + lift
+            m.aux(a, lump)
+            idx[y * vw + x] = m.raw(v(xf, yv, zf), v(0.0, 1.0, 0.0), white)
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let a = idx[y * vw + x]
+            let b = idx[y * vw + x + 1]
+            let c = idx[(y + 1) * vw + x + 1]
+            let d = idx[(y + 1) * vw + x]
+            let mx = cityrender.maxf(cityrender.maxf(val[y * vw + x], val[y * vw + x + 1]), cityrender.maxf(val[(y + 1) * vw + x + 1], val[(y + 1) * vw + x]))
+            if mx < 0.02 { continue }
+            m.tri(a, c, b)
+            m.tri(a, d, c)
+        }
+    }
+    m
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    cityrender.mesh.emit_mesh(mut out, M_QUAD, quad_mesh())
+    // precipitation seeds in the unit cube (+ per-particle random)
+    let pd: Vec<f32> = []
+    for i in 0..N_PRECIP {
+        let k = i.to_u32()
+        push16(mut pd, cityrender.hash1(k * 4 + 1), cityrender.hash1(k * 4 + 2), cityrender.hash1(k * 4 + 3), cityrender.hash1(k * 4 + 4), 0.0, 0.0)
+    }
+    cityrender.mesh.emit_instances(mut out, M_PRECIP, pd)
+    // chimney smoke puffs
+    let ch = chimneys(buildings, g)
+    let sd: Vec<f32> = []
+    let nc = ch.len() / 3
+    for c in 0..nc {
+        let s = cityrender.hash1(c.to_u32() * 7 + 3)
+        for p in 0..PUFFS {
+            let ph = (p.to_f32() + cityrender.hash1((c * PUFFS + p).to_u32() + 99) * 0.6) / PUFFS.to_f32()
+            push16(mut sd, ch[c * 3], ch[c * 3 + 1], ch[c * 3 + 2], ph + s, s, 0.8 + 0.4 * cityrender.hash1((c * PUFFS + p).to_u32() * 5 + 1))
+        }
+    }
+    cityrender.mesh.emit_instances(mut out, M_SMOKE, sd)
+    cityrender.mesh.emit_instances(mut out, M_MIST, mist_instances(terrain, g))
+    cityrender.mesh.emit_mesh(mut out, M_FOW, fow_mesh(props, g))
+}
+
+// ---------------------------------------------------------------- per frame
+
+/// Moon position in the sky for display: rises in the east at dusk, sets in the west at dawn,
+/// kept fairly low so a tilted camera sees it. Returns (azimuth rad, elevation rad).
+priv fn moon_sky(minute: f32) -> (f32, f32) {
+    let m = if minute < 720.0 { minute + 1440.0 } else { minute }
+    let s = cityrender.clampf((m - 1080.0) / 720.0, 0.0, 1.0)
+    let az = (0.15 + s * 0.7) * cityrender.PI
+    let el = 0.06 + std.f32.sin(s * cityrender.PI) * 0.13
+    (az, el)
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let wx = state(f.minute, f.season, f.time, 1.0, 0.0, fx)
+    let none = cityrender.cmd.NONE
+    let wp = pack2(wx.wind_x, wx.wind_z)
+    if pass == cityrender.frame.PASS_OPAQUE {
+        // ground overlay: cloud shadows, wet darkening, puddles, splash rings
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+        c.prog(P_GROUND)
+        c.param(wx.wet, wx.cover, wx.rain, wp)
+        c.draw(cityrender.registry.M_TERRAIN, none, 0, 0)
+        c.prog(P_BOVER)
+        c.draw(cityrender.registry.M_BUILDINGS, none, 0, 0)
+        // richer sky over the base sky: only where nothing was drawn (depth still at the far plane)
+        c.state(cityrender.cmd.S_DEPTH_TEST)
+        c.prog(P_SKYX)
+        let (maz, mel) = moon_sky(f.minute)
+        c.param(maz * 1000.0, mel, wx.moon_phase, cityrender.minf(wx.cover, 0.999) + (wx.flash * 100.0).floor())
+        c.fullscreen()
+    } else if pass == cityrender.frame.PASS_TRANSPARENT {
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+        // fog of war cloud bank
+        c.prog(P_FOW)
+        c.param(wx.wind_x, wx.wind_z, wx.flash, 0.0)
+        c.draw(M_FOW, none, 0, 0)
+        if wx.mist > 0.01 {
+            c.prog(P_MIST)
+            c.param(wx.mist, wp, 0.0, 0.0)
+            c.draw(M_QUAD, M_MIST, 0, none)
+        }
+        if wx.smoke > 0.01 {
+            c.prog(P_SMOKE)
+            c.param(wx.smoke, wp, wx.wind, 0.0)
+            c.draw(M_QUAD, M_SMOKE, 0, none)
+        }
+        let ty = cityrender.clampf(f.target.y, -9.0, 30.0)
+        // fewer particles on low quality
+        let pq: f32 = if f.quality == 0 { 0.4 } else if f.quality == 1 { 0.75 } else { 1.0 }
+        if wx.snow > 0.01 {
+            let n = (N_PRECIP.to_f32() * pq * cityrender.clampf(wx.snow * 1.1, 0.0, 1.0)).to_u32()
+            c.prog(P_SNOW)
+            c.param(f.target.x, f.target.z, ((ty + 10.0) * 100.0).floor() + cityrender.minf(wx.snow, 0.999), wp)
+            if n > 0 { c.draw(M_QUAD, M_PRECIP, 0, n) }
+        }
+        if wx.rain > 0.01 {
+            let n = (N_PRECIP.to_f32() * pq * cityrender.clampf(wx.rain, 0.0, 1.0)).to_u32()
+            c.prog(P_RAIN)
+            c.param(f.target.x, f.target.z, ((ty + 10.0) * 100.0).floor() + cityrender.minf(wx.rain, 0.999), wp)
+            if n > 0 { c.draw(M_QUAD, M_PRECIP, 0, n) }
+        }
+        if wx.flash > 0.01 {
+            // lightning flash + storm gloom, additive in HDR (no depth)
+            c.state(cityrender.cmd.S_ADD)
+            c.prog(P_FLASH)
+            c.param(wx.flash, wx.overcast, wx.rain, wx.snow)
+            c.fullscreen()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- shaders
+
+pub fn program(id: u32, stage: u32) -> str {
+    let vs = stage == 0
+    let body = if id == P_SKYX { if vs { cityrender.shaders.FULL_VS } else { SKY_FS } }
+        else if id == P_FLASH { if vs { cityrender.shaders.FULL_VS } else { FLASH_FS } }
+        else if id == P_RAIN { if vs { PARTICLE_VS } else { RAIN_FS } }
+        else if id == P_SNOW { if vs { PARTICLE_VS } else { SNOW_FS } }
+        else if id == P_SMOKE { if vs { PARTICLE_VS } else { SMOKE_FS } }
+        else if id == P_MIST { if vs { PARTICLE_VS } else { MIST_FS } }
+        else if id == P_GROUND || id == P_BOVER { if vs { OVERLAY_VS } else { GROUND_FS } }
+        else if id == P_FOW { if vs { OVERLAY_VS } else { FOW_FS } }
+        else { "" }
+    if body.is_empty() { return "" }
+    let def = if id == P_RAIN { "#define WX_RAIN\n" }
+        else if id == P_SNOW { "#define WX_SNOW\n" }
+        else if id == P_SMOKE { "#define WX_SMOKE\n" }
+        else if id == P_MIST { "#define WX_MIST\n" }
+        else if id == P_BOVER { "#define WX_BUILDINGS\n" }
+        else { "" }
+    let out = def.clone()
+    out.push(WX_COMMON)
+    out.push(body)
+    out
+}
+
+pub const WX_COMMON: str = r#"
+vec2 unpackW(float w) {
+  float a = floor(w / 1000.0);
+  float b = w - a * 1000.0;
+  return vec2(a, b) / 100.0 - 4.0;
+}
+vec3 fogW(vec3 c, vec3 w) {
+  float d = length(U_CAM - w);
+  float f = 1.0 - exp(-max(0.0, d - U_FOGSTART) * U_FOGDENS);
+  return mix(c, fogColor(normalize(w - U_CAM)), clamp(f, 0.0, 1.0));
+}
+float fogAmt(vec3 w) {
+  float d = length(U_CAM - w);
+  return clamp(1.0 - exp(-max(0.0, d - U_FOGSTART) * U_FOGDENS), 0.0, 1.0);
+}
+"#
+
+// Instanced camera-facing particles. iA = (x, y, z, phase/seed), iB = (seed, scale, kind, 0).
+pub const PARTICLE_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+out vec2 vQ;
+out vec3 vW;
+out float vA;
+out float vS;
+out float vT;
+void main() {
+  vec2 q = aPos.xy;
+  vQ = q;
+  vec3 c;
+  vec3 R;
+  vec3 Up;
+  float t = U_TIME;
+#if defined(WX_RAIN) || defined(WX_SNOW)
+  // particles live in a box around the camera target and wrap as it moves
+  vec3 tgt = vec3(uP.x, floor(uP.z) / 100.0 - 10.0, uP.y);
+  float amt = fract(uP.z);
+  vec2 wind = unpackW(uP.w);
+  float dist = length(U_CAM - tgt);
+  float B = clamp(dist * 1.3, 14.0, 56.0);
+  float H = B * 0.5 + 6.0;
+#if defined(WX_RAIN)
+  float speed = 11.0 + 3.0 * iA.w;
+#else
+  float speed = 0.9 + 0.6 * iA.w;
+#endif
+  float y01 = fract(iA.y - t * speed / H);
+  float h = y01 * H;
+  vec2 drift = wind * h * (0.12 + 0.5 * (1.0 - step(1.5, speed))) ;
+#if defined(WX_SNOW)
+  drift += vec2(sin(t * 0.9 + iA.w * 6.3 + h * 0.7), cos(t * 0.7 + iA.x * 9.0)) * 0.35;
+  drift += wind * t * 0.35;
+#else
+  drift += wind * t * 1.2;
+#endif
+  vec2 p = iA.xz * B + drift;
+  p = tgt.xz + (fract((p - tgt.xz) / B + 0.5) - 0.5) * B;
+  c = vec3(p.x, tgt.y - 3.0 + h, p.y);
+  vec3 toC = U_CAM - c;
+  float dc = length(toC);
+  // fade at the box edges, at the top and with distance from the target
+  float edge = 1.0 - smoothstep(0.32, 0.5, max(abs(p.x - tgt.x), abs(p.y - tgt.z)) / B);
+  vA = amt * edge * smoothstep(0.0, 0.08, y01) * smoothstep(1.0, 0.85, y01);
+#if defined(WX_RAIN)
+  vec3 ax = normalize(vec3(wind.x * 0.12, -1.0, wind.y * 0.12));
+  R = normalize(cross(ax, toC));
+  Up = -ax;
+  float wid = max(0.006, dc * 0.0008);
+  float len = 0.28 + 0.25 * iA.w;
+  vec3 pos = c + R * q.x * wid + Up * q.y * len;
+  vA *= 0.2 + 0.2 * iA.w;
+#else
+  R = normalize(cross(vec3(0.0, 1.0, 0.0), toC));
+  Up = normalize(cross(toC, R));
+  float sz = max(0.028 + 0.035 * iA.w, dc * 0.0024);
+  vec3 pos = c + (R * q.x + Up * q.y) * sz;
+  vA *= smoothstep(1.5, 5.0, dc);
+#endif
+  vS = iA.w;
+  vT = y01;
+#else
+  vec3 base = iA.xyz;
+#if defined(WX_SMOKE)
+  vec2 wind = unpackW(uP.y);
+  float age = fract(t * 0.085 + iA.w);
+  float rise = age * (1.7 - min(uP.z, 1.2) * 0.5) - age * age * 0.3;
+  c = base + vec3(0.0, rise, 0.0);
+  c.xz += wind * (age * age * 1.1 + age * 0.15);
+  c.x += sin(t * 0.6 + iB.x * 20.0 + age * 4.0) * 0.07 * age;
+  c.z += cos(t * 0.5 + iB.x * 13.0 + age * 3.0) * 0.06 * age;
+  float sz = (0.07 + age * 0.4) * iB.y;
+  vec3 toC = U_CAM - c;
+  R = normalize(cross(vec3(0.0, 1.0, 0.0), toC));
+  Up = normalize(cross(toC, R));
+  float rot = iB.x * 6.28 + age * 1.5;
+  vec2 rq = vec2(q.x * cos(rot) - q.y * sin(rot), q.x * sin(rot) + q.y * cos(rot));
+  vec3 pos = c + (R * rq.x + Up * rq.y) * sz;
+  vA = (0.3 + 0.7 * uP.x) * smoothstep(0.0, 0.1, age) * pow(1.0 - age, 1.2);
+  vS = iB.x + floor(t * 0.085 + iA.w) * 0.37;
+  vT = age;
+#else
+  // mist: flat patches hovering over the ground / water, drifting with the wind
+  vec2 wind = unpackW(uP.y);
+  float rot = iA.w;
+  vec2 rq = vec2(q.x * cos(rot) - q.y * sin(rot), q.x * sin(rot) + q.y * cos(rot));
+  c = base;
+  c.xz += wind * sin(t * 0.03 + iA.w) * 1.2 + vec2(sin(t * 0.05 + iA.w * 3.0), cos(t * 0.04 + iA.w)) * 0.4;
+  vec3 pos = c + vec3(rq.x, 0.0, rq.y) * iB.x;
+  vA = uP.x * iB.y;
+  vS = iA.w;
+  vT = 0.0;
+#endif
+#endif
+  vW = pos;
+  gl_Position = U_VP * vec4(pos, 1.0);
+}
+"#
+
+pub const RAIN_FS: str = r#"
+in vec2 vQ;
+in vec3 vW;
+in float vA;
+in float vS;
+in float vT;
+out vec4 o;
+void main() {
+  float a = vA * (1.0 - abs(vQ.x)) * smoothstep(-1.0, 0.2, vQ.y) * smoothstep(1.0, 0.7, vQ.y);
+  vec3 sky = mix(U_HORIZON, U_ZENITH, 0.4);
+  vec3 c = sky * 1.25 + U_SUNCOL * 0.15 + vec3(0.5, 0.55, 0.7) * U_NIGHT * 0.15;
+  c = mix(c, fogColor(normalize(vW - U_CAM)), fogAmt(vW) * 0.6);
+  o = vec4(c, a);
+}
+"#
+
+pub const SNOW_FS: str = r#"
+in vec2 vQ;
+in vec3 vW;
+in float vA;
+in float vS;
+in float vT;
+out vec4 o;
+void main() {
+  float r = length(vQ);
+  float a = vA * smoothstep(1.0, 0.35, r) * 0.95;
+  if (a < 0.003) discard;
+  vec3 amb = mix(U_HEMIDN, U_HEMIUP, 0.75);
+  vec3 c = vec3(0.95, 0.97, 1.0) * (amb * 1.35 + U_SUNCOL * 0.35) + vec3(0.35, 0.4, 0.55) * U_NIGHT * 0.2;
+  c = mix(c, fogColor(normalize(vW - U_CAM)), fogAmt(vW) * 0.5);
+  o = vec4(c, a);
+}
+"#
+
+pub const SMOKE_FS: str = r#"
+in vec2 vQ;
+in vec3 vW;
+in float vA;
+in float vS;
+in float vT;
+out vec4 o;
+void main() {
+  float r = length(vQ);
+  float n = fbm2(vQ * 1.7 + vec2(vS * 13.1, vS * 7.7) + vT * 1.5);
+  float a = (1.0 - smoothstep(0.15, 1.0, r + (n - 0.5) * 0.6)) * vA * 0.9;
+  if (a < 0.003) discard;
+  // lit from above: sun on the upper side, ambient below; fresh smoke darker (soot), old smoke pale
+  float up = clamp(vQ.y * 0.5 + 0.5 + (n - 0.5) * 0.4, 0.0, 1.0);
+  vec3 alb = mix(vec3(0.42, 0.4, 0.4), vec3(0.86, 0.86, 0.88), smoothstep(0.0, 0.45, vT));
+  vec3 amb = mix(U_HEMIDN, U_HEMIUP, 0.45 + up * 0.4);
+  vec3 c = alb * (amb * 1.05 + U_SUNCOL * (0.25 + 0.3 * up) * (1.0 - U_NIGHT));
+  // warm hearth glow at the chimney mouth after dark
+  c += vec3(1.0, 0.45, 0.15) * U_NIGHT * (1.0 - smoothstep(0.0, 0.18, vT)) * 0.6;
+  o = vec4(fogW(c, vW), a);
+}
+"#
+
+pub const MIST_FS: str = r#"
+in vec2 vQ;
+in vec3 vW;
+in float vA;
+in float vS;
+in float vT;
+out vec4 o;
+void main() {
+  float r = length(vQ);
+  float n = fbm2(vW.xz * 0.35 + vec2(U_TIME * 0.02, U_TIME * 0.013) + vS);
+  float a = smoothstep(1.0, 0.0, r) * smoothstep(0.25, 0.8, n + 0.1) * vA * 0.36;
+  if (a < 0.002) discard;
+  // morning light scattering through the mist: warm towards the sun, cool in the shade
+  vec3 V = normalize(vW - U_CAM);
+  float s = pow(max(dot(V, normalize(U_SUNDIR)), 0.0), 3.0);
+  vec3 c = mix(U_FOGCOL, U_HORIZON, 0.5) * 1.1 + U_SUNCOL * (0.2 + 0.4 * s) + U_HEMIUP * 0.3;
+  o = vec4(c, a);
+}
+"#
+
+// Overlay passes re-draw an existing static mesh (terrain / buildings) with the same transform;
+// depth test LEQUAL lets them land exactly on the surface.
+pub const OVERLAY_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec3 aCol;
+layout(location = 3) in vec2 aAux;
+out vec3 vW;
+out vec3 vN;
+out vec2 vX;
+void main() {
+  vW = aPos;
+  vN = aNrm;
+  vX = aAux;
+  gl_Position = U_VP * vec4(aPos, 1.0);
+}
+"#
+
+// uP = (wet, cloud cover, rain, wind packed)
+pub const GROUND_FS: str = r#"
+in vec3 vW;
+in vec3 vN;
+in vec2 vX;
+out vec4 o;
+float ring(vec2 q, float t, float rain) {
+  // expanding splash rings, one per cell with its own phase
+  vec2 cell = floor(q);
+  float acc = 0.0;
+  for (int k = 0; k < 2; k++) {
+    vec2 cc = cell + vec2(float(k) * 0.5);
+    float h = hash12(cc + 7.0);
+    float ph = fract(t * (1.3 + h) + h * 9.0);
+    vec2 ctr = cc + 0.2 + 0.6 * vec2(hash12(cc + 1.3), hash12(cc + 5.1));
+    float d = length(q - ctr);
+    float r = ph * 0.42;
+    acc += smoothstep(0.022, 0.0, abs(d - r)) * (1.0 - ph) * (1.0 - ph) * step(h, rain * 0.55 + 0.05);
+  }
+  return acc;
+}
+void main() {
+  vec3 n = normalize(vN);
+  vec2 q = vW.xz;
+  float wet = uP.x;
+  float cover = uP.y;
+  float rain = uP.z;
+  vec2 wind = unpackW(uP.w);
+  vec3 V = normalize(U_CAM - vW);
+  // drifting cloud shadows (daylight only)
+  vec2 cp = q * 0.045 + wind * U_TIME * 0.0035 + vec2(U_TIME * 0.002, U_TIME * 0.0012);
+  float cn = fbm2(cp) * 0.75 + vnoise(cp * 2.7 + 3.0) * 0.25;
+  float cl = smoothstep(0.66 - cover * 0.25, 0.76 - cover * 0.25, cn);
+  float shade = cl * (0.55 - 0.35 * U_WIND) * U_DAYNESS * clamp(dot(n, normalize(U_LIGHTDIR)) * 2.0, 0.0, 1.0);
+  // wet surfaces: darker, glossier; puddles on paths and flat low spots
+  float flat_ = smoothstep(0.85, 0.97, n.y);
+#ifdef WX_BUILDINGS
+  float mat = vX.x;
+  float roofy = step(1.5, mat) * step(mat, 2.5);
+  float dark = wet * (0.22 + 0.18 * roofy);
+  float puddle = 0.0;
+  float gloss = wet * (0.25 + 0.35 * roofy);
+#else
+  float path = smoothstep(0.42, 0.6, vX.x);
+  float pn = fbm2(q * 1.3 + 4.0);
+  float puddle = wet * flat_ * smoothstep(0.6 - 0.08 * wet, 0.68 - 0.06 * wet, pn) * (0.12 + 0.88 * path);
+  float dark = wet * (0.26 + 0.12 * path);
+  float gloss = wet * 0.35 * flat_;
+#endif
+  vec3 R = reflect(-V, n);
+  float fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+  vec3 refl = skyColor(R) * (1.0 - U_NIGHT * 0.6);
+  float spec = pow(max(dot(R, normalize(U_LIGHTDIR)), 0.0), 60.0) * (1.0 - cl) * U_DAYNESS;
+  float r = clamp(puddle * (0.55 + 0.4 * fres) + gloss * fres * 0.6, 0.0, 0.9);
+  // puddles: dark water body with the sky mirrored in it
+  vec3 rc = mix(vec3(0.02, 0.025, 0.03), refl * 0.8, 0.35 + 0.65 * fres) + U_SUNCOL * spec * 2.0;
+#ifndef WX_BUILDINGS
+  // splash rings dance on puddles and paths while it rains
+  float rr = rain > 0.01 ? ring(q * 4.0, U_TIME, rain) * (0.12 + 0.88 * puddle) : 0.0;
+  rc = mix(rc, mix(U_HEMIUP, vec3(0.8), 0.3) * 1.2 * (1.0 - U_NIGHT * 0.5), clamp(rr, 0.0, 1.0) * 0.6);
+  r = max(r, clamp(rr * 0.35, 0.0, 0.5));
+#endif
+  // combine as one alpha blend: dst * (1 - d) * (1 - r) + rc * r
+  float d = clamp(dark + shade, 0.0, 0.85);
+  float a = 1.0 - (1.0 - d) * (1.0 - r);
+  vec3 c = a > 0.0001 ? rc * r / a : vec3(0.0);
+  // fade with fog so far ground keeps the haze colour
+  float fa = fogAmt(vW);
+  a *= 1.0 - fa;
+  if (a < 0.002) discard;
+  o = vec4(c, a);
+}
+"#
+
+// uP = (wind x, wind z, flash, 0)
+pub const FOW_FS: str = r#"
+in vec3 vW;
+in vec3 vN;
+in vec2 vX;
+out vec4 o;
+float cloudN(vec2 q, vec2 drift) {
+  return fbm2(q * 0.18 + drift) * 0.6 + fbm2(q * 0.55 - drift * 1.6 + 5.0) * 0.28 + vnoise(q * 1.7 + drift * 2.0) * 0.12;
+}
+void main() {
+  float u = vX.x;
+  vec2 q = vW.xz;
+  float t = U_TIME;
+  vec2 drift = vec2(t * 0.02, t * 0.009) + uP.xy * t * 0.008;
+  float n = cloudN(q, drift);
+  // wispy border, dense interior
+  float a = smoothstep(0.08, 0.7, u + (n - 0.5) * 0.9);
+  a *= 0.75 + 0.25 * smoothstep(0.3, 0.7, n);
+  if (a < 0.003) discard;
+  // billowy lighting from the noise gradient: bright sunlit crowns, blue-grey hollows
+  float e = 0.9;
+  float nx = cloudN(q + vec2(e, 0.0), drift) - cloudN(q - vec2(e, 0.0), drift);
+  float nz = cloudN(q + vec2(0.0, e), drift) - cloudN(q - vec2(0.0, e), drift);
+  vec3 nn = normalize(vec3(-nx * 5.0, 1.0, -nz * 5.0));
+  vec3 L = normalize(U_LIGHTDIR);
+  float ndl = clamp(dot(nn, L), 0.0, 1.0);
+  float hollow = smoothstep(0.65, 0.3, n);
+  vec3 alb = vec3(0.95, 0.95, 0.97) * (1.0 - 0.5 * U_NIGHT);
+  vec3 amb = mix(U_HEMIDN, U_HEMIUP, 0.55 + 0.45 * n);
+  vec3 c = alb * (amb * 0.95 + U_SUNCOL * (0.15 + 0.6 * ndl));
+  c = mix(c, c * vec3(0.72, 0.78, 0.95), hollow * 0.6);
+  // silver lining towards the sun at the thin edge
+  c += U_SUNCOL * 0.25 * (1.0 - a) * pow(max(dot(normalize(vW - U_CAM), L), 0.0), 2.0);
+  c += vec3(0.7, 0.75, 1.0) * uP.z * 0.8;
+  o = vec4(fogW(c, vW), a * 0.97);
+}
+"#
+
+// uP = (flash, overcast, rain, snow); additive over the HDR image
+pub const FLASH_FS: str = r#"
+in vec2 vUV;
+out vec4 o;
+void main() {
+  float f = uP.x;
+  vec3 c = vec3(0.62, 0.7, 1.0) * f * 0.06;
+  o = vec4(c, 1.0);
+}
+"#
+
+// uP = (moon azimuth * 1000, moon elevation, moon phase 0..1, cloud cover (fract) + floor(flash * 100))
+pub const SKY_FS: str = r#"
+in vec2 vUV;
+out vec4 o;
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+void main() {
+  vec2 ndc = vUV * 2.0 - 1.0;
+  vec4 a = U_IVP * vec4(ndc, -1.0, 1.0);
+  vec4 b = U_IVP * vec4(ndc, 1.0, 1.0);
+  vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+  float t = U_TIME;
+  float cover = fract(uP.w);
+  float flash = floor(uP.w) / 100.0;
+  float storm = U_WIND;
+  vec3 sd = normalize(U_SUNDIR);
+  float up = d.y;
+  float hy = max(up, 0.0);
+  // ---- base gradient: horizon → zenith with a slightly brighter band just above the horizon
+  vec3 c = mix(U_HORIZON, U_ZENITH, pow(clamp(up, 0.0, 1.0), 0.48));
+  c += U_HORIZON * 0.12 * exp(-hy * 18.0) * (1.0 - U_NIGHT);
+  // ---- twilight: warm glow towards the sun, pink belt and blue earth shadow opposite
+  vec2 dh = normalize(d.xz + vec2(1e-4));
+  vec2 shz = normalize(sd.xz + vec2(1e-4));
+  float az = dot(dh, shz) * 0.5 + 0.5;
+  float twi = clamp(U_GOLDEN + smoothstep(0.02, -0.06, sd.y) * smoothstep(-0.32, -0.08, sd.y), 0.0, 1.0);
+  float hl = dot(U_HORIZON, vec3(0.3, 0.55, 0.15)) + 0.05;
+  c *= 1.0 - 0.35 * clamp(U_GOLDEN, 0.0, 1.0);
+  float clear = 1.0 - storm * 0.85;
+  vec3 orange = vec3(1.0, 0.42, 0.12);
+  vec3 gold = vec3(1.0, 0.72, 0.35);
+  vec3 rose = vec3(0.9, 0.42, 0.55);
+  // towards the sun: glowing orange rim, gold above, rose veil higher up
+  c += orange * hl * 2.2 * exp(-hy * 9.0) * pow(az, 2.5) * twi * clear;
+  c += gold * hl * 1.0 * exp(-hy * 4.0) * pow(az, 4.0) * twi * clear;
+  c += rose * hl * 0.6 * exp(-hy * 2.0) * pow(az, 1.2) * twi * clear;
+  // away from the sun: blue earth shadow at the horizon under a pink belt of Venus
+  float anti = pow(1.0 - az, 1.5) * twi * clear;
+  float belt = smoothstep(0.015, 0.06, up) * (1.0 - smoothstep(0.1, 0.24, up));
+  c = mix(c, U_HORIZON * vec3(1.25, 0.86, 1.0) * 1.15, belt * anti * 0.55);
+  c = mix(c, U_ZENITH * 1.1, (1.0 - smoothstep(0.0, 0.035, up)) * anti * 0.6);
+  // zenith deepens at twilight (higher contrast gradient), saturated ember at the horizon under the sun
+  c = mix(c, U_ZENITH * 0.8, smoothstep(0.04, 0.4, up) * twi * 0.45);
+  c = mix(c, vec3(1.0, 0.28, 0.05) * hl * 1.6, exp(-hy * 10.0) * pow(az, 2.5) * twi * clear * 0.7);
+  c = mix(c, vec3(0.32, 0.3, 0.6) * hl, smoothstep(0.05, 0.3, up) * (1.0 - az) * twi * clear * 0.35);
+  // ---- sun disc + glow
+  float s = max(dot(d, sd), 0.0);
+  float sunVis = smoothstep(-0.04, 0.02, sd.y) * (1.0 - U_NIGHT);
+  vec3 sc = U_SUNCOL / max(0.3, max(U_SUNCOL.r, max(U_SUNCOL.g, U_SUNCOL.b)));
+  vec3 glow = sc * (pow(s, 7.0) * 0.16 + pow(s, 48.0) * 0.4 + pow(s, 600.0) * 1.2) * sunVis * (1.0 - storm * 0.7) * (0.8 + twi * 0.8);
+  float disc = smoothstep(0.99955, 0.99975, s);
+  // ---- night sky: stars (twinkling, coloured), faint milky way, moon with phase
+  float night = U_NIGHT * (1.0 - storm * 0.9);
+  vec3 sky = vec3(0.0);
+  if (night > 0.01 && up > -0.02) {
+    vec3 sp = d * 110.0;
+    vec3 cell = floor(sp);
+    float h = hash13(cell);
+    if (h > 0.955) {
+      vec3 jit = vec3(hash13(cell + 1.7), hash13(cell + 3.1), hash13(cell + 5.9)) * 0.6 + 0.2;
+      float dd = length(fract(sp) - jit);
+      float mag = pow((h - 0.955) / 0.045, 4.0);
+      float tw = 0.65 + 0.35 * sin(t * (1.5 + 3.0 * hash13(cell + 9.0)) + h * 80.0);
+      vec3 tint = mix(vec3(1.0, 0.85, 0.7), vec3(0.75, 0.85, 1.0), hash13(cell + 13.0));
+      sky += tint * smoothstep(0.16 + mag * 0.16, 0.0, dd) * (0.5 + mag * 3.0) * tw;
+    }
+    // milky way: soft band across the sky
+    vec3 gal = normalize(vec3(0.4, 0.35, -0.85));
+    float band = exp(-pow(dot(d, gal) * 4.0, 2.0));
+    float mw = fbm2(vec2(atan(d.z, d.x) * 3.0, d.y * 6.0)) * band;
+    sky += vec3(0.5, 0.55, 0.75) * mw * 0.12;
+    sky *= smoothstep(-0.02, 0.25, up);
+  }
+  float moonFull = 1.0 - abs(uP.z - 0.5) * 2.0;
+  float maz = uP.x / 1000.0;
+  float mel = uP.y;
+  vec3 md = normalize(vec3(cos(maz) * cos(mel), sin(mel), -sin(maz) * cos(mel) * 0.85 - 0.2));
+  float mdot = dot(d, md);
+  vec3 moon = vec3(0.0);
+  float mr = 0.03;
+  float ang = acos(clamp(mdot, -1.0, 1.0));
+  if (ang < mr * 1.25 && U_NIGHT > 0.01) {
+    // disc coordinates
+    vec3 mu = normalize(cross(md, vec3(0.0, 1.0, 0.0)));
+    vec3 mv = cross(mu, md);
+    vec2 pp = vec2(dot(d, mu), dot(d, mv)) / mr;
+    float rr = length(pp);
+    if (rr < 1.0) {
+      vec3 sn = vec3(pp, sqrt(1.0 - rr * rr));
+      float ph = uP.z * 6.2831;
+      vec3 L = vec3(sin(ph), 0.0, -cos(ph));
+      float lit = smoothstep(-0.08, 0.08, dot(sn, L));
+      float maria = 0.82 + 0.18 * fbm2(pp * 2.2 + 3.0);
+      moon = vec3(1.0, 0.97, 0.9) * (lit * maria * 2.4 + 0.035) * smoothstep(1.0, 0.94, rr);
+    }
+  }
+  float mglow = pow(max(mdot, 0.0), 120.0) * 0.35 + pow(max(mdot, 0.0), 12.0) * 0.05;
+  sky += moon + vec3(0.7, 0.78, 1.0) * mglow * (0.4 + 0.6 * moonFull);
+  // ---- clouds: painterly cumulus layer, lit by sun / moon, heavier and darker in storms
+  vec2 cp = d.xz / max(0.06, d.y + 0.12) * 1.1 + vec2(t * 0.006, t * 0.0035);
+  vec2 warp = vec2(fbm2(cp * 0.6 + 1.3), fbm2(cp * 0.6 + 7.7)) - 0.5;
+  vec2 cq = cp + warp * 0.9;
+  float cn = fbm2(cq) * 0.72 + vnoise(cq * 3.3 + 2.0) * 0.28;
+  float cov = clamp(cover, 0.0, 1.0);
+  float th = 1.0 - cov * 0.85 - 0.08;
+  float cd = smoothstep(th, th + 0.12, cn) * smoothstep(-0.01, 0.12, up);
+  vec2 toSun = normalize(sd.xz + vec2(1e-4));
+  float cn2 = fbm2(cq + toSun * 0.15) * 0.72 + vnoise((cq + toSun * 0.15) * 3.3 + 2.0) * 0.28;
+  float litc = clamp(0.5 + (cn - cn2) * 5.0, 0.0, 1.0);
+  float thick = smoothstep(th, th + 0.4, cn);
+  // cloud colours: shadowed belly from the sky, lit rim from the sun; sunset paints them orange/rose
+  vec3 cdark = mix(U_ZENITH, U_HORIZON, 0.55) * 0.85;
+  vec3 clit = U_HORIZON * 1.15 + U_SUNCOL * 0.25 * (1.0 - U_NIGHT);
+  clit += (orange * 1.4 * pow(az, 1.5) + rose * 0.5) * hl * twi * clear;
+  vec3 cl = mix(cdark, clit, clamp(litc * 0.8 + (1.0 - thick) * 0.4, 0.0, 1.0));
+  cl += vec3(0.6, 0.65, 0.85) * moonFull * U_NIGHT * 0.05 * litc;
+  cl = mix(cl, vec3(0.3, 0.33, 0.38) * (0.55 + 0.45 * litc) * (1.0 - U_NIGHT * 0.75), storm * 0.75);
+  cl += vec3(0.7, 0.76, 1.0) * flash * 1.8 * (0.5 + litc);
+  cl *= 1.0 - U_NIGHT * 0.45;
+  float cA = cd * (0.75 + 0.25 * cov);
+  c += sky * (1.0 - cA);
+  c = mix(c, cl, cA);
+  // ---- lightning bolt (storms), from the cloud base to the horizon
+  if (flash > 0.05) {
+    float bseed = floor(t / 3.1);
+    float bz = (hash12(vec2(bseed, 4.0)) - 0.5) * 2.4 + atan(shz.y, shz.x) + 3.1416;
+    float phi = atan(d.z, d.x);
+    float e = clamp(up, 0.0, 0.45);
+    float off = (vnoise(vec2(e * 30.0, bseed)) - 0.5) * 0.06 + (vnoise(vec2(e * 90.0, bseed + 3.0)) - 0.5) * 0.02;
+    float dphi = abs(mod(phi - bz - off + 3.1416, 6.2831) - 3.1416);
+    float bolt = smoothstep(0.0035, 0.0, dphi) * step(up, 0.42) * step(0.0, up);
+    c += vec3(0.85, 0.9, 1.0) * bolt * flash * 6.0;
+    c += vec3(0.5, 0.55, 0.8) * smoothstep(0.06, 0.0, dphi) * step(up, 0.42) * flash * 0.4;
+  }
+  // ---- melt into the fog at the horizon (matches the terrain fog colour)
+  // (continuous at the horizon: fully fog coloured there, like the far terrain)
+  float hz = exp(-max(up, 0.0) * 20.0);
+  c = mix(c, fogColor(d), hz);
+  if (up < 0.0) c = mix(fogColor(d), U_HEMIDN * 1.3, clamp(-up * 3.0, 0.0, 1.0));
+  // sun glow and disc shine through the haze (veiled by clouds)
+  c += glow * (1.0 - cA * 0.6) * smoothstep(-0.03, 0.0, up);
+  c += sc * disc * 7.0 * sunVis * (1.0 - cA) * (1.0 - storm * 0.85) * (1.0 - hz * 0.4);
+  o = vec4(c, 1.0);
+}
+"#

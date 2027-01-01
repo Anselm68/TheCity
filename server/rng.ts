@@ -31,3 +31,6 @@ export const clamp = (v: number, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
 export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 export const r2 = (v: number) => Math.round(v * 100) / 100;
 export const r3 = (v: number) => Math.round(v * 1000) / 1000;
+
+/** [Reaktion] how strongly agents react to each other (beliefs, relations, anger, feuds). 1 = original; THECITY_REAKTION overrides */
+export const REAKTION = Number(process.env.THECITY_REAKTION ?? 1.5) || 1.5;

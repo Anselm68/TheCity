@@ -1,0 +1,241 @@
+// [Optik2] Inauguration of finished council projects (EntwView.fx.einweihung / fx.fest, server/entwicklung.ts):
+//  • garlands: posts wound with fir green (cone top, ribbons), a fir garland with flowers sagging between them
+//    and strings of red/gold/white/blue/green pennants up to the eaves; over 7 days the colours bleach, the
+//    garland is taken down and the pennants drop away one by one
+//  • while the inauguration runs (fx.fest.on): flower petals and confetti tumbling down over the crowd
+// The host (client/blood/fx_inauguration.ts) lays out the world points (same rules as the Three.js client);
+// everything here is built per frame from instances (no static rebuild needed when a project finishes).
+// The camera flight to projects (Entwicklung tab) lives in the host file.
+//
+// fx section k = 6: records of REC floats, type first:
+//   1 post     [1, x, groundY, z, height, days]
+//   2 garland  [2, ax, ay, az, bx, by, bz, days]
+//   3 bunting  [3, ax, ay, az, bx, by, bz, days, seed]
+//   4 petals   [4, x, groundY, z, amount]
+namespace cityrender.fx.inauguration
+
+pub const FX_K: u64 = 6
+pub const REC: u64 = 10
+pub const M_POST: u32 = 160
+pub const M_FIR: u32 = 161
+pub const M_FLOWER: u32 = 162
+pub const M_STRING: u32 = 163
+pub const M_PENNANT: u32 = 164
+pub const M_PETAL: u32 = 165
+pub const B_INST: u32 = 170
+pub const N_PETALS: u64 = 110
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+
+// ------------------------------------------------------------------------------ meshes
+
+/// post of height 1 (scaled per instance): wood, fir winding, cone top, three ribbons
+priv fn post_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let pl = cityrender.fx.leisure.MAT_PLAIN
+    let an = cityrender.fx.leisure.AN_NONE
+    cityrender.fx.leisure.cyl(mut m, v(0.0, 0.5, 0.0), 0.028, 0.022, 1.0, 7, v(0.0, 0.0, 0.0), 0x7a5a3a, pl, an)
+    for k in 0..9 {
+        let a = k.to_f32() * 2.1
+        let c: u32 = if k % 3 == 0 { 0x3a6a30 } else { 0x2e5a2a }
+        cityrender.fx.leisure.sph(mut m, v(std.f32.cos(a) * 0.03, 0.13 + k.to_f32() * 0.085, std.f32.sin(a) * 0.03), v(0.055, 0.045, 0.055), 4, 6, c, pl, an)
+    }
+    cityrender.fx.leisure.cyl(mut m, v(0.0, 1.1, 0.0), 0.1, 0.0, 0.28, 8, v(0.0, 0.0, 0.0), 0x2e5a2a, pl, an)
+    let rc: [u32; 3] = [0xb3362a, 0xe8b83c, 0xf4f0e6]
+    for k in 0..3 {
+        let a = k.to_f32() * 2.1
+        let g = cityrender.mesh.Mesh.new()
+        cityrender.people.cube(mut g, 0.02, 0.3, 0.004, cityrender.rgb(rc[k]))
+        cityrender.people.double_side(mut g, 0)
+        cityrender.people.put(mut m, g, v(std.f32.cos(a) * 0.06, 0.82, std.f32.sin(a) * 0.06), v(0.0, a, 0.0), v(1.0, 1.0, 1.0), pl, cityrender.fx.leisure.AN_FLUTTER)
+    }
+    m
+}
+
+priv fn fir_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let pl = cityrender.fx.leisure.MAT_PLAIN
+    let an = cityrender.fx.leisure.AN_NONE
+    cityrender.fx.leisure.sph(mut m, v(0.0, 0.0, 0.0), v(0.052, 0.045, 0.052), 4, 7, 0x2e5a2a, pl, an)
+    cityrender.fx.leisure.sph(mut m, v(0.025, 0.012, 0.01), v(0.03, 0.028, 0.03), 3, 5, 0x3e7034, pl, an)
+    cityrender.fx.leisure.sph(mut m, v(-0.022, -0.01, -0.012), v(0.03, 0.026, 0.03), 3, 5, 0x28502a, pl, an)
+    m
+}
+
+/// small flower: white petals (tinted per instance) and a yellow heart
+priv fn flower_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    for k in 0..5 {
+        let a = k.to_f32() / 5.0 * cityrender.TAU
+        cityrender.fx.leisure.sph(mut m, v(std.f32.cos(a) * 0.016, 0.0, std.f32.sin(a) * 0.016), v(0.013, 0.006, 0.013), 3, 5, 0xffffff, 0.0, 0.0)
+    }
+    cityrender.fx.leisure.sph(mut m, v(0.0, 0.004, 0.0), v(0.008, 0.006, 0.008), 3, 5, 0xf0c040, 0.0, 0.0)
+    m
+}
+
+/// string segment: thin cylinder along local +Z from 0 to 1 (stretched per instance)
+priv fn string_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    cityrender.fx.leisure.cyl(mut m, v(0.0, 0.0, 0.5), 0.0045, 0.0045, 1.0, 4, v(cityrender.PI * 0.5, 0.0, 0.0), 0xe8e0c8, 0.0, 0.0)
+    m
+}
+
+/// pennant hanging from the origin (flutters), white (tinted per instance)
+priv fn pennant_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    cityrender.fx.leisure.pennant(mut m, v(-0.055, 0.0, 0.0), v(0.055, 0.0, 0.0), v(0.0, -0.12, 0.0), 0xffffff, cityrender.fx.leisure.AN_FLUTTER)
+    m
+}
+
+/// petal: small curved double-sided ellipse
+priv fn petal_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let g = cityrender.mesh.Mesh.new()
+    cityrender.people.ell(mut g, v(0.0, 0.0, 0.0), v(0.03, 0.006, 0.02), 2, 6, 0.0, cityrender.PI * 0.5, 0.0, cityrender.TAU, v(1.0, 1.0, 1.0))
+    cityrender.people.double_side(mut g, 0)
+    cityrender.people.put(mut m, g, v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0), 0.0, 0.0)
+    m
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    let _ = terrain.len() + props.len() + buildings.len()
+    let _ = g
+    let a = post_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_POST, a)
+    let b = fir_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_FIR, b)
+    let c = flower_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_FLOWER, c)
+    let d = string_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_STRING, d)
+    let e = pennant_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_PENNANT, e)
+    let f = petal_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_PETAL, f)
+}
+
+// ------------------------------------------------------------------------------ per frame
+
+/// bleach of the colours by age in days (0 fresh .. 0.7 after a week)
+pub fn fade_of(days: f32) -> f32 { cityrender.clampf((days - 2.0) / 5.0, 0.0, 1.0) * 0.7 }
+/// share of pennants still hanging
+pub fn keep_of(days: f32) -> f32 { if days < 3.0 { 1.0 } else { 1.0 - (days - 3.0) / 4.5 } }
+
+priv fn sag(a: cityrender.V3, b: cityrender.V3, t: f32, s: f32) -> cityrender.V3 {
+    a.lerp(b, t).add(v(0.0, -std.f32.sin(t * cityrender.PI) * s, 0.0))
+}
+
+/// Writes the instances of one mesh kind (0 post, 1 fir, 2 flower, 3 string, 4 pennant, 5 petal).
+priv fn fill_kind(f: cityrender.frame.Frame, fx: [f32], off: u64, n: u64, kind: u32, mut inst: Vec<f32>) -> u64 {
+    let cnt: u64 = 0
+    let pc: [u32; 5] = [0xb3362a, 0xe8b83c, 0xf4f0e6, 0x3a6ea8, 0x4a8a3a]
+    let fc: [u32; 3] = [0xf06080, 0xffffff, 0xf0c040]
+    for r in 0..n {
+        let o = off + r * REC
+        let ty = fx[o].round().to_u32()
+        if ty == 1 && kind == 0 {
+            if !cityrender.fx.leisure.room(inst, 1) { return cnt }
+            cityrender.fx.leisure.prop(mut inst, v(fx[o + 1], fx[o + 2], fx[o + 3]), 0.0, fx[o + 4], fx[o + 1] * 3.0, 0.0, fade_of(fx[o + 5]) * 0.6)
+            cnt += 1
+        } else if ty == 2 && (kind == 1 || kind == 2) {
+            let days = fx[o + 7]
+            if days >= 5.5 { continue }
+            let a = v(fx[o + 1], fx[o + 2], fx[o + 3])
+            let b = v(fx[o + 4], fx[o + 5], fx[o + 6])
+            let steps: u64 = 14
+            for i in 0..(steps + 1) {
+                let p = sag(a, b, i.to_f32() / steps.to_f32(), 0.18)
+                if kind == 1 {
+                    if !cityrender.fx.leisure.room(inst, 1) { return cnt }
+                    cityrender.fx.leisure.prop(mut inst, p, i.to_f32() * 1.7, 1.0, 0.0, 0.0, fade_of(days) * 0.6)
+                    cnt += 1
+                } else if i % 2 == 0 {
+                    if !cityrender.fx.leisure.room(inst, 1) { return cnt }
+                    let dir = b.sub(a)
+                    let side = v(-dir.z, 0.0, dir.x).norm().scale(0.035)
+                    cityrender.fx.leisure.prop_full(mut inst, p.add(v(0.0, 0.03, 0.0)).add(side), 0.0, 1.0, 0.0, -0.9, fade_of(days), fc[((i / 2) % 3)], true, 0.0)
+                    cnt += 1
+                }
+            }
+        } else if ty == 3 && (kind == 3 || kind == 4) {
+            let a = v(fx[o + 1], fx[o + 2], fx[o + 3])
+            let b = v(fx[o + 4], fx[o + 5], fx[o + 6])
+            let days = fx[o + 7]
+            let seed = fx[o + 8].round().to_u32()
+            let len = b.sub(a).length()
+            let segs = cityrender.clampf((len / 0.16).round(), 3.0, 40.0).to_u64()
+            let s = 0.12 + len * 0.06
+            let d = b.sub(a)
+            let yaw = std.f32.atan2(d.x, d.z)
+            for i in 0..(segs + 1) {
+                let t0 = i.to_f32() / segs.to_f32()
+                let p = sag(a, b, t0, s)
+                if kind == 3 && i < segs {
+                    if !cityrender.fx.leisure.room(inst, 1) { return cnt }
+                    let q = sag(a, b, (i + 1).to_f32() / segs.to_f32(), s)
+                    let e = q.sub(p)
+                    let h = std.f32.sqrt(e.x * e.x + e.z * e.z)
+                    let pitch = -std.f32.atan2(e.y, h)
+                    cityrender.fx.leisure.prop_full(mut inst, p, std.f32.atan2(e.x, e.z), 1.0, 0.0, pitch, fade_of(days), 0, false, e.length())
+                    cnt += 1
+                } else if kind == 4 && i > 0 && i < segs {
+                    if cityrender.hash1(seed * 31 + i.to_u32()) > keep_of(days) { continue }
+                    if !cityrender.fx.leisure.room(inst, 1) { return cnt }
+                    cityrender.fx.leisure.prop_full(mut inst, p, yaw - cityrender.PI * 0.5, 1.0, i.to_f32() * 0.9 + seed.to_f32(), 0.0, fade_of(days), pc[((i + seed.to_u64()) % 5)], true, 0.0)
+                    cnt += 1
+                }
+            }
+        } else if ty == 4 && kind == 5 {
+            let amount = cityrender.clampf(fx[o + 4], 0.0, 1.0)
+            if amount < 0.02 { continue }
+            let c = v(fx[o + 1], fx[o + 2], fx[o + 3])
+            let pcol: [u32; 6] = [0xf2a0b8, 0xffffff, 0xf0d040, 0xd83a3a, 0xa8d8f0, 0xf4c0d0]
+            let np = (N_PETALS.to_f32() * amount).to_u64()
+            for i in 0..np {
+                if !cityrender.fx.leisure.room(inst, 1) { return cnt }
+                let h1 = cityrender.hash1(i.to_u32() * 3 + 1)
+                let h2 = cityrender.hash1(i.to_u32() * 3 + 2)
+                let h3 = cityrender.hash1(i.to_u32() * 3 + 3)
+                let fall = (h3 + f.time * (0.09 + h1 * 0.05)) - (h3 + f.time * (0.09 + h1 * 0.05)).floor()
+                let y = 3.2 * (1.0 - fall)
+                let px = (h1 - 0.5) * 5.0 + std.f32.sin(f.time * 1.3 + h2 * 20.0) * 0.25
+                let pz = (h2 - 0.5) * 5.0 + std.f32.cos(f.time * 1.1 + h1 * 20.0) * 0.25
+                cityrender.fx.leisure.prop_full(mut inst, c.add(v(px, y + 0.05, pz)), f.time * (1.0 + h2 * 2.0) + h1 * 9.0, 1.0, 0.0, f.time * (2.0 + h3 * 3.0), 0.0, pcol[(i % 6)], true, 0.0)
+                cnt += 1
+            }
+        }
+    }
+    cnt
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    if pass == cityrender.frame.PASS_TRANSPARENT { return }
+    let (off, cnt) = cityrender.fx.leisure.section(fx, FX_K)
+    let n = cnt / REC
+    if n == 0 { return }
+    let at = inst.len()
+    let counts: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    for k in 0..6 {
+        counts[k] = fill_kind(f, fx, off, n, k.to_u32(), mut inst)
+    }
+    let total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5]
+    if total == 0 { return }
+    c.upload(B_INST, at.to_u32(), (total * 16).to_u32())
+    if pass == cityrender.frame.PASS_SHADOW {
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_OFFSET)
+        c.prog(cityrender.fx.leisure.P_SH_PROP)
+    } else {
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        c.prog(cityrender.fx.leisure.P_PROP)
+    }
+    let meshes: [u32; 6] = [M_POST, M_FIR, M_FLOWER, M_STRING, M_PENNANT, M_PETAL]
+    let first: u64 = 0
+    for k in 0..6 {
+        // petals cast no shadow (too small, too many)
+        if counts[k] > 0 && !(k == 5 && pass == cityrender.frame.PASS_SHADOW) { c.draw(meshes[k], B_INST, first.to_u32(), counts[k].to_u32()) }
+        first += counts[k]
+    }
+}
+
+/// all drawing uses the shared prop programs of fx_leisure
+pub fn program(id: u32, stage: u32) -> str { if id + stage > 0 { "" } else { "" } }

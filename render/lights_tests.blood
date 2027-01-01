@@ -1,0 +1,142 @@
+namespace cityrender.abi
+
+// Tests for the point-light system (lights.blood) and the drama / guild effects that feed it.
+// Synthetic world: 24x20 grass, one 2x2 house at (10,8) with its door on the south side.
+
+priv fn lt_terrain() -> Vec<u8> { Vec.filled(24 * 20, 0) }
+priv fn lt_elev() -> Vec<f32> { Vec.filled(24 * 20, 0.3) }
+priv fn lt_buildings() -> Vec<f32> {
+    let b: Vec<f32> = Vec.filled(20, 0.0)
+    b[0] = 10.0
+    b[1] = 8.0
+    b[2] = 2.0
+    b[3] = 2.0
+    b[4] = 10.0
+    b[5] = 10.0
+    b[7] = 1234.0
+    b[8] = 1.0
+    b[9] = 1.0
+    b[15] = -1.0
+    b
+}
+
+/// Words per command (cmd.blood).
+priv fn op_len(op: u32) -> u64 {
+    if op == cityrender.cmd.TARGET { 7 }
+    else if op == cityrender.cmd.PROG || op == cityrender.cmd.STATE || op == cityrender.cmd.RESOLVE { 2 }
+    else if op == cityrender.cmd.TEX { 3 }
+    else if op == cityrender.cmd.PARAM || op == cityrender.cmd.DRAW { 5 }
+    else if op == cityrender.cmd.UPLOAD { 4 }
+    else { 1 }
+}
+
+/// Does the command list contain `op` with first operand `a`?
+priv fn has_cmd(cmds: [u32], n: u64, op: u32, a: u32) -> bool {
+    let i: u64 = 0
+    while i < n {
+        let o = cmds[i]
+        if o == cityrender.cmd.END { return false }
+        if o == op && i + 1 < n && cmds[i + 1] == a { return true }
+        i += op_len(o)
+    }
+    false
+}
+
+test "light records have the documented layout" {
+    let out: Vec<f32> = []
+    cityrender.lights.push(mut out, cityrender.v3(1.0, 2.0, 3.0), 4.0, cityrender.v3(0.5, 0.6, 0.7), 1.5, 0.2, 9.0, cityrender.lights.F_NIGHT, 0.3, 0.4, 1.1)
+    cityrender.lights.add(mut out, cityrender.v3(5.0, 6.0, 7.0), 2.0, cityrender.v3(1.0, 1.0, 1.0), 2.0, 0.0, 1.0, 0.0, 0.0)
+    assert out.len() == 2 * cityrender.lights.LS
+    assert out[0] == 1.0 && out[1] == 2.0 && out[2] == 3.0 && out[3] == 4.0
+    assert out[4] == 0.5 && out[7] == 1.5
+    assert out[8] == 0.2 && out[9] == 9.0 && out[10] == cityrender.lights.F_NIGHT && out[11] == 0.3
+    assert out[12] == 0.4 && out[13] == 1.1
+    // dynamic lights are always on (no flags)
+    assert out[16] == 5.0 && out[26] == 0.0
+}
+
+test "house door lantern sits in front of the door side" {
+    let b = lt_buildings()
+    let g = cityrender.world.build_ground(lt_terrain(), lt_elev(), 24, 20, b)
+    let (p, n, ok) = cityrender.lights.door_lantern_pos(b, 0, g)
+    assert ok
+    assert n.z > 0.9
+    assert p.x > 10.0 && p.x < 12.0
+    assert p.z > 9.6 && p.z < 10.4
+    let hl = cityrender.lights.house_lights(b, g)
+    assert hl.len() >= 2 * cityrender.lights.LS
+    // door lantern: night light with curfew, halo on
+    assert hl[10] == cityrender.lights.F_NIGHT + cityrender.lights.F_CURFEW
+    assert hl[12] > 0.0
+    assert hl[1] > g.height(11.0, 9.0)
+}
+
+test "frame renders light map, halos, fire, smoke and wolves" {
+    let cache: Vec<f32> = Vec.filled(cr_cache_size(24, 20, 1).to_u64(), 0.0)
+    let out: Vec<f32> = Vec.filled(4000000, 0.0)
+    let props: Vec<f32> = []
+    let n = cr_build(lt_terrain(), lt_elev(), props, lt_buildings(), 24, 20, cityrender.registry.B_ALL, mut cache, mut out)
+    assert n > 0
+    let cam: Vec<f32> = Vec.filled(cr_cam_size().to_u64(), 0.0)
+    cr_cam_init(mut cam, cache)
+    cr_cam_input(mut cam, cityrender.camera.OP_JUMP, 11.0, 9.0, 1.0)
+    cr_cam_snap(mut cam, cache)
+    let agents: Vec<f32> = Vec.filled(cityrender.people.AG, 0.0)
+    let ast: Vec<f32> = Vec.filled(cityrender.people.AS, 0.0)
+    let input: Vec<f32> = Vec.filled(cityrender.frame.INPUT_SIZE, 0.0)
+    input[cityrender.frame.I_TIME] = 3.0
+    input[cityrender.frame.I_DT] = 0.016
+    input[cityrender.frame.I_W] = 800.0
+    input[cityrender.frame.I_H] = 600.0
+    input[cityrender.frame.I_MINUTE] = 1320.0
+    input[cityrender.frame.I_SELECTED] = -1.0
+    input[cityrender.frame.I_HOVER] = -1.0
+    // fx: drama section (k = 0) at 64: house 0 burning, one wolf at (5, 5)
+    let fx: Vec<f32> = Vec.filled(256, 0.0)
+    fx[0] = 64.0
+    fx[1] = 6.0
+    fx[64] = 1.0
+    fx[65] = 0.0
+    fx[66] = 1.0
+    fx[67] = 0.0
+    fx[68] = 5.0
+    fx[69] = 5.0
+    let uni: Vec<f32> = Vec.filled(cityrender.frame.U_COUNT, 0.0)
+    let inst: Vec<f32> = Vec.filled(8192, 0.0)
+    let cmds: Vec<u32> = Vec.filled(8192, 0)
+    let words = cr_frame(mut cam, input, agents, mut ast, cache, fx, mut uni, mut inst, mut cmds).to_u64()
+    assert words > 10
+    assert has_cmd(cmds, words, cityrender.cmd.TARGET, cityrender.lights.T_LIGHT)
+    assert has_cmd(cmds, words, cityrender.cmd.TARGET, cityrender.lights.T_LIGHTDIR)
+    assert has_cmd(cmds, words, cityrender.cmd.PROG, cityrender.lights.P_HALO)
+    assert has_cmd(cmds, words, cityrender.cmd.PROG, cityrender.fx.drama.P_FIRE)
+    assert has_cmd(cmds, words, cityrender.cmd.PROG, cityrender.fx.drama.P_WOLF)
+    assert has_cmd(cmds, words, cityrender.cmd.UPLOAD, cityrender.lights.I_DYNAMIC)
+    assert has_cmd(cmds, words, cityrender.cmd.DRAW, cityrender.lights.M_QUAD)
+    // burning footprint uniform + light map scale
+    assert uni[124] == 1.0
+    assert cityrender.absf(uni[108] - 11.0) < 0.01 && cityrender.absf(uni[110] - 1.0) < 0.01
+    assert cityrender.absf(uni[104] - 1.0 / 24.0) < 0.0001
+    // without fx data nothing from the drama module is drawn
+    let fx0: Vec<f32> = Vec.filled(16, 0.0)
+    let w2 = cr_frame(mut cam, input, agents, mut ast, cache, fx0, mut uni, mut inst, mut cmds).to_u64()
+    assert !has_cmd(cmds, w2, cityrender.cmd.PROG, cityrender.fx.drama.P_FIRE)
+    assert uni[124] == 0.0
+}
+
+test "light programs and targets exist" {
+    let buf: Vec<u8> = Vec.filled(200000, 0)
+    for id in 14..17 {
+        assert cr_program_src(id.to_u32(), 0, mut buf) > 100
+        assert cr_program_src(id.to_u32(), 1, mut buf) > 100
+    }
+    // the shared prop kit (fx.leisure, used for the watchmen's lanterns)
+    assert cr_program_src(cityrender.fx.leisure.P_PROP, 0, mut buf) > 100
+    for id in 20..23 {
+        assert cr_program_src(id.to_u32(), 1, mut buf) > 100
+    }
+    let t: Vec<f32> = Vec.filled(64, 0.0)
+    let nt = cr_targets(1, mut t).to_u64()
+    assert nt == 30
+    assert t[25] == cityrender.lights.T_LIGHTDIR.to_f32() && t[27] == -1024.0
+}

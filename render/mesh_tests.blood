@@ -1,0 +1,39 @@
+namespace cityrender.mesh
+
+test "box has 20 vertices (no bottom), 10 triangles and unit normals" {
+    let m = Mesh.new()
+    m.box(cityrender.v3(0.0, 0.0, 0.0), cityrender.v3(1.0, 2.0, 3.0), cityrender.v3(1.0, 0.5, 0.2))
+    assert m.vcount() == 20
+    assert m.i.len() == 30
+    for k in 0..20 {
+        let o = k * STRIDE
+        let n = cityrender.v3(m.v[o + 3], m.v[o + 4], m.v[o + 5])
+        assert cityrender.absf(n.length() - 1.0) < 0.001
+    }
+}
+
+test "frame translates and rotates emitted vertices" {
+    let m = Mesh.new()
+    m.frame(cityrender.v3(5.0, 0.0, 5.0), cityrender.PI)
+    let p = m.wp(cityrender.v3(1.0, 0.0, 0.0))
+    assert cityrender.absf(p.x - 4.0) < 0.001 && cityrender.absf(p.z - 5.0) < 0.001
+}
+
+test "indices stay inside the vertex range" {
+    let m = Mesh.new()
+    m.cylinder(cityrender.v3(0.0, 0.0, 0.0), 0.5, 0.3, 1.0, 8, cityrender.v3(1.0, 1.0, 1.0))
+    m.blob(cityrender.v3(0.0, 1.0, 0.0), cityrender.v3(1.0, 0.8, 1.0), 4, 8, cityrender.v3(0.2, 0.6, 0.2), 0.1, 0.3, 7)
+    m.cone(cityrender.v3(2.0, 0.0, 0.0), 0.6, 1.5, 7, cityrender.v3(0.2, 0.5, 0.2), cityrender.v3(0.3, 0.6, 0.3))
+    let vc = m.vcount().to_u32()
+    for k in 0..m.i.len() { assert m.i[k] < vc }
+    assert m.i.len() % 3 == 0
+}
+
+test "emit_mesh writes header, vertices and indices" {
+    let m = Mesh.new()
+    m.box(cityrender.v3(0.0, 0.0, 0.0), cityrender.v3(1.0, 1.0, 1.0), cityrender.v3(1.0, 1.0, 1.0))
+    let out: Vec<f32> = []
+    emit_mesh(mut out, 7, m)
+    assert out[0] == 1.0 && out[1] == 7.0 && out[2] == 20.0 && out[3] == 30.0
+    assert out.len() == 4 + 20 * STRIDE + 30
+}

@@ -1,0 +1,261 @@
+// Mesh builder shared by all generator modules.
+// Vertex layout (11 floats, see docs/blood-renderer.md):
+//   px py pz | nx ny nz | r g b (linear colour) | a0 a1 (module-specific: material / limb / sway …)
+// Primitives are placed through a local frame (origin + yaw + uniform lift) so generators can model
+// in object space (+Z = front/door side) and drop the result anywhere in the world.
+namespace cityrender.mesh
+
+pub const STRIDE: u64 = 11
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+
+pub struct Mesh {
+    v: Vec<f32> = []
+    i: Vec<u32> = []
+    // local frame
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    oz: f32 = 0.0
+    cs: f32 = 1.0
+    sn: f32 = 0.0
+    // current aux values for new vertices
+    a0: f32 = 0.0
+    a1: f32 = 0.0
+}
+
+pub fn Mesh.new() -> Mesh { Mesh {} }
+
+pub fn Mesh.vcount(m: Mesh) -> u64 { m.v.len() / STRIDE }
+
+/// Set the local frame: origin and rotation about +Y (radians, same sense as three.js rotation.y).
+pub fn Mesh.frame(mut m: Mesh, o: cityrender.V3, yaw: f32) {
+    m.ox = o.x
+    m.oy = o.y
+    m.oz = o.z
+    m.cs = std.f32.cos(yaw)
+    m.sn = std.f32.sin(yaw)
+}
+
+pub fn Mesh.aux(mut m: Mesh, a0: f32, a1: f32) {
+    m.a0 = a0
+    m.a1 = a1
+}
+
+/// local → world point
+pub fn Mesh.wp(m: Mesh, p: cityrender.V3) -> cityrender.V3 {
+    cityrender.v3(m.ox + p.x * m.cs + p.z * m.sn, m.oy + p.y, m.oz - p.x * m.sn + p.z * m.cs)
+}
+
+/// local → world direction
+pub fn Mesh.wd(m: Mesh, d: cityrender.V3) -> cityrender.V3 {
+    cityrender.v3(d.x * m.cs + d.z * m.sn, d.y, -d.x * m.sn + d.z * m.cs)
+}
+
+/// Raw vertex in world space (no frame transform). Returns its index.
+pub fn Mesh.raw(mut m: Mesh, p: cityrender.V3, n: cityrender.V3, c: cityrender.V3) -> u32 {
+    let idx = (m.v.len() / STRIDE).to_u32()
+    m.v.push(p.x)
+    m.v.push(p.y)
+    m.v.push(p.z)
+    m.v.push(n.x)
+    m.v.push(n.y)
+    m.v.push(n.z)
+    m.v.push(c.x)
+    m.v.push(c.y)
+    m.v.push(c.z)
+    m.v.push(m.a0)
+    m.v.push(m.a1)
+    idx
+}
+
+/// Vertex given in the local frame.
+pub fn Mesh.vert(mut m: Mesh, p: cityrender.V3, n: cityrender.V3, c: cityrender.V3) -> u32 {
+    let wp = m.wp(p)
+    let wn = m.wd(n)
+    m.raw(wp, wn, c)
+}
+
+pub fn Mesh.tri(mut m: Mesh, a: u32, b: u32, c: u32) {
+    m.i.push(a)
+    m.i.push(b)
+    m.i.push(c)
+}
+
+/// Flat quad from 4 local corners (counter-clockwise seen from outside), normal from the corners.
+pub fn Mesh.quad(mut m: Mesh, a: cityrender.V3, b: cityrender.V3, c: cityrender.V3, d: cityrender.V3, col: cityrender.V3) {
+    let n = b.sub(a).cross(d.sub(a)).norm()
+    let ia = m.vert(a, n, col)
+    let ib = m.vert(b, n, col)
+    let ic = m.vert(c, n, col)
+    let id = m.vert(d, n, col)
+    m.tri(ia, ib, ic)
+    m.tri(ia, ic, id)
+}
+
+/// Flat triangle from 3 local corners (counter-clockwise from outside).
+pub fn Mesh.tri3(mut m: Mesh, a: cityrender.V3, b: cityrender.V3, c: cityrender.V3, col: cityrender.V3) {
+    let n = b.sub(a).cross(c.sub(a)).norm()
+    let ia = m.vert(a, n, col)
+    let ib = m.vert(b, n, col)
+    let ic = m.vert(c, n, col)
+    m.tri(ia, ib, ic)
+}
+
+/// Axis-aligned box in the local frame from lo to hi. `bottom` = also emit the bottom face.
+pub fn Mesh.box(mut m: Mesh, lo: cityrender.V3, hi: cityrender.V3, col: cityrender.V3) {
+    let x0 = lo.x
+    let y0 = lo.y
+    let z0 = lo.z
+    let x1 = hi.x
+    let y1 = hi.y
+    let z1 = hi.z
+    // front +Z
+    m.quad(v(x0, y0, z1), v(x1, y0, z1), v(x1, y1, z1), v(x0, y1, z1), col)
+    // back -Z
+    m.quad(v(x1, y0, z0), v(x0, y0, z0), v(x0, y1, z0), v(x1, y1, z0), col)
+    // right +X
+    m.quad(v(x1, y0, z1), v(x1, y0, z0), v(x1, y1, z0), v(x1, y1, z1), col)
+    // left -X
+    m.quad(v(x0, y0, z0), v(x0, y0, z1), v(x0, y1, z1), v(x0, y1, z0), col)
+    // top
+    m.quad(v(x0, y1, z1), v(x1, y1, z1), v(x1, y1, z0), v(x0, y1, z0), col)
+}
+
+/// Box with a darker base gradient (fake ground AO): bottom vertices get col * ao.
+pub fn Mesh.box_ao(mut m: Mesh, lo: cityrender.V3, hi: cityrender.V3, col: cityrender.V3, ao: f32) {
+    let start = m.vcount()
+    m.box(lo, hi, col)
+    m.shade_below(start, m.oy + lo.y + 0.01, ao)
+}
+
+/// Multiply the colour of vertices [start..] whose world y <= y by k.
+pub fn Mesh.shade_below(mut m: Mesh, start: u64, y: f32, k: f32) {
+    let n = m.vcount()
+    for vi in start..n {
+        let b = vi * STRIDE
+        if m.v[b + 1] <= y {
+            m.v[b + 6] = m.v[b + 6] * k
+            m.v[b + 7] = m.v[b + 7] * k
+            m.v[b + 8] = m.v[b + 8] * k
+        }
+    }
+}
+
+/// Vertical cylinder / prism (segs sides) centred at local c (base), smooth sides, with top cap.
+pub fn Mesh.cylinder(mut m: Mesh, c: cityrender.V3, r0: f32, r1: f32, h: f32, segs: u64, col: cityrender.V3) {
+    let base = m.vcount().to_u32()
+    let slope = (r0 - r1) / h
+    for s in 0..(segs + 1) {
+        let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        let n = v(ca, slope, sa).norm()
+        m.vert(v(c.x + ca * r0, c.y, c.z + sa * r0), n, col)
+        m.vert(v(c.x + ca * r1, c.y + h, c.z + sa * r1), n, col)
+    }
+    for s in 0..segs {
+        let a = base + (s * 2).to_u32()
+        m.tri(a, a + 1, a + 3)
+        m.tri(a, a + 3, a + 2)
+    }
+    if r1 > 0.001 {
+        let up = v(0.0, 1.0, 0.0)
+        let ctr = m.vert(v(c.x, c.y + h, c.z), up, col)
+        let ring = m.vcount().to_u32()
+        for s in 0..(segs + 1) {
+            let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+            m.vert(v(c.x + std.f32.cos(a) * r1, c.y + h, c.z + std.f32.sin(a) * r1), up, col)
+        }
+        for s in 0..segs {
+            let k = ring + s.to_u32()
+            m.tri(ctr, k + 1, k)
+        }
+    }
+}
+
+/// Ellipsoid blob (lat/long), centre c, radii r, with a per-vertex noise wobble `wob` and
+/// darker underside (`under` = colour factor at the bottom). Smooth normals.
+pub fn Mesh.blob(mut m: Mesh, c: cityrender.V3, r: cityrender.V3, rings: u64, segs: u64, col: cityrender.V3, wob: f32, under: f32, seed: u32) {
+    let base = m.vcount().to_u32()
+    for j in 0..(rings + 1) {
+        let t = j.to_f32() / rings.to_f32()
+        let phi = t * cityrender.PI
+        let sy = std.f32.cos(phi)
+        let sr = std.f32.sin(phi)
+        for s in 0..(segs + 1) {
+            let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+            let dx = std.f32.cos(a) * sr
+            let dz = std.f32.sin(a) * sr
+            let si = if s == segs { 0 } else { s }
+            let w = 1.0 + (cityrender.hash2(si.to_i32(), j.to_i32(), seed) - 0.5) * 2.0 * wob * sr
+            let p = v(c.x + dx * r.x * w, c.y + sy * r.y * w, c.z + dz * r.z * w)
+            let n = v(dx / r.x, sy / r.y, dz / r.z).norm()
+            let k = cityrender.mixf(under, 1.0, cityrender.sstep(-0.9, 0.7, sy))
+            m.vert(p, n, col.scale(k))
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for j in 0..rings {
+        for s in 0..segs {
+            let a = base + j.to_u32() * row + s.to_u32()
+            let b = a + row
+            m.tri(a, b, a + 1)
+            m.tri(a + 1, b, b + 1)
+        }
+    }
+}
+
+/// Cone (segs sides) from base centre c, radius r, height h; smooth normals, closed bottom omitted.
+pub fn Mesh.cone(mut m: Mesh, c: cityrender.V3, r: f32, h: f32, segs: u64, col: cityrender.V3, tip: cityrender.V3) {
+    let base = m.vcount().to_u32()
+    let slope = r / h
+    for s in 0..(segs + 1) {
+        let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        let n = v(ca, slope, sa).norm()
+        m.vert(v(c.x + ca * r, c.y, c.z + sa * r), n, col)
+        m.vert(v(c.x, c.y + h, c.z), n, tip)
+    }
+    for s in 0..segs {
+        let a = base + (s * 2).to_u32()
+        m.tri(a, a + 1, a + 2)
+    }
+    // underside disc so cones read solid from low angles
+    let dn = v(0.0, -1.0, 0.0)
+    let ctr = m.vert(c, dn, col.scale(0.6))
+    let ring = m.vcount().to_u32()
+    for s in 0..(segs + 1) {
+        let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+        m.vert(v(c.x + std.f32.cos(a) * r, c.y, c.z + std.f32.sin(a) * r), dn, col.scale(0.6))
+    }
+    for s in 0..segs {
+        let k = ring + s.to_u32()
+        m.tri(ctr, k, k + 1)
+    }
+}
+
+/// Append mesh record to a resource stream: [1, id, vcount, icount, verts..., indices...].
+pub fn emit_mesh(mut out: Vec<f32>, id: u32, m: Mesh) {
+    out.push(1.0)
+    out.push(id.to_f32())
+    out.push((m.v.len() / STRIDE).to_f32())
+    out.push(m.i.len().to_f32())
+    for x in m.v {
+        out.push(x)
+    }
+    for k in m.i {
+        out.push(k.to_f32())
+    }
+}
+
+/// Append an instance record: [2, buffer id, count, stride(16), data...].
+pub fn emit_instances(mut out: Vec<f32>, id: u32, data: Vec<f32>) {
+    out.push(2.0)
+    out.push(id.to_f32())
+    out.push((data.len() / 16).to_f32())
+    out.push(16.0)
+    for x in data {
+        out.push(x)
+    }
+}

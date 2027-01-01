@@ -1,0 +1,547 @@
+// Terrain mesh (smooth height field with painterly vertex colours) and the water surface mesh.
+// Terrain vertex aux: a0 = path weight - rock weight, a1 = field weight - forest weight (signed, so
+// four material weights fit into two interpolated floats). The fragment shader (TERRAIN_FS, inserted
+// into the scene program via nature.shader_lib) turns them + noise into organic, crisp-edged paths,
+// furrowed fields, cracked rock, leaf litter, meadow flowers, snow and a detail normal.
+// Water vertex aux: a0 = depth below the water level (0 at the bank), a1 = water mask.
+namespace cityrender.terrain
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+
+/// base colour of a terrain type (paths and fields are painted in the shader)
+priv fn base_col(t: u8) -> cityrender.V3 {
+    if t == cityrender.world.T_GRASS { c(0x6a8c46) }
+    else if t == cityrender.world.T_MEADOW { c(0x8ea258) }
+    else if t == cityrender.world.T_FOREST { c(0x56593a) }
+    else if t == cityrender.world.T_WATER { c(0x6f6a4c) }
+    else if t == cityrender.world.T_SAND { c(0xcdb886) }
+    else if t == cityrender.world.T_ROCK { c(0x8c887c) }
+    else { c(0x78a04a) }
+}
+
+/// Smooth per-type weights at a world point: bilinear over tile centres of one-hot terrain types.
+/// Returns (base colour, path weight, field weight, rock weight, forest weight).
+priv fn weights(terrain: [u8], w: u64, h: u64, x: f32, z: f32) -> (cityrender.V3, f32, f32, f32, f32) {
+    let fx = cityrender.clampf(x - 0.5, 0.0, w.to_f32() - 1.0001)
+    let fz = cityrender.clampf(z - 0.5, 0.0, h.to_f32() - 1.0001)
+    let x0 = fx.floor().to_u64()
+    let z0 = fz.floor().to_u64()
+    let tx = fx - x0.to_f32()
+    let tz = fz - z0.to_f32()
+    let col = v(0.0, 0.0, 0.0)
+    let cw: f32 = 0.0
+    let path: f32 = 0.0
+    let field: f32 = 0.0
+    let rock: f32 = 0.0
+    let forest: f32 = 0.0
+    for k in 0..4 {
+        let xi = if k % 2 == 0 { x0 } else { if x0 + 1 < w { x0 + 1 } else { x0 } }
+        let zi = if k < 2 { z0 } else { if z0 + 1 < h { z0 + 1 } else { z0 } }
+        let wx = if k % 2 == 0 { 1.0 - tx } else { tx }
+        let wz = if k < 2 { 1.0 - tz } else { tz }
+        let wt = wx * wz
+        let t = terrain[zi * w + xi]
+        if t == cityrender.world.T_ROAD || t == cityrender.world.T_PLAZA {
+            path += wt
+        } else if t == cityrender.world.T_FIELD {
+            field += wt
+        } else {
+            if t == cityrender.world.T_ROCK { rock += wt }
+            if t == cityrender.world.T_FOREST { forest += wt }
+            col = col.add(base_col(t).scale(wt))
+            cw += wt
+        }
+    }
+    let base = if cw > 0.0001 { col.scale(1.0 / cw) } else { c(0x74904c) }
+    (base, path, field, rock, forest)
+}
+
+/// Painterly ground colour at a world point (without slope / water / cavity shading). Used for the
+/// grass tufts so they blend into the ground below.
+pub fn ground_colour(terrain: [u8], g: cityrender.world.Ground, x: f32, z: f32) -> cityrender.V3 {
+    let wx = (cityrender.fbm(x * 0.9, z * 0.9, 11, 2) - 0.5) * 0.7
+    let wz = (cityrender.fbm(x * 0.9 + 17.3, z * 0.9 - 5.1, 12, 2) - 0.5) * 0.7
+    let (base, _path, _field, _rock, _forest) = weights(terrain, g.w, g.h, x + wx, z + wz)
+    let pv = cityrender.fbm(x * 0.12, z * 0.12, 21, 3)
+    let pv2 = cityrender.fbm(x * 0.45, z * 0.45, 22, 2)
+    base.mul(v(0.92 + pv * 0.2, 0.9 + pv2 * 0.18, 0.88 + (1.0 - pv) * 0.16))
+}
+
+/// One terrain grid vertex (i, j): position, normal, colour and the signed material weights
+/// (path - rock, already multiplied by the dry factor), field, forest and the dry factor.
+priv fn ground_vertex(terrain: [u8], g: cityrender.world.Ground, i: u64, j: u64) -> (cityrender.V3, cityrender.V3, cityrender.V3, f32, f32, f32, f32) {
+    let vw = g.vw
+    let vh = g.vh
+    let rf = cityrender.world.R.to_f32()
+    let x = i.to_f32() / rf
+    let z = j.to_f32() / rf
+    let k = j * vw + i
+    let y = g.hv[k]
+    // normal from central differences
+    let il = if i > 0 { i - 1 } else { i }
+    let ir = if i + 1 < vw { i + 1 } else { i }
+    let jd = if j > 0 { j - 1 } else { j }
+    let ju = if j + 1 < vh { j + 1 } else { j }
+    let dx = (g.hv[j * vw + ir] - g.hv[j * vw + il]) / ((ir - il).to_f32() / rf)
+    let dz = (g.hv[ju * vw + i] - g.hv[jd * vw + i]) / ((ju - jd).to_f32() / rf)
+    let n = v(-dx, 1.0, -dz).norm()
+    // organic boundaries: warp the lookup a little
+    let (wx, wz) = warp(x, z)
+    let (base, path, field, rock, forest) = weights(terrain, g.w, g.h, x + wx, z + wz)
+    // painterly variation: large soft patches of warmer / cooler green
+    let pv = cityrender.fbm(x * 0.12, z * 0.12, 21, 3)
+    let pv2 = cityrender.fbm(x * 0.45, z * 0.45, 22, 2)
+    let col = base.mul(v(0.92 + pv * 0.2, 0.9 + pv2 * 0.18, 0.88 + (1.0 - pv) * 0.16))
+    // slopes show earth / rock
+    let steep = cityrender.sstep(0.9, 0.7, n.y)
+    col = col.lerp(c(0x8a7a62), steep * 0.7)
+    // wet, darker banks near water; sandy/mud bed below the water level
+    let below = cityrender.sstep(0.05, -0.2, y - g.lv[k])
+    let near = cityrender.sstep(1.6, 0.0, g.dist[k])
+    col = col.scale(1.0 - near * 0.18 * (1.0 - below))
+    // muddy / sandy bank band just above the water line
+    let bank = near * (1.0 - below) * cityrender.sstep(0.32, 0.02, y - g.lv[k]) * (1.0 - path)
+    col = col.lerp(c(0x8a7a58), bank * 0.55)
+    col = col.lerp(c(0x6e6448), below)
+    // cavity darkening (local concavity)
+    let avg = (g.hv[j * vw + il] + g.hv[j * vw + ir] + g.hv[jd * vw + i] + g.hv[ju * vw + i]) * 0.25
+    let cav = cityrender.clampf((avg - y) * 6.0, -0.2, 0.25)
+    col = col.scale(1.0 - cav)
+    let dry = 1.0 - below
+    (v(x, y, z), n, col, (path - rock * (1.0 - path)) * dry, field, forest, dry)
+}
+
+/// Lookup warp of the material boundaries (shared by the terrain and the paving overlay).
+priv fn warp(x: f32, z: f32) -> (f32, f32) {
+    let wx = (cityrender.fbm(x * 0.9, z * 0.9, 11, 2) - 0.5) * 0.7
+    let wz = (cityrender.fbm(x * 0.9 + 17.3, z * 0.9 - 5.1, 12, 2) - 0.5) * 0.7
+    (wx, wz)
+}
+
+pub fn build_terrain(terrain: [u8], g: cityrender.world.Ground) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let vw = g.vw
+    let vh = g.vh
+    for j in 0..vh {
+        for i in 0..vw {
+            let (p, n, col, a0, field, forest, dry) = ground_vertex(terrain, g, i, j)
+            m.aux(a0, (field - forest * (1.0 - field)) * dry)
+            m.raw(p, n, col)
+        }
+    }
+    for j in 0..(vh - 1) {
+        for i in 0..(vw - 1) {
+            let a = (j * vw + i).to_u32()
+            let b = a + 1
+            let cc = a + vw.to_u32()
+            let d = cc + 1
+            m.tri(a, cc, b)
+            m.tri(b, cc, d)
+        }
+    }
+    skirt(mut m, g)
+    m
+}
+
+/// Smooth weight of the tiles set in `mask` at a world point (same bilinear rule as `weights`).
+priv fn mask_weight(mask: [u8], w: u64, h: u64, x: f32, z: f32) -> f32 {
+    let fx = cityrender.clampf(x - 0.5, 0.0, w.to_f32() - 1.0001)
+    let fz = cityrender.clampf(z - 0.5, 0.0, h.to_f32() - 1.0001)
+    let x0 = fx.floor().to_u64()
+    let z0 = fz.floor().to_u64()
+    let tx = fx - x0.to_f32()
+    let tz = fz - z0.to_f32()
+    let s: f32 = 0.0
+    for k in 0..4 {
+        let xi = if k % 2 == 0 { x0 } else { if x0 + 1 < w { x0 + 1 } else { x0 } }
+        let zi = if k < 2 { z0 } else { if z0 + 1 < h { z0 + 1 } else { z0 } }
+        let wx = if k % 2 == 0 { 1.0 - tx } else { tx }
+        let wz = if k < 2 { 1.0 - tz } else { tz }
+        if mask[zi * w + xi] != 0 { s += wx * wz }
+    }
+    s
+}
+
+/// Paving overlay: an exact copy of the terrain cells within 2 tiles of a paved tile (`mask` per
+/// tile), drawn after the terrain with the terrain program (depth LEQUAL, identical depth) and
+/// uP.w = PAVE_MAGIC. Its aux a1 = field - max(paved, forest) * (1 - field); the paved weight is 0
+/// on the border cells, so the overlay joins the terrain without a seam.
+pub fn build_pave_overlay(terrain: [u8], g: cityrender.world.Ground, mask: [u8]) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let w = g.w
+    let h = g.h
+    if mask.len() < w * h { return m }
+    // tiles within 2 of a paved tile
+    let near: Vec<u8> = Vec.filled(w * h, 0)
+    let any = false
+    for y in 0..h {
+        for x in 0..w {
+            if mask[y * w + x] == 0 { continue }
+            any = true
+            let y0 = if y >= 2 { y - 2 } else { 0 }
+            let x0 = if x >= 2 { x - 2 } else { 0 }
+            for yy in y0..std.num.min(y + 3, h) {
+                for xx in x0..std.num.min(x + 3, w) {
+                    near[yy * w + xx] = 1
+                }
+            }
+        }
+    }
+    if !any { return m }
+    let vw = g.vw
+    let vh = g.vh
+    let rr = cityrender.world.R
+    let rf = rr.to_f32()
+    let idx: Vec<u32> = Vec.filled(vw * vh, 0xffffffff)
+    for j in 0..(vh - 1) {
+        for i in 0..(vw - 1) {
+            let tx = std.num.min(i / rr, w - 1)
+            let tz = std.num.min(j / rr, h - 1)
+            if near[tz * w + tx] == 0 { continue }
+            let k = j * vw + i
+            let corners: [u64; 4] = [k, k + 1, k + vw, k + vw + 1]
+            for q in 0..4 {
+                let kk = corners[q]
+                if idx[kk] == 0xffffffff {
+                    let ii = kk % vw
+                    let jj = kk / vw
+                    let (p, n, col, a0, field, forest, dry) = ground_vertex(terrain, g, ii, jj)
+                    let x = ii.to_f32() / rf
+                    let z = jj.to_f32() / rf
+                    let (wx, wz) = warp(x, z)
+                    let paved = mask_weight(mask, w, h, x + wx, z + wz)
+                    let neg = cityrender.maxf(paved, forest)
+                    m.aux(a0, (field - neg * (1.0 - field)) * dry)
+                    idx[kk] = m.raw(p, n, col)
+                }
+            }
+            m.tri(idx[k], idx[k + vw], idx[k + 1])
+            m.tri(idx[k + 1], idx[k + vw], idx[k + vw + 1])
+        }
+    }
+    m
+}
+
+/// uP.w marker of the paving overlay draw (the terrain draw itself sees an arbitrary uP).
+pub const PAVE_MAGIC: f32 = 7777.0
+
+/// Diorama "earth skirt": the board edge is cut open and shows layered soil.
+priv fn skirt(mut m: cityrender.mesh.Mesh, g: cityrender.world.Ground) {
+    let rf = cityrender.world.R.to_f32()
+    let bottom: f32 = -2.4
+    m.aux(0.0, 0.0)
+    for side in 0..4 {
+        let n = if side < 2 { g.vw } else { g.vh }
+        let normal = if side == 0 { v(0.0, 0.0, -1.0) } else if side == 1 { v(0.0, 0.0, 1.0) } else if side == 2 { v(-1.0, 0.0, 0.0) } else { v(1.0, 0.0, 0.0) }
+        let base = m.vcount().to_u32()
+        for s in 0..n {
+            let zero: u64 = 0
+            let (i, j) = if side == 0 { (s, zero) } else if side == 1 { (s, g.vh - 1) } else if side == 2 { (zero, s) } else { (g.vw - 1, s) }
+            let x = i.to_f32() / rf
+            let z = j.to_f32() / rf
+            let y = g.hv[j * g.vw + i]
+            let top = c(0x6a5038)
+            m.raw(v(x, y, z), normal, top)
+            m.raw(v(x, y - 0.35, z), normal, c(0x7a5a3a))
+            m.raw(v(x, bottom, z), normal, c(0x3a2a20))
+        }
+        for s in 0..(n - 1) {
+            let a = base + (s * 3).to_u32()
+            let b = a + 3
+            let flip = side == 1 || side == 2
+            for r in 0..2 {
+                let a0 = a + r.to_u32()
+                let b0 = b + r.to_u32()
+                if flip {
+                    m.tri(a0, a0 + 1, b0)
+                    m.tri(b0, a0 + 1, b0 + 1)
+                } else {
+                    m.tri(a0, b0, a0 + 1)
+                    m.tri(b0, b0 + 1, a0 + 1)
+                }
+            }
+        }
+    }
+}
+
+/// Water surface over every grid cell near water, at the (smoothed) river level.
+pub fn build_water(g: cityrender.world.Ground) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let vw = g.vw
+    let vh = g.vh
+    let rf = cityrender.world.R.to_f32()
+    let idx: Vec<u32> = Vec.filled(vw * vh, 0xffffffff)
+    let up = v(0.0, 1.0, 0.0)
+    for j in 0..(vh - 1) {
+        for i in 0..(vw - 1) {
+            let k = j * vw + i
+            // a cell is water if the surface is above the ground at any corner
+            let wet = (g.lv[k] - g.hv[k] > -0.02) || (g.lv[k + 1] - g.hv[k + 1] > -0.02) || (g.lv[k + vw] - g.hv[k + vw] > -0.02) || (g.lv[k + vw + 1] - g.hv[k + vw + 1] > -0.02)
+            let anymask = g.mv[k] > 0.01 || g.mv[k + 1] > 0.01 || g.mv[k + vw] > 0.01 || g.mv[k + vw + 1] > 0.01
+            if !(wet && anymask) { continue }
+            let corners: [u64; 4] = [k, k + 1, k + vw, k + vw + 1]
+            for q in 0..4 {
+                let kk = corners[q]
+                if idx[kk] == 0xffffffff {
+                    let ii = kk % vw
+                    let jj = kk / vw
+                    let depth = g.lv[kk] - g.hv[kk]
+                    m.aux(depth, g.mv[kk])
+                    idx[kk] = m.raw(v(ii.to_f32() / rf, g.lv[kk], jj.to_f32() / rf), up, c(0x2a5a6a))
+                }
+            }
+            m.tri(idx[k], idx[k + vw], idx[k + 1])
+            m.tri(idx[k + 1], idx[k + vw], idx[k + vw + 1])
+        }
+    }
+    m
+}
+
+/// Small RGBA minimap (one pixel per tile) for the HUD.
+pub fn minimap(terrain: [u8], elev: [f32], w: u64, h: u64, mut out: [u8]) -> u64 {
+    let need = w * h * 4
+    if out.len() < need { return need }
+    for y in 0..h {
+        for x in 0..w {
+            let k = y * w + x
+            let t = terrain[k]
+            let hex: u32 = if t == cityrender.world.T_GRASS { 0x7fa456 }
+                else if t == cityrender.world.T_MEADOW { 0xa2bc64 }
+                else if t == cityrender.world.T_FOREST { 0x4e7038 }
+                else if t == cityrender.world.T_WATER { 0x5b8fb0 }
+                else if t == cityrender.world.T_SAND { 0xd8c48e }
+                else if t == cityrender.world.T_ROCK { 0x9a968a }
+                else if t == cityrender.world.T_FIELD { 0xc8a860 }
+                else if t == cityrender.world.T_ROAD { 0xc0a880 }
+                else { 0xb8ab94 }
+            let shade = 0.85 + elev[k] * 0.3
+            out[k * 4] = cityrender.clampf(((hex >> 16) & 255).to_f32() * shade, 0.0, 255.0).to_u8()
+            out[k * 4 + 1] = cityrender.clampf(((hex >> 8) & 255).to_f32() * shade, 0.0, 255.0).to_u8()
+            out[k * 4 + 2] = cityrender.clampf((hex & 255).to_f32() * shade, 0.0, 255.0).to_u8()
+            out[k * 4 + 3] = 255
+        }
+    }
+    need
+}
+
+/// Terrain surface (fragment stage). Called from SCENE_FS for MODE_TERRAIN; may change the albedo,
+/// the shading normal (detail bump) and the ambient occlusion.
+pub const TERRAIN_FS: str = r#"
+#if defined(MODE_TERRAIN)
+float tBump(vec2 q) { return vnoise(q * 9.0) * 0.55 + vnoise(q * 23.0) * 0.3 + vnoise(q * 57.0) * 0.15; }
+// cellular noise: x = distance to the nearest feature, y = distance to the cell border, z = cell id
+vec3 tVoronoi(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  float d1 = 8.0, d2 = 8.0, id = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 g = vec2(float(x), float(y));
+      vec2 o = vec2(hash12(i + g), hash12(i + g + 19.1)) * 0.85 + 0.075;
+      vec2 r = g + o - f;
+      float d = dot(r, r);
+      if (d < d1) { d2 = d1; d1 = d; id = hash12(i + g + 5.3); } else if (d < d2) { d2 = d; }
+    }
+  }
+  return vec3(sqrt(d1), (sqrt(d2) - sqrt(d1)) * 0.5, id);
+}
+// Cobbles laid in loose, staggered rows: x = distance to the joint (cell units), y = cell id,
+// zw = vector from the fragment to the stone centre. `fine` = exact joint distance (second pass).
+vec4 tCobble(vec2 p, bool fine) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 mr = vec2(0.0), mg = vec2(0.0);
+  float md = 8.0, d2 = 8.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 g = vec2(float(x), float(y));
+      vec2 c = i + g;
+      vec2 o = vec2(0.5 + 0.5 * mod(c.y, 2.0) - 0.25, 0.5) + (vec2(hash12(c * 1.13 + 0.7), hash12(c * 0.91 + 17.3)) - 0.5) * vec2(0.62, 0.55);
+      vec2 r = g + o - f;
+      float d = dot(r, r);
+      if (d < md) { d2 = md; md = d; mr = r; mg = g; } else if (d < d2) { d2 = d; }
+    }
+  }
+  float id = hash12(i + mg + 5.3);
+  if (!fine) return vec4((sqrt(d2) - sqrt(md)) * 0.5, id, mr);
+  // smooth minimum over the joint distances: rounded corners instead of sharp polygons
+  float acc = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 g = mg + vec2(float(x), float(y));
+      vec2 c = i + g;
+      vec2 o = vec2(0.5 + 0.5 * mod(c.y, 2.0) - 0.25, 0.5) + (vec2(hash12(c * 1.13 + 0.7), hash12(c * 0.91 + 17.3)) - 0.5) * vec2(0.62, 0.55);
+      vec2 r = g + o - f;
+      vec2 dr = r - mr;
+      if (dot(dr, dr) > 0.0001) acc += exp(-22.0 * max(dot(0.5 * (mr + r), normalize(dr)), 0.0));
+    }
+  }
+  return vec4(max(-log(max(acc, 1e-6)) / 22.0, 0.0), id, mr);
+}
+void terrainSurface(inout vec3 alb, inout vec3 n, inout float ao, vec3 w, vec2 ax, vec3 V) {
+  vec2 q = w.xz;
+  float path0 = max(ax.x, 0.0), rock = max(-ax.x, 0.0);
+  // paving overlay (fx.development): negative a1 = max(paved, forest) instead of forest
+  bool pave = abs(uP.w - 7777.0) < 0.5;
+  float field0 = max(ax.y, 0.0), neg = max(-ax.y, 0.0);
+  float paved = pave ? neg : 0.0;
+  float forest = pave ? neg * (1.0 - clamp(path0 * 2.5, 0.0, 1.0)) : neg;
+  float n1 = fbm2(q * 0.8);
+  float n2 = vnoise(q * 3.3);
+  float n3 = vnoise(q * 9.0);
+  float si = groundSeason();
+  float meadow = smoothstep(0.62, 0.72, alb.r / max(alb.g, 0.001));
+  alb *= groundTone(q);
+  float veg = clamp((alb.g - alb.r) * 8.0, 0.0, 1.0) * (1.0 - rock);
+  // ---- grass: fine blade strokes, dry and lush patches, clover
+  float strokes = vnoise(vec2(q.x * 38.0 + q.y * 11.0, q.y * 9.0 - q.x * 5.0));
+  alb *= mix(1.0, 0.8 + 0.32 * strokes, veg * 0.85);
+  float dry = smoothstep(0.55, 0.8, fbm2(q * 0.25 + 3.0));
+  alb = mix(alb, alb * vec3(1.2, 1.06, 0.7), dry * veg * (si == 1.0 ? 0.8 : si == 2.0 ? 0.7 : 0.35));
+  float lush = smoothstep(0.6, 0.85, vnoise(q * 0.9 + 11.0));
+  alb = mix(alb, alb * vec3(0.82, 1.05, 0.8), lush * veg * 0.5);
+  alb = mix(alb, alb * U_TINT, veg);
+  // meadow flowers: tiny dots of colour in spring / summer
+  vec2 fq = q * 15.0;
+  vec2 fc = floor(fq);
+  float fh = hash12(fc);
+  vec2 fo = fract(fq) - 0.5 - (vec2(hash12(fc + 7.1), hash12(fc + 3.3)) - 0.5) * 0.5;
+  float dotm = (1.0 - smoothstep(0.1, 0.18, length(fo))) * step(0.9 - meadow * 0.12, fh);
+  vec3 fcol = fh > 0.975 ? vec3(0.9, 0.85, 0.95) : fh > 0.955 ? vec3(0.95, 0.75, 0.12) : fh > 0.935 ? vec3(0.8, 0.3, 0.45) : vec3(0.45, 0.5, 0.9);
+  float bloom = si < 1.5 ? 1.0 : 0.0;
+  alb = mix(alb, fcol, dotm * veg * bloom * (0.35 + 0.55 * meadow));
+  // ---- forest floor: leaf litter, needles, dark humus
+  float lit = vnoise(q * 13.0 + vec2(n2 * 2.0));
+  float speck = step(0.7, vnoise(q * 31.0 + 5.0));
+  vec3 floorC = mix(vec3(0.075, 0.055, 0.03), vec3(0.16, 0.085, 0.035), lit);
+  floorC = mix(floorC, vec3(0.3, 0.13, 0.04) * (si == 2.0 ? 1.3 : 0.8), speck * 0.6);
+  alb = mix(alb, floorC, forest * smoothstep(0.3, 0.7, lit * 0.5 + n1 * 0.6) * 0.75);
+  // ---- rock: weathered slabs (voronoi) with dark joints, moss and lichen; rock tiles + steep slopes
+  float steep = smoothstep(0.84, 0.6, n.y);
+  float rk = clamp(max(rock, steep), 0.0, 1.0);
+  float crack = 0.0;
+  float slabH = 0.0;
+  if (rk > 0.01) {
+    vec3 vr = tVoronoi(q * 1.6 + vec2(n2 * 0.35));
+    crack = 1.0 - smoothstep(0.015, 0.06, vr.y);
+    slabH = smoothstep(0.0, 0.25, vr.y);
+    float strata = 0.9 + 0.2 * vnoise(vec2(dot(q, vec2(0.7, 0.7)) * 3.0, w.y * 14.0));
+    vec3 stone = mix(vec3(0.085, 0.08, 0.072), vec3(0.16, 0.15, 0.13), vr.z) * strata * (0.85 + 0.3 * vnoise(q * 7.0));
+    stone = mix(stone, vec3(0.035, 0.032, 0.03), crack * 0.85);
+    float moss = smoothstep(0.55, 0.8, fbm2(q * 1.3 + 4.0) + crack * 0.4) * (1.0 - U_SNOW);
+    stone = mix(stone, vec3(0.09, 0.13, 0.04) * (0.8 + 0.4 * n3), moss * 0.7);
+    float lich = step(0.9, vnoise(q * 18.0 + 2.0)) * (1.0 - crack);
+    stone = mix(stone, vec3(0.36, 0.36, 0.22), lich * 0.4);
+    vec3 earth = vec3(0.2, 0.15, 0.1) * (0.8 + 0.4 * n3);
+    vec3 rockC = mix(stone, earth, steep * (1.0 - rock) * 0.35);
+    alb = mix(alb, rockC, rk);
+  }
+  // ---- fields: furrowed soil (rows match the crop patches: 6 per tile, direction per field block)
+  float fw = field0 + (n2 - 0.5) * 0.3;
+  float fm = smoothstep(0.44, 0.52, fw);
+  float dirB = mod(floor(floor(q.x) / 4.0) + floor(floor(q.y) / 3.0), 2.0);
+  float along = dirB < 0.5 ? q.y : q.x;
+  float ridge = 0.5 + 0.5 * cos(6.2831 * (6.0 * fract(along) - 0.5));
+  vec3 soil = mix(vec3(0.06, 0.035, 0.018), vec3(0.15, 0.09, 0.045), ridge) * (0.85 + 0.3 * n3);
+  soil = mix(soil, soil * vec3(0.75, 0.75, 0.8), si == 0.0 ? 0.6 : 0.0);
+  float fuzz = smoothstep(0.55, 0.9, vnoise(q * 20.0)) * (si == 3.0 ? 0.0 : 0.35);
+  soil = mix(soil, vec3(0.12, 0.2, 0.05), fuzz * (1.0 - ridge * 0.5));
+  // under standing crops the ground takes some of the crop colour (reads as a field from afar)
+  soil = mix(soil, U_CROP * 0.5, 0.4 * U_CROPAMT * (0.6 + 0.4 * ridge) * (si == 3.0 ? 0.0 : 1.0));
+  alb = mix(alb, soil, fm);
+  // ---- paths: packed earth with two wheel ruts, pebbles and worn grass edges
+  vec3 grassAlb = alb;
+  float pw = path0 + (fbm2(q * 2.2) - 0.5) * 0.42;
+  float pm = smoothstep(0.42, 0.5, pw);
+  vec3 path = vec3(0.3, 0.235, 0.155) * (0.84 + 0.26 * vnoise(q * 4.0) + 0.1 * vnoise(q * 17.0));
+  // ruts follow the iso-lines of the path weight (about a quarter tile either side of the centre)
+  float pr = path0 + (vnoise(q * 1.7) - 0.5) * 0.07;
+  float rut = (1.0 - smoothstep(0.015, 0.085, abs(pr - 0.75))) * (1.0 - smoothstep(0.9, 0.97, path0)) * smoothstep(0.55, 0.65, path0);
+  float crest = smoothstep(0.84, 0.95, pr) * (1.0 - smoothstep(0.96, 0.995, path0));
+  path = mix(path, path * vec3(0.7, 0.66, 0.63), rut * 0.7);
+  path = mix(path, path * vec3(1.12, 1.1, 1.02) + vec3(0.02, 0.025, 0.0) * vnoise(q * 30.0), crest * 0.6);
+  // dry cracks and trodden hollows
+  vec3 ck = tVoronoi(q * 4.3 + vec2(vnoise(q * 6.0), vnoise(q * 6.0 + 3.0)) * 0.7);
+  float crk = (1.0 - smoothstep(0.0, 0.02, ck.y)) * smoothstep(0.68, 0.85, vnoise(q * 0.9 + 2.0)) * (1.0 - rut) * (si == 1.0 ? 1.0 : 0.3);
+  crk *= 1.0 - smoothstep(0.6, 1.2, length(fwidth(q * 4.3)));
+  path *= 1.0 - crk * 0.16;
+  // foot and hoof dimples
+  path *= 1.0 - 0.08 * smoothstep(0.62, 0.8, vnoise(q * 21.0 + 8.0));
+  path *= 0.93 + 0.14 * vnoise(q * 11.0 + 4.0);
+  vec2 pq = q * 26.0;
+  float peb = step(0.88, hash12(floor(pq))) * (1.0 - smoothstep(0.2, 0.36, length(fract(pq) - 0.5)));
+  path = mix(path, vec3(0.46, 0.43, 0.38) * (0.8 + 0.4 * hash12(floor(pq) + 3.0)), peb * 0.6 * (1.0 - rut));
+  float edge = smoothstep(0.26, 0.44, pw) * (1.0 - pm);
+  vec3 worn = mix(alb, vec3(dot(alb, vec3(0.33))) * vec3(1.15, 1.0, 0.75), 0.5) * 0.82;
+  alb = mix(alb, worn, edge * 0.8);
+  alb = mix(alb, mix(path, vec3(0.5, 0.46, 0.4), 0.5), edge * peb * 0.7);
+  alb = mix(alb, path, pm);
+  // ---- cobbles (paving overlay only): fine rounded stones in loose rows, soil joints, moss and
+  // grass creeping in at the edges, gaps where stones are missing, worn smooth where traffic runs
+  float cobA = 0.0;
+  float jointAO = 1.0;
+  vec3 cobN = vec3(0.0);
+  float cm = pave ? smoothstep(0.04, 0.42, paved + (n2 - 0.5) * 0.3) * smoothstep(0.43, 0.62, pw) : 0.0;
+  if (cm > 0.001) {
+    vec2 cs = vec2(12.5, 14.5);
+    vec2 cq = q * cs + vec2(vnoise(q * 2.3), vnoise(q * 2.3 + 5.0)) * 0.6;
+    float fp = length(fwidth(cq));
+    float detail = 1.0 - smoothstep(0.35, 0.9, fp);
+    bool fine = uP.y > 0.5 && fp < 0.9;
+    vec4 cb = tCobble(cq, fine);
+    float bd = cb.x;
+    float id = cb.y;
+    float lane = fbm2(q * 0.45 + 7.0);
+    float wornC = smoothstep(0.82, 0.99, path0) * (0.45 + 0.55 * smoothstep(0.35, 0.7, lane));
+    float edgeG = 1.0 - smoothstep(0.35, 0.85, cm);
+    // missing stones near the edge (and a few elsewhere)
+    float present = step(hash12(vec2(id * 91.7, id * 13.1)), smoothstep(0.02, 0.5, cm) * 1.08 - 0.03);
+    float jw = mix(0.07, 0.11, edgeG) * mix(1.0, 0.7, wornC);
+    jw = max(jw, fp * 0.35);
+    float stoneM = present * smoothstep(jw * 0.4, jw * 1.1, bd);
+    float dome = smoothstep(0.0, 0.3, bd);
+    float domeR = sqrt(clamp(bd / 0.3, 0.0, 1.0));
+    // stone colour: granite / sandstone / basalt / bluish greywacke, per stone
+    float h2 = fract(id * 7.31);
+    vec3 sc = id < 0.38 ? vec3(0.32, 0.305, 0.285) : id < 0.62 ? vec3(0.39, 0.32, 0.235) : id < 0.8 ? vec3(0.27, 0.285, 0.3) : vec3(0.21, 0.2, 0.195);
+    sc *= 0.82 + 0.34 * h2;
+    sc *= 0.9 + 0.2 * mix(0.5, vnoise(q * 70.0 + id * 40.0), detail);
+    sc = mix(sc, sc * 1.18 + vec3(0.02), wornC * dome * 0.7);
+    sc *= mix(1.0, 0.6 + 0.48 * domeR, detail * (1.0 - wornC * 0.4));
+    // lichen / moss on stones at the edges
+    float mossN = fbm2(q * 1.7 + 11.0);
+    float mossS = smoothstep(0.55, 0.8, mossN + edgeG * 0.35) * (1.0 - wornC) * (1.0 - U_SNOW);
+    sc = mix(sc, vec3(0.12, 0.15, 0.06), mossS * 0.35 * (1.0 - dome * 0.5));
+    // joints: dark soil / sand, moss and grass creeping in from the edges
+    vec3 jc = mix(vec3(0.05, 0.042, 0.032), vec3(0.13, 0.11, 0.08), vnoise(q * 9.0));
+    float grassJ = clamp(edgeG * 1.2 + mossS * 0.6 - wornC, 0.0, 1.0);
+    jc = mix(jc, grassAlb * 0.75, grassJ);
+    jc = mix(jc, vec3(0.08, 0.12, 0.035), mossS * 0.5 * (1.0 - grassJ));
+    vec3 cobC = mix(jc, sc, stoneM);
+    // far away: blend towards the average so the pattern does not shimmer
+    vec3 avgC = mix(jc, vec3(0.31, 0.28, 0.24), 0.78 * mix(0.75, 1.0, 1.0 - edgeG));
+    cobC = mix(avgC, cobC, detail);
+    cobA = smoothstep(0.0, 0.2, cm);
+    alb = mix(alb, cobC, cobA);
+    // domed stones: normal tilts outwards from each stone centre; flatter where worn
+    vec2 dir = -cb.zw / cs;
+    float sl = (1.0 - dome) * 1.5 * detail * mix(1.0, 0.45, wornC) * stoneM;
+    cobN = vec3(dir.x, 0.0, dir.y) / max(length(dir), 0.0001) * sl * cobA;
+    jointAO = 1.0 - (1.0 - stoneM * (0.75 + 0.25 * dome)) * 0.45 * detail * cobA;
+  }
+  // ---- detail normal: soft for grass, strong on rock / furrows; earth paths a little rough
+  float amt = 0.12 * veg + 0.5 * rk + 0.35 * pm * (1.0 - rut * 0.6) * (1.0 - cobA) + 0.25 * fm + 0.2 * forest;
+  vec2 e = vec2(0.02, 0.0);
+  float h0 = tBump(q);
+  float hX = tBump(q + e.xy);
+  float hZ = tBump(q + e.yx);
+  n = normalize(n - vec3(hX - h0, 0.0, hZ - h0) / 0.02 * 0.02 * amt + cobN);
+  if (fm > 0.0) n = normalize(n + vec3(dirB < 0.5 ? 0.0 : 1.0, 0.0, dirB < 0.5 ? 1.0 : 0.0) * sin(6.2831 * (6.0 * fract(along) - 0.5)) * 0.18 * fm);
+  // ---- snow: patchy on open ground, thinner under trees, trampled slush on paths
+  float snow = snowCover(q, n.y) * (1.0 - forest * 0.35);
+  vec3 snowC = vec3(0.84, 0.88, 0.95) * (0.94 + 0.08 * n3);
+  vec3 slush = mix(path, vec3(0.62, 0.62, 0.64), 0.55);
+  alb = mix(alb, mix(snowC, slush, pm * 0.8), snow);
+  ao = (0.84 + 0.16 * n1) * jointAO * (1.0 - rut * pm * 0.15) * (1.0 - crack * rk * 0.4) * (0.85 + 0.15 * mix(1.0, slabH, rk)) * (1.0 - (1.0 - ridge) * fm * 0.25);
+}
+#endif
+"#

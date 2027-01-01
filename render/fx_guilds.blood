@@ -1,0 +1,174 @@
+// Guild effects (server/gilden.ts, GildenView):
+//   • Nachtwache: every watchman outdoors at night carries a real lantern – a small glowing prop
+//     in the hand, a warm flickering point light (lights the street around him) and a glow halo.
+//   • Kollegium im Nebel: "irrlicht" – a pale blue will-o'-the-wisp with a fading trail circling the
+//     tower top; "nebel" – a thick mist bank around the tower (soft lit puffs); "fehlschlag" – a
+//     pulsing violet flash after a backfire. At night the tower window always shows a faint arcane glow.
+//
+// fx section (module k = 5, written by client/blood/fx_guilds.ts):
+//   [nWatch, irrlicht 0/1, nebel 0/1, fehlschlag 0/1, watchman agent slots…]
+namespace cityrender.fx.guilds
+
+pub const M_LANTERN: u32 = 140
+pub const I_LANTERN: u32 = 141
+pub const I_MIST: u32 = 142
+pub const I_MIST_ADD: u32 = 143
+
+pub const FX_K: u64 = 5
+pub const K_KOLLEGIUM: f32 = 20.0
+pub const MAX_WATCH: u64 = 24
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+
+/// Kollegium tower: (centre x, z, ground y, top y), ok.
+priv fn tower(cache: [f32]) -> ([f32; 4], bool) {
+    let r: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    if cache.len() < cityrender.world.C_HEADER { return (r, false) }
+    let nb = cache[cityrender.world.C_NB].to_u64()
+    let ob = cache[cityrender.world.C_OFF_B].to_u64()
+    for bi in 0..nb {
+        let co = ob + bi * cityrender.world.CB
+        if co + cityrender.world.CB > cache.len() { break }
+        if cache[co + 7] == K_KOLLEGIUM {
+            r[0] = (cache[co] + cache[co + 2]) * 0.5
+            r[1] = (cache[co + 1] + cache[co + 3]) * 0.5
+            r[2] = cache[co + 4]
+            r[3] = cache[co + 5]
+            return (r, true)
+        }
+    }
+    (r, false)
+}
+
+/// Lantern positions of the watchmen: (x, y, z, yaw) per lantern.
+priv fn lanterns(f: cityrender.frame.Frame, fx: [f32], ast: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let (o, n) = cityrender.fx.drama.section(fx, FX_K)
+    if n < 4 || f.night < 0.2 { return out }
+    let nw = fx[o].to_u64()
+    if 4 + nw > n { return out }
+    for i in 0..nw {
+        if i >= MAX_WATCH { break }
+        let slot = fx[o + 4 + i]
+        if slot < 0.0 { continue }
+        let s = slot.to_u64() * cityrender.people.AS
+        if s + cityrender.people.AS > ast.len() || ast[s + 6] < 0.5 { continue }
+        let x = ast[s]
+        let z = ast[s + 1]
+        let hd = ast[s + 2]
+        let ph = ast[s + 3]
+        let sp = cityrender.clampf(ast[s + 4], 0.0, 1.0)
+        let y = ast[s + 5]
+        let cs = std.f32.cos(hd)
+        let sn = std.f32.sin(hd)
+        // held in the right hand, a little forward, swinging with the gait
+        let lx = -0.17
+        let lz = 0.1 + std.f32.sin(ph) * 0.035 * sp
+        out.push(x + lx * cs + lz * sn)
+        out.push(y + 0.36 + std.f32.cos(ph * 2.0) * 0.012 * sp)
+        out.push(z - lx * sn + lz * cs)
+        out.push(hd)
+    }
+    out
+}
+
+priv fn kflag(fx: [f32], k: u64) -> bool {
+    let (o, n) = cityrender.fx.drama.section(fx, FX_K)
+    n >= 4 && fx[o + k] > 0.5
+}
+
+pub fn lights(f: cityrender.frame.Frame, fx: [f32], cache: [f32], ast: [f32], mut lights: Vec<f32>) {
+    let on = cityrender.sstep(0.25, 0.5, f.night)
+    let lp = lanterns(f, fx, ast)
+    let warm = cityrender.rgb(0xffb45a)
+    for i in 0..(lp.len() / 4) {
+        let p = v(lp[i * 4], lp[i * 4 + 1], lp[i * 4 + 2])
+        cityrender.lights.add(mut lights, p, 3.4, warm, 2.1 * on, 0.25, i.to_f32() * 2.3 + 0.5, 0.36, 1.2)
+    }
+    let (tw, ok) = tower(cache)
+    if !ok { return }
+    let t = f.time
+    let cx = tw[0]
+    let cz = tw[1]
+    let base = tw[2]
+    // arcane glow of the tower window at night (switches on at dusk)
+    cityrender.lights.push(mut lights, v(cx, base + 2.15, cz), 3.4, cityrender.rgb(0xa890ff), 0.9, 0.2, 7.7, cityrender.lights.F_NIGHT, 0.3, 0.32, 1.4)
+    if kflag(fx, 1) {
+        // will-o'-the-wisp + fading trail (halo-only records: radius 0)
+        let blue = cityrender.rgb(0x9cc8ff)
+        for k in 0..7 {
+            let a = t * 0.7 - k.to_f32() * 0.13
+            let tt = t - k.to_f32() * 0.19
+            let p = v(cx + std.f32.cos(a) * 0.95, base + 3.4 + std.f32.sin(tt * 1.7) * 0.25, cz + std.f32.sin(a) * 0.95)
+            if k == 0 {
+                cityrender.lights.add(mut lights, p, 6.0, blue, 2.4, 0.15, 3.3, 0.55, 2.4)
+            } else {
+                let fade = 1.0 - k.to_f32() / 7.0
+                cityrender.lights.add(mut lights, p, 0.0, blue, 1.0, 0.1, 3.3 + k.to_f32(), 0.4 * fade + 0.08, 1.6 * fade)
+            }
+        }
+    }
+    if kflag(fx, 3) {
+        let pulse = 2.0 + cityrender.maxf(0.0, std.f32.sin(t * 9.0)) * 3.0
+        cityrender.lights.add(mut lights, v(cx, base + 2.2, cz), 8.0, cityrender.rgb(0xc070ff), pulse, 0.3, 9.1, 1.3, 0.35)
+    }
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], cache: [f32], ast: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let (o, n) = cityrender.fx.drama.section(fx, FX_K)
+    if n < 4 { return }
+    if pass == cityrender.frame.PASS_OPAQUE {
+        let lp = lanterns(f, fx, ast)
+        let nl = lp.len() / 4
+        if nl == 0 { return }
+        let glow = 3.2 * cityrender.sstep(0.25, 0.5, f.night)
+        let at = inst.len()
+        for i in 0..nl {
+            for k in 0..4 { inst.push(lp[i * 4 + k]) }
+            // shared prop kit layout (fx.leisure PROP_VS): iB = (scale, phase, tumble, bleach), iC.z = glow
+            inst.push(1.3)
+            for k in 0..5 { inst.push(0.0) }
+            inst.push(glow)
+            for k in 0..5 { inst.push(0.0) }
+        }
+        c.upload(I_LANTERN, at.to_u32(), (nl * 16).to_u32())
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        c.prog(cityrender.fx.leisure.P_PROP)
+        c.draw(M_LANTERN, I_LANTERN, 0, nl.to_u32())
+    } else if pass == cityrender.frame.PASS_TRANSPARENT && kflag(fx, 2) {
+        let (tw, ok) = tower(cache)
+        if !ok { return }
+        let mist: Vec<f32> = []
+        let none: Vec<f32> = []
+        for k in 0..16 {
+            let hk = cityrender.hash1((k * 7919 + 31).to_u32())
+            let a = k.to_f32() / 16.0 * cityrender.TAU + hk
+            let r = 0.9 + cityrender.hash1((k * 104729 + 5).to_u32()) * 1.5
+            let p = v(tw[0] + std.f32.cos(a) * r, tw[2] + 0.1 + hk * 0.35, tw[1] + std.f32.sin(a) * r)
+            cityrender.fx.drama.particle(mut mist, p, 0.9 + hk * 0.7, 0.0, hk, cityrender.fx.drama.MODE_MIST, 1.0, 0.25, 0.1, 0.35, 0.025 + hk * 0.02)
+        }
+        cityrender.fx.drama.draw_particles(mut c, mut inst, mist, none, I_MIST, I_MIST_ADD)
+    }
+}
+
+/// Hand lantern (origin = handle top): iron frame, glowing glass (material 4 = glow), bail handle.
+pub fn lantern_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let iron = cityrender.rgb(0x2e2a26)
+    m.aux(0.0, 0.0)
+    m.box(v(-0.004, 0.0, -0.004), v(0.004, 0.05, 0.004), iron)
+    m.cylinder(v(0.0, -0.075, 0.0), 0.03, 0.03, 0.012, 6, iron)
+    m.cone(v(0.0, -0.012, 0.0), 0.03, 0.02, 6, iron, iron)
+    m.aux(4.0, 0.0)
+    m.cylinder(v(0.0, -0.064, 0.0), 0.022, 0.022, 0.052, 6, v(1.0, 0.72, 0.36))
+    m
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    cityrender.mesh.emit_mesh(mut out, M_LANTERN, lantern_mesh())
+}
+
+/// No own programs: lanterns use the shared prop kit fx.leisure.P_PROP, mist uses fx.drama.P_FIRE.
+pub fn program(id: u32, stage: u32) -> str {
+    if id == 0 && stage == 9 { "" } else { "" }
+}

@@ -1,0 +1,203 @@
+// Oblique "diorama" orbit camera with damping, follow target and auto pitch (like client/three/camera.ts).
+// All state lives in a small JS-owned f32 buffer (CAM_SIZE floats), mutated only by Blood.
+namespace cityrender.camera
+
+pub const CAM_SIZE: u64 = 48
+// goal
+pub const TX: u64 = 0
+pub const TZ: u64 = 1
+pub const DIST: u64 = 2
+pub const YAW: u64 = 3
+pub const TILT: u64 = 4
+// current (damped)
+pub const CX: u64 = 5
+pub const CZ: u64 = 6
+pub const CY: u64 = 7
+pub const CDIST: u64 = 8
+pub const CYAW: u64 = 9
+pub const CTILT: u64 = 10
+pub const FOLLOW: u64 = 11
+pub const INIT: u64 = 12
+pub const BW: u64 = 13
+pub const BH: u64 = 14
+pub const MAXD: u64 = 15
+// derived each frame
+pub const EX: u64 = 16
+pub const EY: u64 = 17
+pub const EZ: u64 = 18
+pub const LX: u64 = 19
+pub const LY: u64 = 20
+pub const LZ: u64 = 21
+pub const FOV: u64 = 22
+pub const ASPECT: u64 = 23
+// pan velocity (glide)
+pub const VX: u64 = 24
+pub const VZ: u64 = 25
+
+pub const MIN_DIST: f32 = 2.2
+pub const FOV_RAD: f32 = 0.593
+
+// input ops for cr_cam_input
+pub const OP_PAN: u32 = 1
+pub const OP_ROTATE: u32 = 2
+pub const OP_TILT: u32 = 3
+pub const OP_ZOOM: u32 = 4
+pub const OP_JUMP: u32 = 5
+pub const OP_DIST: u32 = 6
+pub const OP_YAW: u32 = 7
+pub const OP_FOLLOW: u32 = 8
+pub const OP_RESET: u32 = 9
+pub const OP_GLIDE: u32 = 10
+
+priv fn clamp_goal(mut c: [f32]) {
+    let m: f32 = 2.0
+    c[TX] = cityrender.clampf(c[TX], -m, c[BW] + m)
+    c[TZ] = cityrender.clampf(c[TZ], -m, c[BH] + m)
+    c[DIST] = cityrender.clampf(c[DIST], MIN_DIST, cityrender.maxf(10.0, c[MAXD]))
+}
+
+pub fn init(mut c: [f32], cache: [f32]) {
+    let w = cache[cityrender.world.C_W]
+    let h = cache[cityrender.world.C_H]
+    c[BW] = w
+    c[BH] = h
+    c[MAXD] = cityrender.maxf(85.0, std.f32.sqrt(w * w + h * h) * 0.75)
+    c[TX] = cache[cityrender.world.C_PLAZA_X]
+    c[TZ] = cache[cityrender.world.C_PLAZA_Z] + 0.5
+    c[DIST] = 14.0
+    c[YAW] = 0.0
+    c[TILT] = 0.0
+    snap(mut c, cache)
+    c[INIT] = 1.0
+}
+
+pub fn snap(mut c: [f32], cache: [f32]) {
+    clamp_goal(mut c)
+    c[CX] = c[TX]
+    c[CZ] = c[TZ]
+    c[CY] = cityrender.world.cache_height(cache, c[TX], c[TZ])
+    c[CDIST] = c[DIST]
+    c[CYAW] = c[YAW]
+    c[CTILT] = c[TILT]
+    c[VX] = 0.0
+    c[VZ] = 0.0
+}
+
+pub fn pitch(c: [f32]) -> f32 {
+    let d = c[CDIST]
+    let t = cityrender.clampf((d - 5.0) / (cityrender.maxf(10.0, c[MAXD]) - 5.0), 0.0, 1.0)
+    let deg = 35.0 + 23.0 * std.f32.sqrt(t) - (if d < 5.0 { (5.0 - d) * 4.0 } else { 0.0 })
+    cityrender.clampf(deg * cityrender.PI / 180.0 + c[CTILT], 6.0 * cityrender.PI / 180.0, 88.0 * cityrender.PI / 180.0)
+}
+
+pub fn input(mut c: [f32], op: u32, a: f32, b: f32, cc: f32) {
+    if op == OP_PAN {
+        // a, b = screen pixels, cc = viewport height
+        let u = 2.0 * c[CDIST] * std.f32.tan(FOV_RAD * 0.5) / cityrender.maxf(1.0, cc)
+        let p = pitch(c)
+        let s = std.f32.sin(c[CYAW])
+        let co = std.f32.cos(c[CYAW])
+        let fy = 1.0 / cityrender.maxf(0.5, std.f32.sin(p))
+        let dx = (a * co + b * s * fy) * u
+        let dz = (-a * s + b * co * fy) * u
+        c[TX] = c[TX] - dx
+        c[TZ] = c[TZ] - dz
+        c[FOLLOW] = 0.0
+    } else if op == OP_ROTATE {
+        c[YAW] = c[YAW] + a
+    } else if op == OP_TILT {
+        c[TILT] = cityrender.clampf(c[TILT] + a, -0.75, 0.9)
+    } else if op == OP_ZOOM {
+        c[DIST] = c[DIST] * a
+    } else if op == OP_JUMP {
+        c[TX] = a
+        c[TZ] = b
+        c[VX] = 0.0
+        c[VZ] = 0.0
+        if cc > 0.5 {
+            c[CX] = a
+            c[CZ] = b
+        }
+    } else if op == OP_DIST {
+        c[DIST] = a
+        if b > 0.5 { c[CDIST] = a }
+    } else if op == OP_YAW {
+        c[YAW] = a
+        if b > 0.5 { c[CYAW] = a }
+    } else if op == OP_FOLLOW {
+        c[FOLLOW] = a
+    } else if op == OP_RESET {
+        c[TILT] = 0.0
+        c[YAW] = (c[YAW] / cityrender.TAU).round() * cityrender.TAU
+    } else if op == OP_GLIDE {
+        // release velocity in world units / s
+        c[VX] = a
+        c[VZ] = b
+    }
+    clamp_goal(mut c)
+}
+
+/// Damped update; (fx, fz) = follow target when following.
+pub fn update(mut c: [f32], cache: [f32], dt: f32, fx: f32, fz: f32, follow_ok: bool, aspect: f32) {
+    if c[FOLLOW] > 0.5 && follow_ok {
+        c[TX] = fx
+        c[TZ] = fz
+    }
+    let sp = std.f32.sqrt(c[VX] * c[VX] + c[VZ] * c[VZ])
+    if sp > 0.05 {
+        c[TX] = c[TX] + c[VX] * dt
+        c[TZ] = c[TZ] + c[VZ] * dt
+        let d = std.f32.exp(-dt * 4.5)
+        c[VX] = c[VX] * d
+        c[VZ] = c[VZ] * d
+    } else {
+        c[VX] = 0.0
+        c[VZ] = 0.0
+    }
+    clamp_goal(mut c)
+    let k = 1.0 - std.f32.exp(-dt * 8.0)
+    let k7 = 1.0 - std.f32.exp(-dt * 7.0)
+    c[CX] = c[CX] + (c[TX] - c[CX]) * k
+    c[CZ] = c[CZ] + (c[TZ] - c[CZ]) * k
+    c[CDIST] = c[CDIST] + (c[DIST] - c[CDIST]) * k7
+    c[CYAW] = c[CYAW] + (c[YAW] - c[CYAW]) * k7
+    c[CTILT] = c[CTILT] + (c[TILT] - c[CTILT]) * k7
+    let gy = cityrender.world.cache_height(cache, c[CX], c[CZ])
+    c[CY] = c[CY] + (gy - c[CY]) * (1.0 - std.f32.exp(-dt * 3.0))
+    let p = pitch(c)
+    let h = std.f32.cos(p) * c[CDIST]
+    let ex = c[CX] + std.f32.sin(c[CYAW]) * h
+    let ez = c[CZ] + std.f32.cos(c[CYAW]) * h
+    let ey0 = c[CY] + std.f32.sin(p) * c[CDIST]
+    let ground = cityrender.world.cache_height(cache, ex, ez) + 0.35
+    c[EX] = ex
+    c[EY] = cityrender.maxf(ey0, ground)
+    c[EZ] = ez
+    c[LX] = c[CX]
+    c[LY] = c[CY]
+    c[LZ] = c[CZ]
+    c[FOV] = FOV_RAD
+    c[ASPECT] = aspect
+}
+
+pub fn eye(c: [f32]) -> cityrender.V3 { cityrender.v3(c[EX], c[EY], c[EZ]) }
+pub fn target(c: [f32]) -> cityrender.V3 { cityrender.v3(c[LX], c[LY], c[LZ]) }
+
+pub fn view(c: [f32]) -> cityrender.Mat4 { cityrender.look_at(eye(c), target(c), cityrender.v3(0.0, 1.0, 0.0)) }
+
+pub fn proj(c: [f32]) -> cityrender.Mat4 {
+    let far = cityrender.maxf(200.0, c[CDIST] * 8.0)
+    cityrender.perspective(c[FOV], cityrender.maxf(0.1, c[ASPECT]), 0.1, far)
+}
+
+pub fn view_proj(c: [f32]) -> cityrender.Mat4 { proj(c).mul(view(c)) }
+
+/// World-space ray through a screen pixel (sx, sy in CSS pixels, viewport w × h).
+pub fn ray(c: [f32], sx: f32, sy: f32, w: f32, h: f32) -> (cityrender.V3, cityrender.V3) {
+    let inv = view_proj(c).inverse()
+    let nx = sx / w * 2.0 - 1.0
+    let ny = 1.0 - sy / h * 2.0
+    let p0 = inv.project(cityrender.v3(nx, ny, -1.0))
+    let p1 = inv.project(cityrender.v3(nx, ny, 1.0))
+    (p0, p1.sub(p0).norm())
+}

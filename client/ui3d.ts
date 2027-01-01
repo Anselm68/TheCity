@@ -1,5 +1,5 @@
 // DOM HUD for the 3D client (adapted from ui.ts): top bar, agent panel, chronicle, god mode, dashboard, minimap.
-import type { AgentInfo, AgentState, BuildingKind, ChronicleEntry, ClientMsg, Emotion, Stats } from "../shared/protocol.ts";
+import type { AgentInfo, AgentState, BuildingKind, ChronicleEntry, ClientMsg, Emotion, RomancePairs, Stats } from "../shared/protocol.ts";
 import { ACTIVITY, CARRY, EMOTION, GOD, KIND_COLOR, KIND_LABEL, SEASON, job } from "./labels.ts";
 import { EMO_COLOR, emoIcon } from "./three/overlay.ts";
 import { S } from "./state.ts";
@@ -23,6 +23,7 @@ import { mountQualitySelector } from "./three/quality.ts"; // [Welt] Grafik-Qual
 import { ico } from "./icons.ts"; // [Oberfläche] line icons
 import { portrait } from "./three/portrait.ts"; // [Oberfläche] villager portraits
 import { setBuildingLabel } from "./three/overlay.ts"; // [Oberfläche] hover label with icon + kind
+import { initRomancePanel, romanceChip, refreshRomancePanel } from "./romance.ts"; // [Romance] chip with the pairs list
 
 /** Camera hooks supplied by the 3D scene. */
 export interface CamAdapter {
@@ -111,6 +112,7 @@ export function initUI() {
   $("panelClose").onclick = () => select(null);
   $("bClose").onclick = () => closeBuilding();
   $("pBack").onclick = () => { const b = backBuilding; if (b) selectBuilding(b); };
+  initRomancePanel((id) => { if (S.agents.has(id)) select(id, true); }); // [Romance]
   // rows: pointerdown so live re-renders between down/up don't swallow the click
   $("bpanel").addEventListener("pointerdown", (e) => {
     const r = (e.target as HTMLElement).closest("[data-agent]") as HTMLElement | null;
@@ -221,10 +223,12 @@ export function updateTopbar() {
       chip("einwohner", "people", `Einwohner: ${s.population} · Geburten ${s.births} · Todesfälle ${s.deaths}`, nf(s.population)),
       chip("stimmung", "mood", `Stimmung im Dorf: ${moodWord(s.avgMood)} (${s.avgMood.toFixed(2)})`, moodWord(s.avgMood), moodColor(s.avgMood)),
       `<span class="chip" data-k="wissen" title="Wissen: ${s.knowledge} bewiesene Naturgesetze · ${s.hypotheses ?? 0} Vermutungen im Umlauf · ${s.superstitions ?? 0} Aberglauben (falsche Überzeugungen, die mindestens zwei teilen)">${ico("knowledge")}<span class="k">Wissen</span><span class="v">${s.knowledge}</span><span class="v sub" style="color:#f0d890">?${s.hypotheses ?? 0}</span><span class="v sub" style="color:#e8a8d0">✗${s.superstitions ?? 0}</span></span>`,
+      romanceChip(s.romance), // [Romance] marriages · dating couples · affairs (click: the pairs)
       chip("vorraete", "food", `Vorräte: ${nf(s.food)} Nahrungseinheiten im ganzen Dorf`, nf(s.food)),
       chip("muenzen", "coins", `Münzen: ${nf(s.wealth)} im Besitz aller Bewohner`, nf(s.wealth)),
       chip("vielfalt", "diversity", `Vielfalt der Meinungen: ${Math.round(s.diversity * 100)} % (sinkt, wenn alle gleich denken)`, `${Math.round(s.diversity * 100)}%`),
     ].join("");
+    refreshRomancePanel(s.romance?.pairs as RomancePairs | undefined); // [Romance]
   }
 }
 const chip = (k: string, icon: string, tip: string, v: string, col?: string) =>
@@ -338,9 +342,9 @@ export function updateDetail() {
   renderGeld(d); // [Geld] Waren im Haus, Vorlieben, Gewohnheiten
   { const g = document.getElementById("pGoals"); if (g) g.insertAdjacentHTML("afterbegin", freizeitHtml(d)); } // [Wohnen] [Freizeit]
   $("pMem").innerHTML = d.memories.length ? d.memories.slice(0, 12).map((m) => `<li>${esc(m)}</li>`).join("") : `<li class="dim">keine Erinnerungen</li>`;
-  $("pRel").innerHTML = d.relationships.length
+  $("pRel").innerHTML = (d.romance ? `<li class="rom">${ico("heart", "", 14)} ${esc(d.romance)}</li>` : "") /* [Romance] */ + (d.relationships.length
     ? d.relationships.slice(0, 10).map((r) => `<li><a data-agent="${r.id}">${esc(r.name)}</a> <span class="dim">${esc(r.label)}</span>${biBar("", r.affinity, r.affinity.toFixed(2))}</li>`).join("")
-    : `<li class="dim">niemand</li>`;
+    : `<li class="dim">niemand</li>`);
   const ideas = d.ideas ?? [];
   const ST_COL: Record<string, string> = { "überzeugt": "#a8e08a", "vermutet": "#f0d890", "zweifelt": "#c0b8a8", "verworfen": "#a08888" };
   $("pIdeas").innerHTML = ideas.length

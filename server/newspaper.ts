@@ -255,7 +255,7 @@ export class Chronik {
     const living = s.living();
     const week = s.chronicle.filter((e) => {
       const x = dayAbsOf(e);
-      if (x < d - 7 || x >= d || e.text.startsWith("Niemand weiß")) return false;
+      if (x < d - 7 || x >= d || e.text.startsWith("Niemand weiß") || e.kind === "love") return false; // [Romance] gossip stays at the well, not in the paper
       if (["death", "birth", "arrival", "festival"].includes(e.kind) || !e.agentIds.length) return true;
       return au.knows.includes(e.id) || living.filter((a) => a.knows.includes(e.id)).length >= 2;
     });
@@ -331,9 +331,9 @@ export class Chronik {
 
   /** the week's most newsworthy entries, one per signature, in chronological order */
   private pick(week: ChronicleEntry[], n: number) {
-    const W: Record<ChronicleEntry["kind"], number> = { death: 6, birth: 5, arrival: 5, discovery: 4, festival: 3, event: 3, conflict: 3, misc: 1, wesen: 4 /* [Wesen] */ };
+    const W: Record<ChronicleEntry["kind"], number> = { death: 6, birth: 5, arrival: 5, discovery: 4, festival: 3, event: 3, conflict: 3, misc: 1, wesen: 4 /* [Wesen] */, love: 0 /* [Romance] */ };
     const seen = new Set<string>();
-    const scored = week.map((e, i) => ({ e, i, w: W[e.kind] + (/Zeugen/.test(e.text) ? 3 : 0) + 0.01 * i }))
+    const scored = week.map((e, i) => ({ e, i, w: W[e.kind] + (/Zeugen/.test(e.text) ? 3 : 0) + (e.big ? 4 : 0) /* [Romance] a divorce */ + 0.01 * i }))
       .sort((x, y) => y.w - x.w).filter((x) => { const k = this.sig(x.e.text); if (seen.has(k)) return false; seen.add(k); return true; });
     return scored.slice(0, n).sort((x, y) => x.i - y.i).map((x) => x.e);
   }
@@ -356,6 +356,7 @@ export class Chronik {
       conflict: () => "Zank und Streit",
       misc: () => "Kurz notiert",
       wesen: () => "Seltsames vom Waldrand", // [Wesen]
+      love: () => "Kurz notiert", // [Romance] (never printed: gossip is filtered out of the weekly paper)
     };
     const articles: ZeitungIssue["articles"] = top.map((e) => {
       const b = this.bias(au, e.agentIds), who = s.agents.get(e.agentIds.find((id) => id !== au.info.id) ?? "");

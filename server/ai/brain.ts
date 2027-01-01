@@ -12,11 +12,13 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { REAL_SECONDS_PER_VILLAGE_MINUTE } from "../../shared/protocol.ts";
 import type { Agent, Sim } from "../sim.ts";
+import { REAKTION } from "../rng.ts"; // [Reaktion]
 import { EMO_DE, type Topic } from "../speech.ts";
 import { Jev, type Answer, type Answers, type Question } from "./jev.ts";
 import { Llm, looseJson } from "./llm.ts";
 import { BELIEF_POLES, persona, relLabel } from "./persona.ts";
 import { HYP } from "../knowledge.ts";
+import { ROMANCE_ADULT_AGE } from "../config.ts"; // [Romance]
 
 export interface AIOpts { jevUrl: string; jevModel: string; llmUrl: string; llmModel: string; dialogLog?: string; dialogUrl?: string; dialogModel?: string }
 
@@ -68,12 +70,18 @@ const TOPIC_DE: Record<Topic, string> = {
   faith: "Glaube und Kirche", gossip: "eine Neuigkeit aus dem Dorf", discovery: "eine Entdeckung", grief: "einen Todesfall, Trauer",
   feelings: "wie es einem gerade geht", stranger: "den Fremden im Dorf", festival: "das Dorffest", purse: "eine gefundene Geldbörse (heikel!)",
   fear: "die Seuche, Angst",
+  // [Romance]
+  courtship: "Flirt und Werben: zwei Menschen, die sich zueinander hingezogen fühlen", love: "ihre Liebe zueinander: Zärtlichkeit, Sehnsucht, Pläne für die beiden",
+  jealousy: "Eifersucht und Misstrauen zwischen den beiden", customs: "Liebe, Ehe und Anstand: was sich gehört und was nicht",
+  romance: "Herzensdinge zwischen zwei Menschen: Liebe, Körper, Schwangerschaft, Ehe, Gesundheit und Ruf (worum es geht und wie offen, steht unten)",
 };
 /** how long (real ms) a conversation waits for its LLM dialogue before template lines start */
-export const DIALOGUE_WAIT_MS = 11000; // [Dorfdialog] was 7000; dorf model ~8 s under game load
+/** [Sparen] AI-written retellings per piece of news; after that, templates */
+const NEWS_AI_TELLINGS = 3;
+export const DIALOGUE_WAIT_MS = 24000; // [Qwen4] was 11000 (Qwen4 needs 8–25 s with profile hooks) // [Dorfdialog] was 7000; dorf model ~8 s under game load
 
-const TOPIC_BELIEF: Partial<Record<Topic, string>> = { faith: "Glaube", food: "Teilen", stranger: "Fremde", discovery: "Neues", work: "Obrigkeit" };
-const BELIEF_TOPIC: Record<string, Topic> = { Glaube: "faith", Teilen: "food", Fremde: "stranger", Neues: "discovery", Obrigkeit: "work" };
+const TOPIC_BELIEF: Partial<Record<Topic, string>> = { faith: "Glaube", food: "Teilen", stranger: "Fremde", discovery: "Neues", work: "Obrigkeit", customs: "Sitte" };
+const BELIEF_TOPIC: Record<string, Topic> = { Glaube: "faith", Teilen: "food", Fremde: "stranger", Neues: "discovery", Obrigkeit: "work", Sitte: "customs" };
 /** concrete village issues per belief, so small talk turns into real opinions */
 const ISSUES: Record<string, string[]> = {
   Glaube: ["ob man am Sonntag aufs Feld darf, wenn Regen droht", "ob der Pfarrer zu streng predigt", "ob Unglück eine Strafe Gottes ist", "ob man für eine gute Ernte beten oder lieber düngen soll"],
@@ -81,6 +89,7 @@ const ISSUES: Record<string, string[]> = {
   Fremde: ["ob man Zugezogenen trauen kann", "ob Fremde im Gasthaus übernachten sollen", "ob ein fahrender Händler im Dorf willkommen ist", "ob die Neuen ihre eigenen Sitten behalten dürfen"],
   Neues: ["ob man eine neue Fruchtfolge ausprobieren soll", "ob alle Kinder lesen lernen müssen", "ob man Kräutern vom Waldrand trauen kann", "ob die alte Mühle erneuert werden sollte"],
   Obrigkeit: ["ob der Grundherr die Abgaben erhöhen darf", "wer über die Gemeindeweide bestimmt", "ob man dem Ältestenrat gehorchen muss", "ob der Lehrer die Kinder strafen darf"],
+  Sitte: ["ob ein Mädchen sich den Mann selbst wählen darf", "ob eine Witwe vor Ablauf des Jahres wieder heiraten darf", "ob ein junges Paar vor der Hochzeit allein spazieren gehen darf", "ob die Mitgift mehr zählt als die Zuneigung", "ob man einen untreuen Ehepartner vor dem ganzen Dorf beschämen soll", "ob Mann und Frau ohne Trauschein zusammenleben dürfen"], // [Romance]
 };
 type Outcome = "einigung" | "streit" | "trost" | "neutral";
 const OUTCOME_HOW: Record<Outcome, string> = {
@@ -89,6 +98,23 @@ const OUTCOME_HOW: Record<Outcome, string> = {
   trost: "Einer leidet, der andere tröstet warmherzig und konkret; der Traurige fasst am Ende etwas Mut.",
   neutral: "Ein lebhafter Plausch mit Meinung, Neckerei oder Neuigkeiten, ohne großen Ausgang.",
 };
+/** [Romance] how a talk ends between two who are bound to each other (or feel drawn) */
+const OUTCOME_HOW_LOVE: Record<Outcome, string> = {
+  streit: "Ein Streit zwischen zwei Menschen, die aneinander hängen: Vorwürfe, verletzter Stolz, eifersüchtige oder kränkende Bemerkungen; mindestens einer geht gekränkt.",
+  einigung: "Sie kommen sich näher: Zärtlichkeit, ein Geständnis oder ein Versprechen, oder sie verabreden ein Wiedersehen.",
+  trost: "Einer ist traurig oder bedrückt; der andere nimmt ihn in den Arm, tröstet zärtlich und verspricht, da zu sein.",
+  neutral: "Warmes, neckendes Gespräch zwischen zwei Menschen, die sich mögen, ohne große Wendung.",
+};
+/** [Romance] tone per bond (naehe.bondOf) */
+const BOND_DE = {
+  spouse: "A und B sind miteinander verheiratet. Ton: die Vertrautheit eines langen gemeinsamen Lebens; Haushalt und Sorgen, alte Scherze, Zärtlichkeit, ein bisschen Gemecker.",
+  sweetheart: "A und B sind ein Paar und gehen miteinander. Ton: schüchtern und eifrig, neckend, Komplimente, Sehnsucht nacheinander, Verabredungen.",
+  lover: "A und B sind heimliche Liebende; mindestens einer ist mit jemand anderem verheiratet. Ton: gedämpft und vorsichtig, Doppeldeutigkeiten, Angst vor Entdeckung, Sehnsucht, ein Stich schlechtes Gewissen.",
+  spark: "A und B fühlen sich zueinander hingezogen, aber ausgesprochen ist noch nichts. Ton: Flirt, Blicke, Necken, etwas Verlegenheit; einer wagt ein Kompliment.",
+} as const;
+const BOND_JEALOUS = " Einer von beiden ist eifersüchtig oder misstrauisch: Vorwürfe, bohrende Fragen (wo warst du?), verletzter Stolz; der andere beschwichtigt oder verteidigt sich.";
+const BOND_OPEN = " Beide sind erwachsen: sie dürfen offen über Begehren, Küsse und gemeinsame Nächte reden, in einfachen Alltagsworten, aber nie ausführlich oder drastisch.";
+const BOND_YOUNG = (age: number) => ` Mindestens einer von beiden ist unter ${age}: nur unschuldige, schüchterne Zuneigung (Blicke, Händchenhalten, ein Kuss auf die Wange, gemeinsam spazieren gehen); nichts Sexuelles, nicht einmal Andeutungen.`;
 
 export class AIBrain {
   llm: Llm;
@@ -96,12 +122,14 @@ export class AIBrain {
   dlg?: Llm;
   jev: Jev;
   private jevBudget = new Bucket(2.5, 6);
-  private dlgBudget = new Bucket(0.5, 4);
+  private dlgBudget = new Bucket(0.125, 3); // [Sparen] ≈ 7,5 KI-Dialoge pro Minute (war 0.5/4; real waren es ~15/min)
   private dailyBudget = new Bucket(1, 12);
   /** drama.ts (Schicksal, Dorfrat, Fehden): own small budget for event decisions */
   private dramaBudget = new Bucket(0.5, 12);
   lastDlgErrLog = 0;
-  stats = { asked: 0, answered: 0, ruled: 0, late: 0, skipped: 0, dlgAsked: 0, dlgOk: 0, dlgFail: 0, dlgSkipped: 0, dlgLate: 0, dlgDorf: 0, dlgDorfFail: 0 };
+  stats = { asked: 0, answered: 0, ruled: 0, late: 0, skipped: 0, dlgAsked: 0, dlgOk: 0, dlgFail: 0, dlgSkipped: 0, dlgLate: 0, dlgDorf: 0, dlgDorfFail: 0, dlgNewsTpl: 0 };
+  /** [Sparen] how often each chronicle entry was already voiced by the dialogue model */
+  private newsTold = new Map<number, number>();
   private window = { ...this.stats };
 
   constructor(private sim: Sim, private o: AIOpts) {
@@ -120,7 +148,7 @@ export class AIBrain {
     const d = (k: keyof typeof s) => s[k] - w[k];
     const js = this.jev.status();
     const line = `Backend ${js.backend} · Entscheidungen ${d("asked")} (KI ${d("answered")}, Regel-Rückfall ${d("ruled")}, verspätet ${d("late")}, Budget-Regel ${d("skipped")}) · ` +
-      `Dialoge ${d("dlgOk")}/${d("dlgAsked")} (zu spät ${d("dlgLate")}, Fehler ${d("dlgFail")}, Vorlagen ${d("dlgSkipped")}, Dorfmodell ${d("dlgDorf")}, Dorf→Gemma ${d("dlgDorfFail")}) · ` +
+      `Dialoge ${d("dlgOk")}/${d("dlgAsked")} (zu spät ${d("dlgLate")}, Fehler ${d("dlgFail")}, Vorlagen ${d("dlgSkipped")} (davon Neuigkeit schon erzählt ${d("dlgNewsTpl")}), Dorfmodell ${d("dlgDorf")}, Dorf→Gemma ${d("dlgDorfFail")}) · ` +
       `Ø JEV ${js.jeff.avgMs ?? "-"} ms (abgewiesen gesamt ${js.jeff.shed}, Zeitüberschreitung gesamt ${js.jeff.timeouts}), Ø LLM-Entscheid ${js.llm.avgMs ?? "-"} ms, LLM-Anfragen gesamt ${this.llm.stats.requests}`;
     this.window = { ...s };
     return line;
@@ -277,7 +305,7 @@ export class AIBrain {
   // ------------------------------------------------------------------ (b) pretending (daily)
   masks() {
     const sim = this.sim;
-    const cands = sim.living().filter((a) => sim.age(a) >= 12 && ["sadness", "anger", "fear", "grief", "shame"].includes(a.emotion) && a.intensity > 0.3);
+    const cands = sim.living().filter((a) => sim.age(a) >= 12 && ((["sadness", "anger", "fear", "grief", "shame"].includes(a.emotion) && a.intensity > 0.3) || (a.emotion === "love" && sim.naehe.hasAffair(a)))); // [Romance] a secret lover hides the glow
     sim.rng.shuffle(cands);
     for (const a of cands.slice(0, 6)) {
       void this.ask(persona(sim, a), {
@@ -287,21 +315,27 @@ export class AIBrain {
   }
 
   // ------------------------------------------------------------------ (d) + chat: dialogue for a conversation
-  dialogue(c: { id: number; a: string; b: string; script?: Script; aiPending?: boolean; startReal?: number }, topic: Topic, news?: { id: number; text: string }, third?: string, idea?: string) {
+  dialogue(c: { id: number; a: string; b: string; script?: Script; aiPending?: boolean; startReal?: number }, topic: Topic, news?: { id: number; text: string }, third?: string, idea?: string, note?: string) {
     const sim = this.sim;
     const A = sim.agents.get(c.a), B = sim.agents.get(c.b);
     if (!A || !B) return;
     // above 20× a conversation is over in well under a second real time: templates only
     // no queueing behind newspaper/letters: if Nemotron is busy, this conversation uses templates
-    const dlgOk = !!this.dlg && this.dlg.available && this.dlg.busy < 3; // [Dorfdialog]
+    const dlgOk = !!this.dlg && this.dlg.available && this.dlg.busy < (sim.speed >= 15 ? 2 : 3); // [Dorfdialog] [Sparen] fewer in parallel at high speed
     // [Dorfdialog] Gemma only when the dorf model is down (not merely busy): less GPU contention
     const gemOk = (!this.dlg || !this.dlg.available) && this.llm.available && this.llm.busy < 3;
+    // [Sparen] a piece of news is voiced by the model only the first NEWS_AI_TELLINGS times; later retellings use templates
+    if (news && !idea && (this.newsTold.get(news.id) ?? 0) >= NEWS_AI_TELLINGS) { this.stats.dlgNewsTpl++; this.stats.dlgSkipped++; return; }
     if (sim.speed > 25 || /* [Tempo25] war 20 */ (!dlgOk && !gemOk) || !this.dlgBudget.take()) { this.stats.dlgSkipped++; return; }
+    if (news && !idea) {
+      this.newsTold.set(news.id, (this.newsTold.get(news.id) ?? 0) + 1);
+      if (this.newsTold.size > 2000) for (const k of [...this.newsTold.keys()].slice(0, 1000)) this.newsTold.delete(k);
+    }
     this.stats.dlgAsked++;
     c.aiPending = true; c.startReal = Date.now();
     sim.holdConv(c.id, DIALOGUE_WAIT_MS);
     // compact profiles: words instead of numbers → shorter prompt, faster answer
-    const pa = persona(sim, A, [B], true), pb = persona(sim, B, [A], true);
+    const pa = persona(sim, A, [B], true, { memories: 3 }), pb = persona(sim, B, [A], true, { memories: 3 }); // [Memory] newest + best ranked + one random memory
     // --- plan the conversation in code (values decide), the LLM only voices it
     let bk = TOPIC_BELIEF[topic];
     let issue: string | undefined;
@@ -312,9 +346,16 @@ export class AIBrain {
       topic = BELIEF_TOPIC[bk]!;
     }
     if (bk) issue = sim.rng.pick(ISSUES[bk]!);
+    // [Romance] how the two stand to each other: tone, how open they may be (adults only), jealousy
+    const bond = sim.naehe.bondOf(A, B);
+    const jealous = !!bond && bond !== "spark" && (topic === "jealousy" || sim.naehe.isJealous(A) || sim.naehe.isJealous(B));
+    const adults = sim.age(A) >= ROMANCE_ADULT_AGE && sim.age(B) >= ROMANCE_ADULT_AGE;
+    const bondText = bond
+      ? `\nBeziehung zwischen A und B: ${BOND_DE[bond]}${jealous ? BOND_JEALOUS : ""}${adults ? (["love", "courtship", "jealousy", "feelings", "romance"].includes(topic) ? BOND_OPEN : "") : BOND_YOUNG(ROMANCE_ADULT_AGE)}`
+      : !adults && (topic === "romance" || topic === "customs") ? `\n${BOND_YOUNG(ROMANCE_ADULT_AGE).trim()}` : "";
     const planned: Outcome = idea
       ? (() => { const o = sim.know.openness(B, A), x = sim.rng.next(); return x < o * 0.8 ? "einigung" : x > 0.55 + o * 0.4 ? "streit" : "neutral"; })()
-      : this.planOutcome(A, B, bk, topic);
+      : this.planOutcome(A, B, bk, topic, jealous);
     const stance = (x: Agent) => { const v = x.beliefs[bk!] ?? 0; const [neg, pos] = BELIEF_POLES[bk!]!; return `${Math.abs(v) < 0.2 ? "unentschieden, neigt zu " : Math.abs(v) > 0.6 ? "entschieden: " : ""}${v >= 0 ? pos : neg}`; };
     const recent = sim.chronicle.slice(-4).map((e) => `- ${e.text}`).join("\n");
     const nLines = 4 + Math.floor(sim.rng.next() * 3) + (A.info.temperament.sociability + B.info.temperament.sociability > 1.2 ? 2 : 0);
@@ -322,18 +363,36 @@ export class AIBrain {
       "Die Leute haben Meinungen und sagen sie: mit Gefühl, konkreten Details aus dem Dorf (Namen, Orte, Ereignisse), rhetorischen Fragen, Neckereien, auch mal schroff. Kein höfliches Geplänkel ohne Inhalt. " +
       "Alle kennen sich seit Jahren aus dem Dorf: niemand stellt sich vor oder nennt den eigenen Namen. " +
       "Reines Hochdeutsch, kein Dialekt (also nicht \"nit\", \"Leut\", \"Servus\"), keine Emojis, keine Regieanweisungen. Jede Zeile ein, höchstens zwei kurze Sätze, höchstens 100 Zeichen. " +
-      "Die Figuren sprechen gemäß Temperament, Überzeugungen, Beziehung und Stimmung. Wer ein Gefühl verbirgt (\"zeigt sich aber …\"), lässt es sich kaum anmerken. " +
+      "Die Figuren sprechen gemäß Temperament, Überzeugungen, Beziehung und Stimmung und bringen Eigenes aus ihrem Steckbrief ein (Ziele, Fehden, Laster, Erlebnisse, Geld, Glaube, Arbeit), damit man merkt, wer da redet. Wer ein Gefühl verbirgt (\"zeigt sich aber …\"), lässt es sich kaum anmerken. " +
       "Nach der Begrüßung geht es hauptsächlich um das vorgegebene Thema. Liegen die Überzeugungen zum Thema weit auseinander oder mögen sich die beiden nicht, gibt es Widerspruch bis Streit; " +
       "trauert jemand, wird getröstet; liegen sie nah beieinander, sind sie sich einig. Nicht jedes Gespräch endet harmonisch. " +
       "Sprecherwechsel streng einhalten: \"wer\" ist immer die Person, die die Zeile sagt. Wer spricht, redet den anderen mit dessen Vornamen an (nie mit dem eigenen) und spricht aus der eigenen Sicht (\"ich\" = Sprecher). " +
-      "Antworte ausschließlich mit JSON: {\"zeilen\":[{\"wer\":\"A\"|\"B\",\"text\":\"…\"}],\"ausgang\":\"einigung\"|\"streit\"|\"trost\"|\"neutral\"}";
+      "Antworte ausschließlich mit JSON, ohne Codeblock, ohne Erklärung, ohne englische Wörter: {\"zeilen\":[{\"wer\":\"A\"|\"B\",\"text\":\"…\"}],\"ausgang\":\"einigung\"|\"streit\"|\"trost\"|\"neutral\"}";
     const first = (x: Agent) => x.info.name.split(" ")[0];
-    const user = `Person A = ${first(A)}:\n${pa}\n\nPerson B = ${first(B)}:\n${pb}\n\nThema: ${TOPIC_DE[topic]}` +
+    // [Steckbrief] pick 2 personal details per person from the profile, so dialogues draw on who they are
+    const hooks = (prof: string): string[] => {
+      const skipLine = /^(Temperament|Gewissen|Überzeugungen|Gefühl|Beziehung zu|Zeit)\b/;
+      const parts = prof.split("\n").slice(1).filter((l) => !skipLine.test(l))
+        .flatMap((l) => l.split(/(?<=[a-zäöüß)]\.) (?=[A-ZÄÖÜ][a-zäöü]+: )|; (?![^„]*“)/))
+        .map((x) => x.replace(/\s*\(\d+ ?%\)/g, "").replace(/\.$/, "").trim())
+        // no time/place/mood fragments; the oracle's words are heard by everyone → would repeat in every dialogue
+        .filter((x) => x.length > 8 && !/^(Gerade |Ort:|Stimmung|Zeit:|Ich sagte)/.test(x) && !/Wesen sprechen/.test(x));
+      const out: string[] = [];
+      while (parts.length && out.length < 2) out.push(parts.splice(Math.floor(sim.rng.next() * parts.length), 1)[0]!);
+      return out;
+    };
+    const ha = hooks(pa), hb = hooks(pb);
+    const hookTxt = ha.length || hb.length
+      ? `\nPersönliches, das beiläufig einfließen soll (jede Person mindestens eins davon, passend zum Thema; Heikles nur angedeutet oder vom anderen angesprochen):` +
+        ha.map((h) => `\n- ${first(A)}: ${h}`).join("") + hb.map((h) => `\n- ${first(B)}: ${h}`).join("")
+      : "";
+    const user = `Person A = ${first(A)}:\n${pa}\n\nPerson B = ${first(B)}:\n${pb}` + bondText /* [Romance] */ + `\n\nThema: ${TOPIC_DE[topic]}` + (note ?? "") /* [Romance] talk seed */ +
       (issue ? `\nKonkrete Streitfrage: ${issue}\nHaltung A: ${stance(A)}\nHaltung B: ${stance(B)}` : "") +
       (news ? `\nNeuigkeit, die A erzählt: ${news.text}` : "") +
       (idea ? `\nA erzählt von einer eigenen Beobachtung/Vermutung und will B davon überzeugen: ${idea}\nEinigung heißt hier: B lässt sich überzeugen oder will es selbst ausprobieren; Streit: B hält es für Unsinn oder Aberglauben.` : "") + (third ? `\nEs geht um: ${third}` : "") +
       (recent ? `\nWas zuletzt im Dorf geschah (darf erwähnt werden):\n${recent}` : "") +
-      `\n\nVorgegebener Ausgang: ${planned}. ${OUTCOME_HOW[planned]}` +
+      hookTxt + // [Steckbrief]
+      `\n\nVorgegebener Ausgang: ${planned}. ${(bond ? OUTCOME_HOW_LOVE : OUTCOME_HOW)[planned]}` + // [Romance]
       `\nSchreibe ${nLines} Zeilen, A (${first(A)}) beginnt, dann B (${first(B)}), immer abwechselnd. Meist ohne Gruß direkt zur Sache; wenn überhaupt, ein knapper, zur Tageszeit und Beziehung passender Gruß (nicht immer „Guten Morgen“).`; // [Gemma] less formulaic openings
     // (d) listener's openness to persuasion — JEV score, only for opinion topics and if budget allows
     let persuade: number | undefined;
@@ -356,8 +415,8 @@ export class AIBrain {
     // [Dorfdialog] distilled model first (short system prompt, as trained); on error/invalid JSON once more with Gemma
     const viaDorf = (): Promise<string> => this.dlg!.chat("Dorfdialog als JSON.", user, 80 + nLines * 50, 14000, 0.85)
       .then((t) => { if (!looseJson(t)) throw new Error("dorf: kein JSON"); this.stats.dlgDorf++; return t; })
-      .catch((e) => { this.stats.dlgDorfFail++; if ((e as Error)?.name !== "TimeoutError" && this.llm.available && this.llm.busy < 3) return this.llm.chat(system, user, 80 + nLines * 50, 15000, 0.85); throw e; });
-    (dlgOk ? viaDorf() : this.llm.chat(system, user, 80 + nLines * 50, 15000, 0.85)).then((txt) => {
+      .catch((e) => { this.stats.dlgDorfFail++; if ((e as Error)?.name !== "TimeoutError" && this.llm.available && this.llm.busy < 3) return this.llm.chat(system, user, 80 + nLines * 50, 25000, 0.85); throw e; });
+    (dlgOk ? viaDorf() : this.llm.chat(system, user, 80 + nLines * 50, 25000, 0.85)).then((txt) => {
       c.aiPending = false;
       const j = looseJson(txt);
       if (!j) throw new Error("kein JSON: " + txt.slice(0, 160).replace(/\s+/g, " "));
@@ -369,7 +428,12 @@ export class AIBrain {
       const script: Script = { lines, topic, news: news?.id, outcome, persuade };
       this.stats.dlgOk++;
       this.logDialogue(A, B, topic, script);
-      if (!sim.convs.has(c.id)) { this.stats.dlgLate++; return; } // conversation already over
+      if (!sim.convs.has(c.id)) { // conversation already over
+        this.stats.dlgLate++;
+        // [Sparen] the GPU work is not wasted: the outcome still shapes beliefs, relations and memory
+        if (A.alive && B.alive) sim.dialogueOutcome(A, B, script);
+        return;
+      }
       c.script = script;
       sim.extendConv(c.id, lines.length);
     }).catch((e) => {
@@ -396,7 +460,7 @@ export class AIBrain {
   }
 
   /** decide in code how a conversation ends: belief gap, affinity, temper, mood and grief */
-  planOutcome(A: Agent, B: Agent, bk: string | undefined, topic: Topic): Outcome {
+  planOutcome(A: Agent, B: Agent, bk: string | undefined, topic: Topic, jealous = false): Outcome {
     const sim = this.sim, r = sim.rng;
     if (topic === "grief" || A.mournUntil > sim.T || B.mournUntil > sim.T) return r.chance(0.8) ? "trost" : "neutral";
     const aff = sim.mutual(A, B);
@@ -404,7 +468,7 @@ export class AIBrain {
     const stub = (A.info.temperament.stubbornness + B.info.temperament.stubbornness) / 2;
     const angry = (A.emotion === "anger" ? 0.5 : 0) + (B.emotion === "anger" ? 0.5 : 0);
     const sour = Math.max(0, -A.mood) + Math.max(0, -B.mood);
-    const heat = 1.4 * gap + 0.9 * stub + angry + 0.5 * sour - 1.2 * aff - 1.1;
+    const heat = (1.4 * gap + angry + 0.5 * sour + (jealous ? 1.2 : 0) /* [Romance] */) * REAKTION + 0.9 * stub - 1.2 * aff - 1.1;
     const pStreit = 1 / (1 + Math.exp(-3 * heat));
     const pEinig = (1 - pStreit) * (gap < 0.6 || aff > 0.3 ? 0.75 : 0.45);
     const x = r.next();

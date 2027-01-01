@@ -1054,8 +1054,11 @@ export class Wesen {
       }
       case "rache": case "unglueck": case "strafe": {
         if (!target) return false;
+        // [Engel/Dämon] Raffael and Bartimäus are not mortal: a curse against them always falls back on its caster (or fizzles)
+        const holyTarget = (() => { try { const k = s.figures.kindOf(target); return k === "engel" || k === "daemon"; } catch { return false; } })();
+        if (holyTarget && (!wisher || wisher === target || this.isFig(wisher))) return false;
         // the curse may backfire on the one who cast it
-        const backfire = !!wisher && wisher !== target && r.chance(0.25 + (this.fig("engel") ? 0.1 : 0) + (wisher.info.conscience > 0.6 ? 0.1 : 0));
+        const backfire = holyTarget || !!wisher && wisher !== target && r.chance(0.25 + (this.fig("engel") ? 0.1 : 0) + (wisher.info.conscience > 0.6 ? 0.1 : 0));
         const v = backfire ? wisher! : target;
         good = false;
         ids.push(v.info.id); if (wisher) ids.push(wisher.info.id);

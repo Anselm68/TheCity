@@ -28,7 +28,9 @@ const DAY = MINUTES_PER_DAY;
 const sig = (x: number) => 1 / (1 + Math.exp(-x));
 
 /** limits of the conscience drift either figure can cause in one person (relaxes back over weeks) */
-const DRIFT_MAX = 0.12, DRIFT_MIN = -0.15;
+/** [Seelen] how strongly angel and demon sway the villagers (1 = original); THECITY_SEELEN overrides */
+const EINFLUSS = Number(process.env.THECITY_SEELEN ?? 2) || 2;
+const DRIFT_MAX = 0.12 * (1 + (EINFLUSS - 1) * 0.5), DRIFT_MIN = -0.15 * (1 + (EINFLUSS - 1) * 0.5);
 
 const CHARM: Hyp = {
   id: "daemon_glueckstaler", truth: false, where: ["home"],
@@ -113,7 +115,7 @@ export class Seelen {
   private auraAt = 0;
   private viewAt = -1;
   private viewCache?: SeelenView;
-  private bucket = new Bucket(0.25, 5);
+  private bucket = new Bucket(0.25 * (1 + (EINFLUSS - 1) * 0.5), 5); // [Seelen] more deeds
 
   constructor(private s: Sim) {}
 
@@ -139,17 +141,17 @@ export class Seelen {
   /** the wager is elastic: the further the scale tips to one side, the harder that side's next gain
    *  (neither ever wins outright) – balance is cached once per village day */
   private bal = 0;
-  private light(a: Agent, d: number) { const v = this.I(a); v[0] = clamp(v[0] + (d > 0 ? d * clamp(1 - this.bal * 2.5, 0.25, 1.75) : d)); }
-  private shadow(a: Agent, d: number) { const v = this.I(a); v[1] = clamp(v[1] + (d > 0 ? d * clamp(1 + this.bal * 2.5, 0.25, 1.75) : d)); }
+  private light(a: Agent, d: number) { const v = this.I(a); v[0] = clamp(v[0] + (d > 0 ? d * EINFLUSS * clamp(1 - this.bal * 2.5, 0.25, 1.75) : d)); }
+  private shadow(a: Agent, d: number) { const v = this.I(a); v[1] = clamp(v[1] + (d > 0 ? d * EINFLUSS * clamp(1 + this.bal * 2.5, 0.25, 1.75) : d)); }
   /** shift the conscience within the drift limits (relaxes back daily) */
   private conscience(a: Agent, d: number) {
     const cur = this.drift[a.info.id] ?? 0;
-    const nd = clamp(cur + d, DRIFT_MIN, DRIFT_MAX);
+    const nd = clamp(cur + d * EINFLUSS, DRIFT_MIN, DRIFT_MAX);
     const real = clamp(a.info.conscience + (nd - cur), 0.02, 0.98) - a.info.conscience;
     a.info.conscience += real;
     this.drift[a.info.id] = cur + real;
   }
-  private rumour(map: Record<string, number>, a: Agent, d: number) { map[a.info.id] = clamp((map[a.info.id] ?? 0) + d); }
+  private rumour(map: Record<string, number>, a: Agent, d: number) { map[a.info.id] = clamp((map[a.info.id] ?? 0) + d * EINFLUSS); }
   private free(a: Agent) { return a.alive && a.task?.kind !== "sleep" && !["funeral", "council", "court", "pranger", "lost", "arrive"].includes(a.task?.kind ?? ""); }
   private cooled(k: SeelenKind, a: Agent, days: number) { return this.day() - (this.cool[(k === "engel" ? "e:" : "d:") + a.info.id] ?? -99) >= days; }
   private touch(k: SeelenKind, a: Agent) { this.cool[(k === "engel" ? "e:" : "d:") + a.info.id] = this.day(); }
@@ -527,7 +529,7 @@ export class Seelen {
       if (this.mourners().length) o.troesten = { desc: "Einen Trauernden oder Verbitterten trösten", w: 1.2 * kr };
       if (s.drama.secrets.length) o.gewissen = { desc: "Einem, der heimlich etwas gestohlen hat, ins Gewissen reden", w: 1.3 * kr };
       else if (this.numb().length) o.gewissen = { desc: "Einem abgestumpften Menschen ins Gewissen reden", w: 0.6 * kr };
-      if (this.feudPairs(1).length) o.versoehnen = { desc: "Zwischen zwei Verfeindeten vermitteln", w: (this.feudPairs(2).length ? 1.2 : 0.5) * kr };
+      if (this.feudPairs(1).length) o.versoehnen = { desc: "Zwischen zwei Verfeindeten vermitteln", w: (this.feudPairs(2).length ? 2.0 : 0.8) * kr }; // [Versöhnung] was 1.2 / 0.5
       if (this.shadowed().length) o.gegenlicht = { desc: "Jemandem nachgehen, der auf das süße Gerede des Händlers hereinfällt", w: 0.7 * kr };
       if (this.hungry().length) o.helfen = { desc: "Einer hungrigen, armen Familie still Brot vor die Tür legen", w: 0.6 * kr };
       o.beten = { desc: "Allein in der Kirche für das Dorf beten und Kraft sammeln", w: 0.35 + (1 - this.kraft) * 1.2 };
@@ -729,7 +731,7 @@ export class Seelen {
   }
   private versoehnen(e: Agent) {
     const s = this.s, dr = s.drama;
-    const pairs = this.feudPairs(1).filter((p) => this.cooled("engel", p.a, 8) && this.cooled("engel", p.b, 8));
+    const pairs = this.feudPairs(1).filter((p) => this.cooled("engel", p.a, 5) && this.cooled("engel", p.b, 5)); // [Versöhnung] was 8 days
     if (!pairs.length) return this.beten(e);
     const p = this.r.weighted(pairs, (q) => q.st);
     const [hard, soft] = p.a.info.temperament.stubbornness >= p.b.info.temperament.stubbornness ? [p.a, p.b] : [p.b, p.a];
@@ -738,13 +740,15 @@ export class Seelen {
       const key = s.pair(p.a, p.b), f = dr.feuds[key];
       if (!f) return;
       const t = hard.info.temperament;
-      const ruleP = sig(2.2 * (hard.info.conscience + 0.4 * t.sociability - t.stubbornness - f.g + 0.55 + 0.2 * this.kraft + (this.holy[hard.info.id] ?? 0) * 0.5));
+      const ruleP = sig(2.2 * (hard.info.conscience + 0.4 * t.sociability - t.stubbornness - f.g + 0.55 + 0.6 /* [Versöhnung] */ + 0.2 * this.kraft + (this.holy[hard.info.id] ?? 0) * 0.5));
       this.say(e, this.r.pick([`Du und ${this.first(soft)} – ihr tragt beide schwer daran.`, "Groll ist ein Stein, den man selbst schleppt.", "Einer muss zuerst die Hand reichen. Warum nicht du?"]), hard);
       this.ask(hard, e, `${hard.info.name} liegt mit ${soft.info.name} in ${f.st >= 2 ? "Fehde" : "Streit"}${f.why ?? ""}. Der stille Pilger ${e.info.name} sitzt bei ${this.ihm(hard)} und sagt: „Groll ist ein Stein, den man selbst schleppt.“`,
         `Ist ${hard.info.name} bereit, sich mit ${soft.info.name} zu versöhnen?`, "reicht die Hand", "bleibt unversöhnlich", ruleP, (yes) => {
           if (!dr.feuds[key] || !p.a.alive || !p.b.alive) return;
+          // [Versöhnung] the pilgrim's words keep working: a refusal sometimes turns after a night's sleep
+          if (!yes && this.r.chance(0.4 * (0.5 + this.kraft))) { yes = true; this.cnt("versoehnung_nachgedacht"); }
           if (!yes) {
-            f.g = Math.max(0, f.g - 0.05);
+            f.g = Math.max(0, f.g - 0.12); // [Versöhnung] was 0.05: even a refusal cools the grudge
             this.cnt("versoehnung_abgelehnt");
             this.story(`engel_unversoehnlich:${key}`, 30, "conflict", `Der stille Pilger versucht zwischen ${hard.info.name} und ${soft.info.name} zu vermitteln – ${hard.info.name} schüttelt nur den Kopf.`, [e.info.id, hard.info.id, soft.info.id], 2);
             return;
@@ -755,6 +759,7 @@ export class Seelen {
           for (const x of [p.a, p.b]) { this.light(x, 0.2); this.conscience(x, 0.02); this.rumour(this.holy, x, 0.15); }
           this.deed("r", `${hard.info.name} und ${soft.info.name} haben sich versöhnt`);
           this.cnt("versoehnungen");
+          this.kraft = clamp(this.kraft + 0.03); // [Versöhnung] every peace made gives the pilgrim strength back
           this.note(`Versöhnung ${hard.info.name} + ${soft.info.name} (St. ${f.st})`);
         });
     });

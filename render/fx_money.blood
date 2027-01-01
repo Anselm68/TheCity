@@ -1,0 +1,742 @@
+// Money (server/geld.ts, Stats.geld.fx + Stats.entw.fx):
+//   * Verfall: worn council buildings get rubble, broken planks and moss around them; a decayed
+//     town wall sheds stones along its ring; worn paving shows grass tufts and holes
+//   * Stiftungen: Denkmal (bronze statue on a plinth), Figurenbrunnen with water jets, a glowing
+//     rose window on the church, a bell frame whose bell rings at 6, 12 and 18 o'clock, and a clock
+//     on the town hall tower whose hands show the village time
+//   * Feste: a ribbon pole with bunting (fluttering pennants) across the plaza
+//   * Einquartierung: tents of the lord's men next to the inn, with a camp fire at night
+//
+// fx section (k = 8, fx[16] = offset, fx[17] = floats), packed by client/blood/fx_money.ts:
+//   0 cx 1 cy 2 R (village centre / wall radius)  3 fest 0/1  4 tents 0..4  5 stift bits
+//   (1 denkmal, 2 brunnenfigur, 4 kirchenfenster, 8 glocke, 16 ratsuhr)  6 wall wear 0..2
+//   7 road wear 0..2  8 worn buildings n; then n × (building index, level 1..2)
+namespace cityrender.fx.money
+
+// ids (registry range 200..219)
+pub const M_RUBBLE: u32 = 200
+pub const M_PLANK: u32 = 201
+pub const M_MOSS: u32 = 202
+pub const M_TUFT: u32 = 203
+pub const M_DENKMAL: u32 = 204
+pub const M_BRUNNEN: u32 = 205
+pub const M_ROSE: u32 = 206
+pub const M_BELLFRAME: u32 = 207
+pub const M_BELL: u32 = 208
+pub const M_CLOCK: u32 = 209
+pub const M_HAND_H: u32 = 210
+pub const M_HAND_M: u32 = 211
+pub const M_POLE: u32 = 212
+pub const M_ROPE: u32 = 213
+pub const M_PENNANT: u32 = 214
+pub const M_TENT: u32 = 215
+pub const I_TUFTS: u32 = 216
+pub const I_RIGID: u32 = 218
+pub const I_SPRITE: u32 = 219
+
+pub const FX_K: u64 = 8
+pub const HEADER: u64 = 16
+pub const MAX_TUFTS: u64 = 70
+
+pub const ST_DENKMAL: u32 = 1
+pub const ST_BRUNNEN: u32 = 2
+pub const ST_FENSTER: u32 = 4
+pub const ST_GLOCKE: u32 = 8
+pub const ST_UHR: u32 = 16
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+priv fn none() -> cityrender.V3 { v(0.0, 0.0, 0.0) }
+
+const STONE: u32 = 0xc8c0b0
+const DARKSTONE: u32 = 0x8a8070
+const BRONZE: u32 = 0x9a7440
+const WOODC: u32 = 0x5a4028
+const FLAGS: [u32; 6] = [0xd04a3a, 0xe8c050, 0x4a7ac0, 0x6aa050, 0xf0e8d8, 0xb05aa0]
+
+// ---------------------------------------------------------------- meshes
+
+pub fn rubble_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    for k in 0..6 {
+        let a = cityrender.hash1(k.to_u32() + 3) * cityrender.TAU
+        let r = cityrender.hash1(k.to_u32() + 11) * 0.22
+        let s = 0.05 + cityrender.hash1(k.to_u32() + 23) * 0.05
+        let tone = 0.8 + cityrender.hash1(k.to_u32() + 31) * 0.35
+        cityrender.fx.transport.lump(mut m, v(std.f32.cos(a) * r, s * 0.6, std.f32.sin(a) * r), s, c(0xa8a090).scale(tone), k.to_u32() + 5)
+    }
+    m
+}
+
+pub fn plank_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    cityrender.fx.transport.rbox(mut m, v(0.0, 0.02, 0.0), 0.45, 0.025, 0.07, 0.12, 0.0, 0.2, c(0x5a4430))
+    cityrender.fx.transport.rbox(mut m, v(0.05, 0.035, 0.06), 0.32, 0.022, 0.06, -0.1, 0.7, 0.0, c(0x4e3a28))
+    m
+}
+
+/// Flat dark moss / damp patch hugging the ground.
+pub fn moss_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    let segs: u64 = 10
+    let ctr = m.raw(v(0.0, 0.014, 0.0), v(0.0, 1.0, 0.0), c(0x3e4a2c))
+    let ring = m.vcount().to_u32()
+    for s in 0..(segs + 1) {
+        let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let si = if s == segs { 0 } else { s }
+        let r = 0.2 + cityrender.hash1(si.to_u32() + 7) * 0.12
+        m.raw(v(std.f32.cos(a) * r, 0.008, std.f32.sin(a) * r), v(0.0, 1.0, 0.0), c(0x56643a))
+    }
+    for s in 0..segs {
+        let k = ring + s.to_u32()
+        m.tri(ctr, k + 1, k)
+    }
+    m
+}
+
+/// Grass tufts growing out of a broken paving joint, with a dark hole.
+pub fn tuft_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.blob(v(-0.08, 0.0, 0.08), v(0.08, 0.01, 0.06), 2, 8, c(0x4a4034), 0.2, 1.0, 3)
+    for k in 0..5 {
+        let a = k.to_f32() * 1.3
+        let p = v(std.f32.cos(a) * 0.06, 0.0, std.f32.sin(a) * 0.05)
+        let top = p.add(v(std.f32.cos(a) * 0.03, 0.1 + cityrender.hash1(k.to_u32()) * 0.06, std.f32.sin(a) * 0.03))
+        cityrender.fx.transport.tube(mut m, p, top, 0.022, 0.0, 4, c(if k % 2 == 0 { 0x5f7a38 } else { 0x7a8a40 }))
+    }
+    m
+}
+
+/// A simple standing figure (statue), height h, arm raised; origin at the feet.
+priv fn figure(mut m: cityrender.mesh.Mesh, o: cityrender.V3, h: f32, col: cityrender.V3) {
+    cityrender.fx.transport.tube(mut m, o, o.add(v(0.0, 0.42 * h, 0.0)), 0.1 * h, 0.065 * h, 9, col)
+    m.blob(o.add(v(0.0, 0.5 * h, 0.0)), v(0.055 * h, 0.06 * h, 0.055 * h), 5, 8, col, 0.0, 0.85, 3)
+    cityrender.fx.transport.tube(mut m, o.add(v(0.06 * h, 0.38 * h, 0.0)), o.add(v(0.16 * h, 0.58 * h, 0.04 * h)), 0.02 * h, 0.016 * h, 5, col)
+    cityrender.fx.transport.tube(mut m, o.add(v(-0.06 * h, 0.38 * h, 0.0)), o.add(v(-0.09 * h, 0.22 * h, 0.03 * h)), 0.02 * h, 0.016 * h, 5, col)
+    // cloak
+    cityrender.fx.transport.tube(mut m, o.add(v(0.0, 0.0, -0.02 * h)), o.add(v(0.0, 0.4 * h, -0.03 * h)), 0.12 * h, 0.07 * h, 9, col.scale(0.85))
+}
+
+pub fn denkmal_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    m.box_ao(v(-0.3, -0.1, -0.3), v(0.3, 0.12, 0.3), c(DARKSTONE), 0.7)
+    m.box(v(-0.24, 0.12, -0.24), v(0.24, 0.17, 0.24), c(STONE).scale(0.92))
+    m.box(v(-0.18, 0.17, -0.18), v(0.18, 0.66, 0.18), c(STONE))
+    m.box(v(-0.21, 0.66, -0.21), v(0.21, 0.71, 0.21), c(STONE).scale(0.95))
+    // bronze plaque
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.box(v(-0.1, 0.32, 0.18), v(0.1, 0.46, 0.19), c(0x6a5a30))
+    figure(mut m, v(0.0, 0.71, 0.0), 1.5, c(BRONZE))
+    m
+}
+
+pub fn brunnen_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    let segs: u64 = 16
+    // octagonal-ish basin wall: outer + inner faces, rim
+    m.cylinder(v(0.0, -0.1, 0.0), 0.56, 0.55, 0.34, segs, c(STONE))
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.cylinder(v(0.0, 0.18, 0.0), 0.49, 0.49, 0.001, segs, c(0x3a6a88))
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    // rim ring as short tubes
+    for s in 0..segs {
+        let a0 = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let a1 = (s + 1).to_f32() / segs.to_f32() * cityrender.TAU
+        cityrender.fx.transport.tube(mut m, v(std.f32.cos(a0) * 0.52, 0.25, std.f32.sin(a0) * 0.52), v(std.f32.cos(a1) * 0.52, 0.25, std.f32.sin(a1) * 0.52), 0.045, 0.045, 5, c(STONE).scale(1.05))
+    }
+    // column with a small bowl, figure on top pouring from a jug
+    m.cylinder(v(0.0, 0.18, 0.0), 0.09, 0.07, 0.42, 10, c(STONE).scale(0.95))
+    m.cylinder(v(0.0, 0.58, 0.0), 0.18, 0.2, 0.06, 12, c(STONE))
+    figure(mut m, v(0.0, 0.64, 0.0), 0.9, c(0xd8d0c0))
+    m.blob(v(0.14, 1.12, 0.06), v(0.04, 0.05, 0.04), 3, 6, c(0xd0c8b8), 0.0, 0.9, 8)
+    m
+}
+
+/// Rose window (Rosenfenster): stone ring, glowing coloured glass petals, tracery.
+pub fn rose_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let petals: u64 = 8
+    let cols: [u32; 4] = [0x8a3aa0, 0xe0a040, 0x3a5ab0, 0xc84a3a]
+    m.aux(cityrender.fx.transport.MAT_GLOW, 0.0)
+    for k in 0..petals {
+        let a0 = k.to_f32() / petals.to_f32() * cityrender.TAU
+        let a1 = (k + 1).to_f32() / petals.to_f32() * cityrender.TAU
+        let am = (a0 + a1) * 0.5
+        let col = c(cols[k % 4]).scale(0.6)
+        m.tri3(v(0.0, 0.0, 0.0), v(std.f32.cos(a0) * 0.24, std.f32.sin(a0) * 0.24, 0.0), v(std.f32.cos(am) * 0.25, std.f32.sin(am) * 0.25, 0.0), col)
+        m.tri3(v(0.0, 0.0, 0.0), v(std.f32.cos(am) * 0.25, std.f32.sin(am) * 0.25, 0.0), v(std.f32.cos(a1) * 0.24, std.f32.sin(a1) * 0.24, 0.0), c(cols[(k + 1) % 4]).scale(0.55))
+    }
+    m.blob(v(0.0, 0.0, 0.005), v(0.05, 0.05, 0.01), 2, 8, c(0xf0c050).scale(0.7), 0.0, 1.0, 2)
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    let segs: u64 = 20
+    for s in 0..segs {
+        let a0 = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let a1 = (s + 1).to_f32() / segs.to_f32() * cityrender.TAU
+        cityrender.fx.transport.tube(mut m, v(std.f32.cos(a0) * 0.255, std.f32.sin(a0) * 0.255, 0.01), v(std.f32.cos(a1) * 0.255, std.f32.sin(a1) * 0.255, 0.01), 0.03, 0.03, 5, c(STONE))
+    }
+    for k in 0..petals {
+        let a = k.to_f32() / petals.to_f32() * cityrender.TAU
+        cityrender.fx.transport.tube(mut m, v(std.f32.cos(a) * 0.04, std.f32.sin(a) * 0.04, 0.012), v(std.f32.cos(a) * 0.24, std.f32.sin(a) * 0.24, 0.012), 0.011, 0.011, 4, c(STONE))
+    }
+    m
+}
+
+pub fn bellframe_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    let wood = c(WOODC)
+    for s in 0..2 {
+        let x: f32 = if s == 0 { -0.24 } else { 0.24 }
+        m.box(v(x - 0.035, 0.0, -0.035), v(x + 0.035, 0.84, 0.035), wood)
+        cityrender.fx.transport.tube(mut m, v(x, 0.0, -0.22), v(x, 0.5, 0.0), 0.022, 0.02, 5, wood.scale(0.9))
+        cityrender.fx.transport.tube(mut m, v(x, 0.0, 0.22), v(x, 0.5, 0.0), 0.022, 0.02, 5, wood.scale(0.9))
+    }
+    m.box(v(-0.31, 0.82, -0.045), v(0.31, 0.89, 0.045), wood.scale(1.1))
+    // small shingle roof
+    m.aux(cityrender.fx.transport.MAT_ROOF, 0.0)
+    m.quad(v(-0.36, 0.9, 0.16), v(0.36, 0.9, 0.16), v(0.36, 1.02, 0.0), v(-0.36, 1.02, 0.0), c(0x6a4a3a))
+    m.quad(v(0.36, 0.9, -0.16), v(-0.36, 0.9, -0.16), v(-0.36, 1.02, 0.0), v(0.36, 1.02, 0.0), c(0x6a4a3a))
+    m
+}
+
+/// Bell hanging from its pivot (local origin) — swings about local X.
+pub fn bell_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    let b = c(BRONZE)
+    cityrender.fx.transport.tube(mut m, v(0.0, -0.02, 0.0), v(0.0, -0.07, 0.0), 0.035, 0.035, 6, c(0x3a3a3a))
+    m.blob(v(0.0, -0.1, 0.0), v(0.075, 0.05, 0.075), 4, 10, b, 0.0, 1.0, 4)
+    cityrender.fx.transport.tube(mut m, v(0.0, -0.1, 0.0), v(0.0, -0.27, 0.0), 0.075, 0.15, 12, b)
+    cityrender.fx.transport.tube(mut m, v(0.0, -0.27, 0.0), v(0.0, -0.29, 0.0), 0.16, 0.16, 12, b.scale(0.9))
+    cityrender.fx.transport.tube(mut m, v(0.0, -0.2, 0.0), v(0.0, -0.32, 0.0), 0.015, 0.025, 5, c(0x3a3a3a))
+    m
+}
+
+/// Donated town-hall clock (Ratsuhr): dial (radius 0.2, facing +Z, centre at the origin), bronze ring,
+/// hour marks. Mounted on the front face of the Rathaus clock turret (houses.blood, WP2), scaled to it.
+pub fn clock_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    let segs: u64 = 24
+    let ctr = m.raw(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), c(0xf4ecd8))
+    let ring = m.vcount().to_u32()
+    for s in 0..(segs + 1) {
+        let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+        m.raw(v(std.f32.cos(a) * 0.2, std.f32.sin(a) * 0.2, 0.0), v(0.0, 0.0, 1.0), c(0xece0c4))
+    }
+    for s in 0..segs {
+        let k = ring + s.to_u32()
+        m.tri(ctr, k, k + 1)
+    }
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    for s in 0..segs {
+        let a0 = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let a1 = (s + 1).to_f32() / segs.to_f32() * cityrender.TAU
+        cityrender.fx.transport.tube(mut m, v(std.f32.cos(a0) * 0.205, std.f32.sin(a0) * 0.205, 0.005), v(std.f32.cos(a1) * 0.205, std.f32.sin(a1) * 0.205, 0.005), 0.022, 0.022, 5, c(BRONZE))
+    }
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    for h in 0..12 {
+        let a = h.to_f32() / 12.0 * cityrender.TAU
+        let r: f32 = 0.165
+        let s: f32 = if h % 3 == 0 { 0.018 } else { 0.01 }
+        m.box(v(std.f32.cos(a) * r - s, std.f32.sin(a) * r - s, 0.0), v(std.f32.cos(a) * r + s, std.f32.sin(a) * r + s, 0.006), c(0x2a2420))
+    }
+    m
+}
+
+/// Clock hand along local +Y from the centre (length l).
+pub fn hand_mesh(l: f32, w: f32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.box(v(-w, -0.02, 0.0), v(w, l, 0.008), c(0x1e1a16))
+    m.blob(v(0.0, 0.0, 0.01), v(0.016, 0.016, 0.008), 2, 6, c(0x6a5a30), 0.0, 1.0, 1)
+    m
+}
+
+/// Ribbon pole: painted spiral, wreath and ribbons; origin at the foot, top at y 1.9.
+pub fn pole_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    let n: u64 = 10
+    for k in 0..n {
+        let y0 = k.to_f32() * 0.19
+        let col = if k % 2 == 0 { c(0xf0e8d8) } else { c(0x3a6ab0) }
+        cityrender.fx.transport.tube(mut m, v(0.0, y0, 0.0), v(0.0, y0 + 0.19, 0.0), 0.045 - k.to_f32() * 0.0015, 0.045 - (k + 1).to_f32() * 0.0015, 7, col)
+    }
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    // wreath (ring of leafy blobs) and a few hanging ribbons
+    for k in 0..12 {
+        let a = k.to_f32() / 12.0 * cityrender.TAU
+        m.blob(v(std.f32.cos(a) * 0.2, 1.68, std.f32.sin(a) * 0.2), v(0.06, 0.05, 0.06), 3, 6, c(if k % 3 == 0 { 0x6a9a40 } else { 0x4a7a30 }), 0.2, 0.8, k.to_u32())
+        if k % 2 == 0 {
+            let col = c(FLAGS[(k / 2) % 6])
+            cityrender.fx.transport.rbox(mut m, v(std.f32.cos(a) * 0.21, 1.42, std.f32.sin(a) * 0.21), 0.03, 0.5, 0.006, 0.0, -a, 0.0, col)
+        }
+    }
+    m.blob(v(0.0, 1.93, 0.0), v(0.05, 0.05, 0.05), 3, 6, c(0xd8b048), 0.0, 1.0, 9)
+    m
+}
+
+/// Rope segment of unit length along +Z.
+pub fn rope_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.box(v(-0.008, -0.008, 0.0), v(0.008, 0.008, 1.0), c(0x3a2a1a))
+    m
+}
+
+/// Pennant hanging down from the rope (coloured by the instance coat), double-sided.
+pub fn pennant_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, cityrender.fx.transport.COAT)
+    m.tri3(v(-0.065, 0.0, 0.0), v(0.065, 0.0, 0.0), v(0.0, -0.16, 0.0), v(0.95, 0.95, 0.95))
+    m
+}
+
+/// Soldier's tent: square canvas pyramid with an entrance, pole, pegs.
+pub fn tent_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    let canvas = c(0x8a3030)
+    let top = v(0.0, 0.66, 0.0)
+    let r: f32 = 0.45
+    for k in 0..4 {
+        let a0 = k.to_f32() * cityrender.PI * 0.5 + cityrender.PI * 0.25
+        let a1 = a0 + cityrender.PI * 0.5
+        let p0 = v(std.f32.cos(a0) * r, 0.0, std.f32.sin(a0) * r)
+        let p1 = v(std.f32.cos(a1) * r, 0.0, std.f32.sin(a1) * r)
+        let tone: f32 = if k % 2 == 0 { 1.0 } else { 0.85 }
+        if k == 0 {
+            // entrance side: open flap, dark inside
+            let mid = p0.add(p1).scale(0.5)
+            m.tri3(p1, top, mid.add(v(0.0, 0.0, 0.0)).lerp(p1, 0.35), canvas.scale(tone))
+            m.tri3(top, p0, mid.lerp(p0, 0.35), canvas.scale(tone))
+            m.tri3(mid.lerp(p1, 0.35), top, mid.lerp(p0, 0.35), c(0x1e1410))
+        } else {
+            m.tri3(p1, top, p0, canvas.scale(tone))
+        }
+        // seam stripe
+        cityrender.fx.transport.tube(mut m, p0, top, 0.008, 0.008, 3, c(0xe8d8a0))
+    }
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    cityrender.fx.transport.tube(mut m, v(0.0, 0.0, 0.0), v(0.0, 0.92, 0.0), 0.016, 0.014, 5, c(WOODC))
+    for k in 0..4 {
+        let a = k.to_f32() * cityrender.PI * 0.5 + cityrender.PI * 0.25
+        cityrender.fx.transport.tube(mut m, v(std.f32.cos(a) * 0.5, 0.06, std.f32.sin(a) * 0.5), v(std.f32.cos(a) * 0.53, -0.04, std.f32.sin(a) * 0.53), 0.01, 0.01, 3, c(0x8a6a44))
+    }
+    m
+}
+
+/// Road tiles near the plaza that may show grass when the paving decays (sorted by hash so any
+/// prefix is spread evenly). Static instance buffer in the P_RIGID format.
+pub fn tuft_instances(terrain: [u8], g: cityrender.world.Ground) -> Vec<f32> {
+    let w = g.w
+    let h = g.h
+    let sx: f32 = 0.0
+    let sz: f32 = 0.0
+    let cnt: f32 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            if terrain[y * w + x] == cityrender.world.T_PLAZA {
+                sx += x.to_f32() + 0.5
+                sz += y.to_f32() + 0.5
+                cnt += 1.0
+            }
+        }
+    }
+    let cx = if cnt > 0.0 { sx / cnt } else { w.to_f32() * 0.5 }
+    let cz = if cnt > 0.0 { sz / cnt } else { h.to_f32() * 0.5 }
+    // candidates: (hash, x, z)
+    let cand: Vec<f32> = []
+    for y in 0..h {
+        for x in 0..w {
+            let t = terrain[y * w + x]
+            if t != cityrender.world.T_ROAD && t != cityrender.world.T_PLAZA { continue }
+            let dx = x.to_f32() + 0.5 - cx
+            let dz = y.to_f32() + 0.5 - cz
+            if dx * dx + dz * dz > 22.0 * 22.0 { continue }
+            let hv = cityrender.hash2(x.to_i32(), y.to_i32(), 77)
+            if hv > 0.3 { continue }
+            cand.push(hv)
+            cand.push(x.to_f32() + 0.2 + cityrender.hash2(y.to_i32(), x.to_i32(), 5) * 0.6)
+            cand.push(y.to_f32() + 0.2 + cityrender.hash2(x.to_i32() + 1, y.to_i32(), 6) * 0.6)
+        }
+    }
+    let n = cand.len() / 3
+    let out: Vec<f32> = []
+    let used: Vec<u8> = Vec.filled(n, 0)
+    for k in 0..cityrender.minf(n.to_f32(), MAX_TUFTS.to_f32()).to_u64() {
+        // selection of the smallest remaining hash
+        let best: u64 = 0
+        let bv: f32 = 2.0
+        for i in 0..n {
+            if used[i] == 0 && cand[i * 3] < bv {
+                bv = cand[i * 3]
+                best = i
+            }
+        }
+        used[best] = 1
+        let x = cand[best * 3 + 1]
+        let z = cand[best * 3 + 2]
+        let yaw = cityrender.hash1(k.to_u32() + 13) * cityrender.TAU
+        let b = cityrender.fx.transport.yaw_basis(v(x, g.height(x, z), z), yaw)
+        let rows: [f32; 16] = [b.x.x, b.y.x, b.z.x, b.o.x, b.x.y, b.y.y, b.z.y, b.o.y, b.x.z, b.y.z, b.z.z, b.o.z, 0.0, 0.0, 0.0, 0.0]
+        for i in 0..16 {
+            out.push(rows[i])
+        }
+    }
+    // pad to a fixed count (zero matrices are degenerate) so any prefix can be drawn
+    loop {
+        if out.len() >= MAX_TUFTS * 16 { break }
+        out.push(0.0)
+    }
+    out
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    cityrender.mesh.emit_mesh(mut out, M_RUBBLE, rubble_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_PLANK, plank_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_MOSS, moss_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_TUFT, tuft_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_DENKMAL, denkmal_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_BRUNNEN, brunnen_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_ROSE, rose_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_BELLFRAME, bellframe_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_BELL, bell_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_CLOCK, clock_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_HAND_H, hand_mesh(0.1, 0.012))
+    cityrender.mesh.emit_mesh(mut out, M_HAND_M, hand_mesh(0.15, 0.008))
+    cityrender.mesh.emit_mesh(mut out, M_POLE, pole_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_ROPE, rope_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_PENNANT, pennant_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_TENT, tent_mesh())
+    cityrender.mesh.emit_instances(mut out, I_TUFTS, tuft_instances(terrain, g))
+}
+
+// ---------------------------------------------------------------- per frame
+
+const G_RUBBLE: u64 = 0
+const G_PLANK: u64 = 1
+const G_MOSS: u64 = 2
+const G_DENKMAL: u64 = 3
+const G_BRUNNEN: u64 = 4
+const G_ROSE: u64 = 5
+const G_BELLFRAME: u64 = 6
+const G_BELL: u64 = 7
+const G_CLOCK: u64 = 8
+const G_HAND_H: u64 = 9
+const G_HAND_M: u64 = 10
+const G_POLE: u64 = 11
+const G_ROPE: u64 = 12
+const G_PENNANT: u64 = 13
+const G_TENT: u64 = 14
+const GROUPS: u64 = 15
+const S_ADD: u64 = 0
+const S_BLEND: u64 = 1
+
+priv fn at_ground(f: cityrender.frame.Frame, x: f32, z: f32, yaw: f32) -> cityrender.fx.transport.Basis {
+    cityrender.fx.transport.yaw_basis(v(x, cityrender.fx.transport.ground(f, x, z), z), yaw)
+}
+
+priv fn rnd(a: u32, b: u32) -> f32 { cityrender.fx.transport.rnd2(a, b) }
+
+/// Decay around one worn building: rubble, fallen planks, moss stains along its walls.
+priv fn wear_building(f: cityrender.frame.Frame, bi: i64, lvl: u32, mut b: cityrender.fx.transport.Batch) {
+    let bb = cityrender.fx.transport.bbox(f.cache, bi)
+    if bb.x1 <= bb.x0 { return }
+    let n: u32 = if lvl >= 2 { 7 } else { 4 }
+    let seed = (bb.x0 * 31.0 + bb.z0 * 7.0).to_u32()
+    for k in 0..n {
+        let side = k % 4
+        let r = rnd(seed + k, 1)
+        let w = bb.x1 - bb.x0
+        let d = bb.z1 - bb.z0
+        let px = if side < 2 { bb.x0 + r * w } else if side == 2 { bb.x0 - 0.18 } else { bb.x1 + 0.18 }
+        let pz = if side >= 2 { bb.z0 + r * d } else if side == 0 { bb.z0 - 0.18 } else { bb.z1 + 0.18 }
+        let yaw = rnd(seed + k, 2) * cityrender.TAU
+        if k % 2 == 0 {
+            let s = 0.8 + lvl.to_f32() * 0.25
+            b.rigid(G_RUBBLE, at_ground(f, px, pz, yaw), s, s, s, 0.0, 0.0, 0.0, (rnd(seed + k, 3) - 0.5) * 0.2)
+        } else {
+            b.rigid(G_PLANK, at_ground(f, px, pz, yaw), 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        b.rigid(G_MOSS, at_ground(f, px + 0.12, pz - 0.1, yaw), 1.0 + lvl.to_f32() * 0.2, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Is (x, z) inside (or within `m` of) any building footprint?
+priv fn blocked(f: cityrender.frame.Frame, x: f32, z: f32, m: f32) -> bool {
+    let nb = f.cache[cityrender.world.C_NB].to_u64()
+    let ob = f.cache[cityrender.world.C_OFF_B].to_u64()
+    for i in 0..nb {
+        let o = ob + i * cityrender.world.CB
+        if o + 4 > f.cache.len() { break }
+        if x > f.cache[o] - m && x < f.cache[o + 2] + m && z > f.cache[o + 1] - m && z < f.cache[o + 3] + m { return true }
+    }
+    false
+}
+
+/// Nearest free spot around (x, z) on a small spiral (or the point itself).
+priv fn free_spot(f: cityrender.frame.Frame, x: f32, z: f32, m: f32) -> (f32, f32) {
+    if !blocked(f, x, z, m) { return (x, z) }
+    for k in 1..25 {
+        let a = k.to_f32() * 2.39996
+        let r = 0.35 * std.f32.sqrt(k.to_f32()) + 0.3
+        let px = x + std.f32.cos(a) * r
+        let pz = z + std.f32.sin(a) * r
+        if !blocked(f, px, pz, m) { return (px, pz) }
+    }
+    (x, z)
+}
+
+/// Bunting: six ropes from the standing maypole (fx.development, WP2) to poles around it, fluttering
+/// pennants. Without a maypole, a ribbon pole of its own in the centre.
+priv fn bunting(f: cityrender.frame.Frame, cx0: f32, cz0: f32, mut b: cityrender.fx.transport.Batch) {
+    let pole_h: f32 = 1.9
+    let has_may = f.cache[cityrender.world.C_MAYPOLE_OK] > 0.5
+    let (cx, cz) = if has_may { (f.cache[cityrender.world.C_MAYPOLE_X], f.cache[cityrender.world.C_MAYPOLE_Z]) } else { free_spot(f, cx0, cz0, 0.35) }
+    let cb = at_ground(f, cx, cz, 0.0)
+    if !has_may { b.rigid(G_POLE, cb, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0) }
+    // maypole: ropes tied just under its wreath (2.75)
+    let centre = cb.o.add(v(0.0, if has_may { 2.6 } else { pole_h - 0.05 }, 0.0))
+    let n: u64 = 6
+    let rr: f32 = 3.2
+    let segs: u64 = 12
+    for i in 0..n {
+        let a = (i.to_f32() / n.to_f32()) * cityrender.TAU + 0.3
+        let (px, pz) = free_spot(f, cx + std.f32.cos(a) * rr, cz + std.f32.sin(a) * rr, 0.2)
+        let pb = at_ground(f, px, pz, a)
+        b.rigid(G_POLE, pb, 0.8, 0.8, 0.8, 0.0, 0.0, 0.0, 0.0)
+        let end = pb.o.add(v(0.0, pole_h * 0.8 - 0.1, 0.0))
+        let prev = centre
+        for k in 1..(segs + 1) {
+            let t = k.to_f32() / segs.to_f32()
+            let p = centre.lerp(end, t).sub(v(0.0, std.f32.sin(t * cityrender.PI) * 0.35, 0.0))
+            let d = p.sub(prev)
+            let rb = cityrender.fx.transport.along(prev, d, v(0.0, 1.0, 0.0))
+            b.rigid(G_ROPE, rb, 1.0, 1.0, d.length(), 0.0, 0.0, 0.0, 0.0)
+            if k < segs {
+                // pennant hanging at the joint, turned across the rope, fluttering in the wind
+                let fl = std.f32.sin(f.time * 3.0 + (i * 12 + k).to_f32() * 0.7) * 0.3
+                let dh = v(d.x, 0.0, d.z).norm()
+                let up = v(0.0, 1.0, 0.0)
+                let hang = cityrender.fx.transport.Basis { x: dh, y: up, z: dh.cross(up), o: p }
+                let fb = hang.spin_x(v(0.0, 0.0, 0.0), fl)
+                let col = FLAGS[(i + k) % 6]
+                b.rigid(G_PENNANT, fb, 1.0, 1.0, 1.0, 0.0, col.to_f32(), 0.0, 0.0)
+            }
+            prev = p
+        }
+    }
+}
+
+priv fn stiftungen(f: cityrender.frame.Frame, bits: u32, cx: f32, cz: f32, mut b: cityrender.fx.transport.Batch, mut sp: cityrender.fx.transport.Batch) {
+    if (bits & ST_DENKMAL) != 0 {
+        b.rigid(G_DENKMAL, at_ground(f, cx - 1.6, cz - 1.2, 0.4), 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    if (bits & ST_BRUNNEN) != 0 {
+        let fb = at_ground(f, cx + 1.6, cz + 1.3, 0.0)
+        b.rigid(G_BRUNNEN, fb, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+        // water pouring from the jug: falling glints, and ripples on the basin
+        let jug = fb.at(v(0.16, 1.1, 0.07))
+        for i in 0..12 {
+            let ph = cityrender.fx.transport.fract(f.time * 1.6 + i.to_f32() / 12.0)
+            let p = jug.add(v(ph * 0.14, -ph * ph * 0.88, ph * 0.05))
+            sp.sprite(S_ADD, p, 0.03, v(0.55, 0.65, 0.75).scale(0.6 * (1.0 - f.night * 0.7)), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+        }
+        let ring = cityrender.fx.transport.fract(f.time * 0.8)
+        sp.sprite(S_ADD, fb.at(v(0.3, 0.19, 0.08)), 0.05 + ring * 0.12, v(0.5, 0.6, 0.7).scale(0.25 * (1.0 - ring) * (1.0 - f.night)), 1.0, cityrender.fx.transport.SP_POOL, 0.0, 0.0, 0.0, none())
+    }
+    let ci = cityrender.fx.transport.find_kind(f.cache, cityrender.houses.K_CHURCH.to_f32())
+    if ci >= 0 && (bits & (ST_FENSTER | ST_GLOCKE)) != 0 {
+        let bb = cityrender.fx.transport.bbox(f.cache, ci)
+        let fr = bb.frame()
+        let (w, d) = bb.wd()
+        let hw = w * 0.5 - 0.55
+        let hd = d * 0.5 - 0.3
+        if (bits & ST_FENSTER) != 0 {
+            // on the back gable above the apse, facing away from the door
+            let rb = fr.turn_y(v(0.0, 2.02, -hd - 0.02), cityrender.PI)
+            let s = cityrender.clampf(hw * 0.75, 0.8, 1.3)
+            b.rigid(G_ROSE, rb, s, s, s, 0.0, 0.0, 0.0, 0.0)
+            let glow = cityrender.clampf((f.night - 0.2) * 2.0, 0.0, 1.0)
+            if glow > 0.01 {
+                sp.sprite(S_ADD, rb.at(v(0.0, 0.0, 0.05)), 0.42 * s, c(0xffa860).scale(1.1 * glow), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+            }
+        }
+        if (bits & ST_GLOCKE) != 0 {
+            let gb = fr.turn_y(v(hw + 0.34, 0.0, 0.1), cityrender.PI * 0.5)
+            let g2 = at_ground(f, gb.o.x, gb.o.z, bb.yaw + cityrender.PI * 0.5)
+            b.rigid(G_BELLFRAME, g2, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+            // rings for a few minutes at 6, 12 and 18 o'clock
+            let m = f.minute
+            let ringing = (m >= 360.0 && m < 364.0) || (m >= 720.0 && m < 724.0) || (m >= 1080.0 && m < 1084.0)
+            let swing = if ringing { std.f32.sin(f.time * 2.6) * 0.7 } else { 0.0 }
+            b.rigid(G_BELL, g2.spin_x(v(0.0, 0.82, 0.0), swing), 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+        }
+    }
+    if (bits & ST_UHR) != 0 {
+        let ri = cityrender.fx.transport.find_kind(f.cache, cityrender.houses.K_RATHAUS.to_f32())
+        if ri >= 0 {
+            let bb = cityrender.fx.transport.bbox(f.cache, ri)
+            let fr = bb.frame()
+            // on the front face of the ridge turret of the Rathaus model (houses.blood: dial centre
+            // at ridge + 0.2, face 0.19 in front of the turret axis, dial radius 0.09)
+            let (w, d) = bb.wd()
+            let ridge = cityrender.houses.rathaus_ridge(w, d)
+            let s: f32 = 0.5
+            let cb = cityrender.fx.transport.Basis { x: fr.x, y: fr.y, z: fr.z, o: fr.at(v(0.0, ridge + 0.2, 0.19 + 0.016)) }
+            b.rigid(G_CLOCK, cb, s, s, s, 0.0, 0.0, 0.0, 0.0)
+            let m = f.minute
+            let ha = -(m / 720.0) * cityrender.TAU
+            let ma = -((m % 60.0) / 60.0) * cityrender.TAU
+            b.rigid(G_HAND_H, cb.spin_z(v(0.0, 0.0, 0.008), ha), s, s, s, 0.0, 0.0, 0.0, 0.0)
+            b.rigid(G_HAND_M, cb.spin_z(v(0.0, 0.0, 0.012), ma), s, s, s, 0.0, 0.0, 0.0, 0.0)
+        }
+    }
+}
+
+/// Tents of the quartered men next to the inn, pennants on the poles, a camp fire at night.
+/// Camp of the quartered men: free spots on a spiral around the inn, at least 1.1 apart (n tents +
+/// the camp fire). Returns (positions, spots found, tents placed, ok).
+priv fn camp_spots(f: cityrender.frame.Frame, n: u64) -> ([f32; 10], u64, u64, bool) {
+    let pos: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ii = cityrender.fx.transport.find_kind(f.cache, cityrender.houses.K_TAVERN.to_f32())
+    if ii < 0 { return (pos, 0, 0, false) }
+    let bb = cityrender.fx.transport.bbox(f.cache, ii)
+    let found: u64 = 0
+    let ccx = (bb.x0 + bb.x1) * 0.5
+    let ccz = (bb.z0 + bb.z1) * 0.5
+    let r0 = cityrender.maxf(bb.x1 - bb.x0, bb.z1 - bb.z0) * 0.5 + 0.5
+    for k in 0..160 {
+        if found >= n + 1 { break }
+        let a = k.to_f32() * 2.39996 + 2.4
+        let r = r0 + k.to_f32() * 0.03
+        let px = ccx + std.f32.cos(a) * r
+        let pz = ccz + std.f32.sin(a) * r
+        if blocked(f, px, pz, 0.5) { continue }
+        let ok = true
+        for j in 0..found {
+            let dx = pos[j * 2] - px
+            let dz = pos[j * 2 + 1] - pz
+            if dx * dx + dz * dz < 1.2 { ok = false }
+        }
+        if !ok { continue }
+        pos[found * 2] = px
+        pos[found * 2 + 1] = pz
+        found += 1
+    }
+    let nt = if found > n { n } else { found }
+    (pos, found, nt, true)
+}
+
+priv fn tents(f: cityrender.frame.Frame, n: u64, mut b: cityrender.fx.transport.Batch, mut sp: cityrender.fx.transport.Batch) {
+    let (pos, found, nt, ok) = camp_spots(f, n)
+    if !ok { return }
+    for i in 0..nt {
+        let x = pos[i * 2]
+        let z = pos[i * 2 + 1]
+        let tb = at_ground(f, x, z, cityrender.PI * 0.5 + (rnd(i.to_u32(), 9) - 0.5) * 0.4)
+        b.rigid(G_TENT, tb, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, (rnd(i.to_u32(), 4) - 0.5) * 0.15)
+        let fl = std.f32.sin(f.time * 3.4 + i.to_f32()) * 0.35
+        let pb = cityrender.fx.transport.yaw_basis(tb.at(v(0.0, 0.9, 0.0)), 0.9)
+        let fb = pb.spin_z(v(0.0, 0.0, 0.0), cityrender.PI * 0.5).spin_x(v(0.0, 0.0, 0.0), fl)
+        b.rigid(G_PENNANT, fb, 1.1, 1.3, 1.0, 0.0, 14729280.0, 0.0, 0.0)
+    }
+    if nt > 0 && found > nt && f.night > 0.15 {
+        let fx = pos[nt * 2]
+        let fz = pos[nt * 2 + 1]
+        let gy = cityrender.fx.transport.ground(f, fx, fz)
+        let t = f.time
+        let flick = 0.8 + std.f32.sin(t * 11.0) * 0.12 + std.f32.sin(t * 6.1) * 0.1
+        let k = cityrender.clampf((f.night - 0.15) * 2.0, 0.0, 1.0)
+        sp.sprite(S_ADD, v(fx, gy + 0.12, fz), 0.22, c(0xff7a28).scale(3.5 * flick * k), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+        sp.sprite(S_ADD, v(fx, gy + 0.2, fz), 0.1, v(1.0, 0.8, 0.4).scale(4.0 * flick * k), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+        sp.sprite(S_ADD, v(fx, gy + 0.06, fz), 1.1, c(0xff7a30).scale(0.22 * flick * k), 1.0, cityrender.fx.transport.SP_POOL, 0.0, 0.0, 0.0, none())
+        for i in 0..6 {
+            let ph = cityrender.fx.transport.fract(t * 0.25 + i.to_f32() / 6.0)
+            let p = v(fx + ph * ph * 0.6, gy + 0.25 + ph * 2.0, fz + std.f32.sin(i.to_f32() * 2.0 + t * 0.3) * 0.08)
+            sp.sprite(S_BLEND, p, 0.08 + ph * 0.45, c(0x5a5450), cityrender.minf(1.0, ph * 5.0) * (1.0 - ph) * 0.35, cityrender.fx.transport.SP_SMOKE, ph, (1.0 - ph) * 0.6, i.to_f32() * 0.7, none())
+        }
+    }
+}
+
+priv fn wall_rubble(f: cityrender.frame.Frame, cx: f32, cz: f32, r: f32, lvl: u32, mut b: cityrender.fx.transport.Batch) {
+    let n: u32 = if lvl >= 2 { 16 } else { 8 }
+    for k in 0..n {
+        let a = (k.to_f32() / n.to_f32()) * cityrender.TAU + rnd(k, 7) * 0.3
+        let px = cx + std.f32.cos(a) * (r + 0.6)
+        let pz = cz + std.f32.sin(a) * (r + 0.6)
+        let s = 1.1 + lvl.to_f32() * 0.3
+        b.rigid(G_RUBBLE, at_ground(f, px, pz, a), s, s * 0.9, s, 0.0, 0.0, 0.0, (rnd(k, 8) - 0.5) * 0.2)
+        b.rigid(G_MOSS, at_ground(f, px + 0.15, pz, a), 1.3, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let (o, len) = cityrender.fx.transport.section(fx, FX_K)
+    if len < HEADER { return }
+    let cx = fx[o]
+    let cz = fx[o + 1]
+    let r = fx[o + 2]
+    let fest = fx[o + 3] > 0.5
+    let n_tents = cityrender.clampf(fx[o + 4], 0.0, 4.0).to_u64()
+    let bits = fx[o + 5].to_u32()
+    let wall = fx[o + 6].to_u32()
+    let roads = fx[o + 7].to_u32()
+    let n_worn = fx[o + 8].to_u64()
+    let b = cityrender.fx.transport.Batch.new(GROUPS)
+    let sp = cityrender.fx.transport.Batch.new(2)
+    for i in 0..n_worn {
+        let at = o + HEADER + i * 2
+        if at + 2 > o + len { break }
+        wear_building(f, fx[at].to_i64(), fx[at + 1].to_u32(), mut b)
+    }
+    if wall > 0 { wall_rubble(f, cx, cz, r, wall, mut b) }
+    stiftungen(f, bits, cx, cz, mut b, mut sp)
+    if fest { bunting(f, cx, cz, mut b) }
+    tents(f, n_tents, mut b, mut sp)
+    let rr = b.commit(f, pass, I_RIGID, mut c, mut inst)
+    let sr = sp.commit(f, pass, I_SPRITE, mut c, mut inst)
+    let n_tufts: u32 = if roads >= 2 { 70 } else if roads == 1 { 35 } else { 0 }
+    if pass == cityrender.frame.PASS_SHADOW || pass == cityrender.frame.PASS_OPAQUE {
+        if b.count() == 0 && n_tufts == 0 { return }
+        let shadow = pass == cityrender.frame.PASS_SHADOW
+        if shadow {
+            c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_OFFSET)
+        } else {
+            c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        }
+        c.prog(if shadow { cityrender.fx.transport.P_SH_RIGID } else { cityrender.fx.transport.P_RIGID })
+        let meshes: [u32; 15] = [M_RUBBLE, M_PLANK, M_MOSS, M_DENKMAL, M_BRUNNEN, M_ROSE, M_BELLFRAME, M_BELL, M_CLOCK, M_HAND_H, M_HAND_M, M_POLE, M_ROPE, M_PENNANT, M_TENT]
+        for g in 0..GROUPS {
+            if shadow && (g == G_MOSS || g == G_CLOCK || g == G_HAND_H || g == G_HAND_M || g == G_ROSE) { continue }
+            cityrender.fx.transport.draw_group(mut c, rr, g, meshes[g], I_RIGID)
+        }
+        if n_tufts > 0 && !shadow {
+            c.draw(M_TUFT, I_TUFTS, 0, n_tufts)
+        }
+    } else if pass == cityrender.frame.PASS_TRANSPARENT && sp.count() > 0 {
+        cityrender.fx.transport.draw_sprites(mut c, sr, I_SPRITE)
+    }
+}
+
+/// Lights hook (registry.light_modules): the camp fire of the quartered men at night.
+pub fn lights(f: cityrender.frame.Frame, fx: [f32], mut lights: Vec<f32>) {
+    let (o, len) = cityrender.fx.transport.section(fx, FX_K)
+    if len < HEADER || f.night <= 0.15 { return }
+    let n = cityrender.clampf(fx[o + 4], 0.0, 4.0).to_u64()
+    if n == 0 { return }
+    let (pos, found, nt, ok) = camp_spots(f, n)
+    if !ok || nt == 0 || found <= nt { return }
+    let x = pos[nt * 2]
+    let z = pos[nt * 2 + 1]
+    let k = cityrender.clampf((f.night - 0.15) * 2.0, 0.0, 1.0)
+    cityrender.lights.add(mut lights, v(x, cityrender.fx.transport.ground(f, x, z) + 0.35, z), 3.4, c(0xff7a2a), 1.7 * k, 0.45, 47.0, 0.0, 0.0)
+}

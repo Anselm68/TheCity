@@ -50,6 +50,14 @@ export function setQuality(q: Quality) {
   location.replace(u.toString());
 }
 
+// [Sparen] frame-rate limit: 30 | 60 | 0 (= unlimited). Default by quality; idle (no input) caps at 30.
+const FPS_KEY = "thecity.fps";
+const FPS_VALID = [30, 60, 0];
+export let fpsLimit: number = (() => {
+  try { const v = Number(localStorage.getItem(FPS_KEY)); if (localStorage.getItem(FPS_KEY) !== null && FPS_VALID.includes(v)) return v; } catch {}
+  return quality === "niedrig" ? 30 : 60;
+})();
+
 /** Small "Grafik: niedrig/mittel/hoch" selector, inserted into the top bar before `before`. */
 export function mountQualitySelector(parent: HTMLElement, before?: Element | null) {
   const wrap = document.createElement("label");
@@ -67,5 +75,17 @@ export function mountQualitySelector(parent: HTMLElement, before?: Element | nul
   }
   sel.onchange = () => setQuality(sel.value as Quality);
   wrap.appendChild(sel);
+  // [Sparen] frame-rate selector, applies immediately (no reload)
+  const fs = document.createElement("select");
+  fs.title = "Bilder pro Sekunde (weniger = weniger Strom)";
+  fs.style.cssText = sel.style.cssText;
+  for (const v of FPS_VALID) {
+    const o = document.createElement("option");
+    o.value = String(v); o.textContent = v ? `${v} B/s` : "max B/s"; o.style.color = "#222";
+    if (v === fpsLimit) o.selected = true;
+    fs.appendChild(o);
+  }
+  fs.onchange = () => { fpsLimit = Number(fs.value); try { localStorage.setItem(FPS_KEY, fs.value); } catch {} };
+  wrap.appendChild(fs);
   parent.insertBefore(wrap, before ?? null);
 }

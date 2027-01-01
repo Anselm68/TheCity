@@ -1,0 +1,231 @@
+// Small linear-algebra kit for the renderer: V3, column-major Mat4 (WebGL layout),
+// projections, hashing and value noise. Pure functions, no allocation.
+namespace cityrender
+
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+
+@derive(Copy)
+pub struct V3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn V3.scale(a: V3, s: f32) -> V3 { V3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn V3.mul(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+pub fn V3.length(a: V3) -> f32 { std.f32.sqrt(a.dot(a)) }
+pub fn V3.norm(a: V3) -> V3 {
+    let l = a.length()
+    if l > 0.0000001 { a.scale(1.0 / l) } else { v3(0.0, 1.0, 0.0) }
+}
+pub fn V3.lerp(a: V3, b: V3, t: f32) -> V3 { a.add(b.sub(a).scale(t)) }
+
+pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+pub fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+pub fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = clampf((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+pub fn absf(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+pub fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Column-major 4×4 matrix, element (row r, col c) at m[c * 4 + r].
+@derive(Copy)
+pub struct Mat4 {
+    m: [f32; 16]
+}
+
+pub fn identity() -> Mat4 {
+    let a: [f32; 16] = [0.0; 16]
+    a[0] = 1.0
+    a[5] = 1.0
+    a[10] = 1.0
+    a[15] = 1.0
+    Mat4 { m: a }
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let r: [f32; 16] = [0.0; 16]
+    for c in 0..4 {
+        for row in 0..4 {
+            let s: f32 = 0.0
+            for k in 0..4 {
+                s += a.m[k * 4 + row] * b.m[c * 4 + k]
+            }
+            r[c * 4 + row] = s
+        }
+    }
+    Mat4 { m: r }
+}
+
+/// Transform a point (w = 1) and divide by w.
+pub fn Mat4.project(a: Mat4, p: V3) -> V3 {
+    let x = a.m[0] * p.x + a.m[4] * p.y + a.m[8] * p.z + a.m[12]
+    let y = a.m[1] * p.x + a.m[5] * p.y + a.m[9] * p.z + a.m[13]
+    let z = a.m[2] * p.x + a.m[6] * p.y + a.m[10] * p.z + a.m[14]
+    let w = a.m[3] * p.x + a.m[7] * p.y + a.m[11] * p.z + a.m[15]
+    let iw = if absf(w) > 0.0000001 { 1.0 / w } else { 1.0 }
+    v3(x * iw, y * iw, z * iw)
+}
+
+/// GL perspective, fovy in radians.
+pub fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / std.f32.tan(fovy * 0.5)
+    let a: [f32; 16] = [0.0; 16]
+    a[0] = f / aspect
+    a[5] = f
+    a[10] = (far + near) / (near - far)
+    a[11] = -1.0
+    a[14] = 2.0 * far * near / (near - far)
+    Mat4 { m: a }
+}
+
+pub fn ortho(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> Mat4 {
+    let a: [f32; 16] = [0.0; 16]
+    a[0] = 2.0 / (r - l)
+    a[5] = 2.0 / (t - b)
+    a[10] = -2.0 / (f - n)
+    a[12] = -(r + l) / (r - l)
+    a[13] = -(t + b) / (t - b)
+    a[14] = -(f + n) / (f - n)
+    a[15] = 1.0
+    Mat4 { m: a }
+}
+
+pub fn look_at(eye: V3, target: V3, up: V3) -> Mat4 {
+    let f = target.sub(eye).norm()
+    let s = f.cross(up).norm()
+    let u = s.cross(f)
+    let a: [f32; 16] = [0.0; 16]
+    a[0] = s.x
+    a[4] = s.y
+    a[8] = s.z
+    a[1] = u.x
+    a[5] = u.y
+    a[9] = u.z
+    a[2] = -f.x
+    a[6] = -f.y
+    a[10] = -f.z
+    a[12] = -s.dot(eye)
+    a[13] = -u.dot(eye)
+    a[14] = f.dot(eye)
+    a[15] = 1.0
+    Mat4 { m: a }
+}
+
+/// General 4×4 inverse (cofactor expansion). Returns identity for a singular matrix.
+pub fn Mat4.inverse(a: Mat4) -> Mat4 {
+    let m = a.m
+    let inv: [f32; 16] = [0.0; 16]
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10]
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10]
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9]
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9]
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6]
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6]
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5]
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5]
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6]
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6]
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5]
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5]
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+    if absf(det) < 0.000000000001 { return identity() }
+    let id = 1.0 / det
+    for i in 0..16 {
+        inv[i] = inv[i] * id
+    }
+    Mat4 { m: inv }
+}
+
+/// Write the 16 floats of `a` into out[at..at+16].
+pub fn Mat4.write(a: Mat4, mut out: [f32], at: u64) {
+    for i in 0..16 {
+        out[at + i] = a.m[i]
+    }
+}
+
+// ------------------------------------------------------------------ hashing & noise
+
+/// Integer hash (lowbias32), wrapping arithmetic.
+@overflow(wrap)
+pub fn hash_u32(x0: u32) -> u32 {
+    let x = x0
+    x ^= x >> 16
+    x *= 0x7feb352d
+    x ^= x >> 15
+    x *= 0x846ca68b
+    x ^= x >> 16
+    x
+}
+
+/// Hash of a 2D lattice point → [0, 1).
+@overflow(wrap)
+pub fn hash2(i: i32, j: i32, seed: u32) -> f32 {
+    let a = i.to_u32() * 73856093
+    let b = j.to_u32() * 19349663
+    let h = hash_u32(a ^ b ^ (seed * 83492791))
+    (h >> 8).to_f32() / 16777216.0
+}
+
+/// Hash of an integer → [0, 1).
+pub fn hash1(n: u32) -> f32 { (hash_u32(n) >> 8).to_f32() / 16777216.0 }
+
+/// Smooth value noise in [0, 1).
+pub fn vnoise(x: f32, y: f32, seed: u32) -> f32 {
+    let fx = x.floor()
+    let fy = y.floor()
+    let i = fx.to_i32()
+    let j = fy.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uy = ty * ty * (3.0 - 2.0 * ty)
+    let a = hash2(i, j, seed)
+    let b = hash2(i + 1, j, seed)
+    let c = hash2(i, j + 1, seed)
+    let d = hash2(i + 1, j + 1, seed)
+    mixf(mixf(a, b, ux), mixf(c, d, ux), uy)
+}
+
+/// Fractal value noise, `oct` octaves, result roughly in [0, 1).
+pub fn fbm(x: f32, y: f32, seed: u32, oct: u32) -> f32 {
+    let s: f32 = 0.0
+    let amp: f32 = 0.5
+    let f: f32 = 1.0
+    let norm: f32 = 0.0
+    for o in 0..oct {
+        s += vnoise(x * f, y * f, seed + o) * amp
+        norm += amp
+        amp *= 0.5
+        f *= 2.03
+    }
+    s / norm
+}
+
+/// Pack an sRGB colour given as 0xRRGGBB into a linear V3.
+pub fn rgb(hex: u32) -> V3 {
+    let r = ((hex >> 16) & 255).to_f32() / 255.0
+    let g = ((hex >> 8) & 255).to_f32() / 255.0
+    let b = (hex & 255).to_f32() / 255.0
+    v3(srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b))
+}
+
+pub fn srgb_to_lin(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}

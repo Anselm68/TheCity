@@ -1,0 +1,611 @@
+// GLSL ES 3.00 sources. A program = HEAD + per-program #defines + COMMON + stage body.
+// Uniform contract (all programs): `uniform vec4 U[33]` filled per frame by frame.blood (see the
+// U_* macros below and docs/blood-renderer.md), `uniform vec4 uP` per draw (PARAM command),
+// samplers T0..T2 (sampler2D, units 0..2) and T3 (sampler2DShadow, unit 3 = shadow map).
+// Vertex attributes: 0 aPos(3) 1 aNrm(3) 2 aCol(3) 3 aAux(2); instanced 4..7 iA..iD (vec4).
+namespace cityrender.shaders
+
+pub const HEAD: str = r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2DShadow;
+"#
+
+pub const COMMON: str = r#"
+uniform vec4 U[33];
+uniform vec4 uP;
+uniform sampler2D T0;
+uniform sampler2D T1;
+uniform sampler2D T2;
+uniform highp sampler2DShadow T3;
+#define U_VP mat4(U[0], U[1], U[2], U[3])
+#define U_LVP mat4(U[4], U[5], U[6], U[7])
+#define U_CAM U[8].xyz
+#define U_TIME U[8].w
+#define U_SUNDIR U[9].xyz
+#define U_NIGHT U[9].w
+#define U_SUNCOL U[10].xyz
+#define U_SHADOWON U[10].w
+#define U_ZENITH U[11].xyz
+#define U_EXPOSURE U[11].w
+#define U_HORIZON U[12].xyz
+#define U_FOGDENS U[12].w
+#define U_HEMIUP U[13].xyz
+#define U_GOLDEN U[13].w
+#define U_HEMIDN U[14].xyz
+#define U_FOGSTART U[14].w
+#define U_VIEWPORT U[15]
+#define U_IVP mat4(U[16], U[17], U[18], U[19])
+#define U_MOONDIR U[20].xyz
+#define U_SNOW U[20].w
+#define U_TINT U[21].xyz
+#define U_WIND U[21].w
+#define U_FOGCOL U[22].xyz
+#define U_SHADOWTEXEL U[22].w
+#define U_LIGHTDIR U[23].xyz
+#define U_DAYNESS U[23].w
+#define U_CROP U[24].xyz
+#define U_CROPAMT U[24].w
+#define U_BLOOM U[25].x
+#define U_VIGNETTE U[25].y
+#define U_SAT U[25].z
+#define U_MINUTE U[25].w
+#define U_LMAP U[26]
+#define U_BURNSTATE U[31]
+#define U_WET U[32].x
+#define U_CLOUD U[32].y
+#define U_RAIN U[32].z
+#define U_COMET U[32].w
+
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), f.x), mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm2(vec2 p) { return vnoise(p) * 0.55 + vnoise(p * 2.07 + 3.7) * 0.3 + vnoise(p * 4.31 + 9.1) * 0.15; }
+vec3 unpackRGB(float c) {
+  float r = floor(c / 65536.0);
+  float g = floor((c - r * 65536.0) / 256.0);
+  float b = c - r * 65536.0 - g * 256.0;
+  return pow(vec3(r, g, b) / 255.0, vec3(2.2));
+}
+vec3 skyColor(vec3 d) {
+  float t = clamp(d.y, 0.0, 1.0);
+  vec3 c = mix(U_HORIZON, U_ZENITH, pow(t, 0.55));
+  // warm glow around the sun at golden hour, cool below the horizon
+  float s = max(dot(d, normalize(U_SUNDIR)), 0.0);
+  c += U_HORIZON * pow(s, 6.0) * (0.25 + U_GOLDEN * 0.9) * (1.0 - U_NIGHT);
+  if (d.y < 0.0) c = mix(U_HORIZON, U_HEMIDN * 1.4, clamp(-d.y * 3.0, 0.0, 1.0));
+  return c;
+}
+vec3 fogColor(vec3 d) {
+  vec3 c = U_FOGCOL;
+  float s = max(dot(normalize(vec3(d.x, 0.0, d.z) + vec3(0.0, 0.001, 0.0)), normalize(vec3(U_SUNDIR.x, 0.0, U_SUNDIR.z))), 0.0);
+  return c + U_HORIZON * pow(s, 4.0) * U_GOLDEN * 0.6 * (1.0 - U_NIGHT);
+}
+// ---- point lights (render/lights.blood): gain of one light record (flicker, dusk, curfew)
+float lightGain(vec4 c) {
+  float g = 1.0;
+  float fl = c.z;
+  if (mod(fl, 2.0) > 0.5) g *= smoothstep(c.w, c.w + 0.15, U_NIGHT);
+  if (mod(floor(fl / 2.0), 2.0) > 0.5) {
+    float h = U_MINUTE * 24.0;
+    float hh = h < 12.0 ? h + 24.0 : h;
+    float bed = 21.8 + fract(c.y * 7.13) * 3.2;
+    float wake = 28.8 + fract(c.y * 3.71) * 1.4;
+    g *= 1.0 - smoothstep(bed, bed + 0.2, hh) * (1.0 - smoothstep(wake, wake + 0.2, hh));
+  }
+  float t = U_TIME;
+  float n = vnoise(vec2(t * 7.0, c.y * 17.0)) * 0.65 + vnoise(vec2(t * 19.0, c.y * 5.3)) * 0.35;
+  return g * (1.0 - c.x * n);
+}
+// Irradiance from all point lights at world point w with normal n, read from the light map
+// (T2 = colour, T1 = direction/height/distance; bound in the main pass only).
+vec3 pointLight(vec3 w, vec3 n) {
+  if (U_LMAP.y < 0.5) return vec3(0.0);
+  vec2 uv = w.xz * U_LMAP.x;
+  vec4 E = texture(T2, uv);
+  if (E.a < 0.0002) return vec3(0.0);
+  vec4 D = texture(T1, uv);
+  float inv = 1.0 / E.a;
+  vec2 dir = D.xy * inv;
+  float ly = D.z * inv;
+  float dh = D.w * inv;
+  float k = length(dir);
+  vec2 dn = dir / max(k, 0.001);
+  vec3 L = normalize(vec3(dn.x * max(dh, 0.05), ly - w.y, dn.y * max(dh, 0.05)));
+  float lam = clamp(dot(n, L) * 0.85 + 0.15, 0.0, 1.0);
+  float omni = clamp(0.55 + 0.45 * n.y * sign(ly - w.y + 0.001), 0.0, 1.0);
+  float shade = mix(omni, lam, clamp(k * 1.4, 0.0, 1.0));
+  // up-facing surfaces (roofs) do not see a lamp hanging below them
+  shade *= 1.0 - clamp(n.y * 2.0, 0.0, 1.0) * smoothstep(-0.05, -0.5, L.y) * 0.85;
+  float dy = w.y - ly;
+  float up = max(dy, 0.0);
+  float va = 1.0 / (1.0 + up * up * 3.5) / (1.0 + max(-dy - 1.4, 0.0) * 1.5);
+  return E.rgb * shade * va * U_LMAP.z;
+}
+// Burning (1) / charred (2) building footprints: U[27..30] = (cx, cz, half x, half z), states in U[31].
+// Returns (char amount, ember glow) at w; `margin` widens the footprint (scorched ground).
+vec2 burnAt(vec3 w, float margin) {
+  vec2 r = vec2(0.0);
+  for (int i = 0; i < 4; i++) {
+    float st = U_BURNSTATE[i];
+    if (st < 0.5) continue;
+    vec4 b = U[27 + i];
+    vec2 q = abs(w.xz - b.xy) - b.zw;
+    float d = max(q.x, q.y);
+    float k = 1.0 - smoothstep(-0.05 - margin * 0.3, 0.3 + margin, d + (vnoise(w.xz * 3.0) - 0.5) * 0.4 * margin);
+    bool burning = st < 1.5;
+    r.x = max(r.x, k * (burning ? 0.78 : 0.9));
+    if (burning) r.y = max(r.y, k);
+  }
+  return r;
+}
+"#
+
+pub const SCENE_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec3 aCol;
+layout(location = 3) in vec2 aAux;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+layout(location = 7) in vec4 iD;
+out vec3 vW;
+out vec3 vN;
+out vec3 vC;
+out vec2 vX;
+out vec4 vI;
+vec3 yawRot(vec3 p, float a) { float c = cos(a), s = sin(a); return vec3(p.x * c + p.z * s, p.y, -p.x * s + p.z * c); }
+vec3 rotX(vec3 p, float a) { float c = cos(a), s = sin(a); return vec3(p.x, p.y * c - p.z * s, p.y * s + p.z * c); }
+void main() {
+  vec3 p = aPos;
+  vec3 n = aNrm;
+  vec3 col = aCol;
+  vX = aAux;
+  vI = vec4(0.0);
+#if defined(MODE_NATURE)
+  natureVertex(p, n, col, vX, vI, iA, iB, iC, iD);
+#elif defined(MODE_PEOPLE)
+  float limb = aAux.x;
+  float flags = iB.w;
+  bool female = mod(floor(flags / 4.0), 2.0) > 0.5;
+  bool hat = mod(floor(flags / 32.0), 2.0) > 0.5;
+  float ph = iB.y;
+  float mv = iB.z;
+  if ((limb > 5.5 && limb < 7.5 && !female) || (limb > 7.5 && !hat)) { p = vec3(0.0, 0.3, 0.0); }
+  float sw = sin(ph);
+  if (limb > 0.5 && limb < 2.5) {
+    float a = (limb < 1.5 ? sw : -sw) * 0.62 * mv;
+    vec3 pv = vec3(0.0, 0.22, 0.0);
+    p = rotX(p - pv, a) + pv;
+    n = rotX(n, a);
+  } else if (limb > 2.5 && limb < 4.5) {
+    float idle = sin(U_TIME * 1.7 + iD.w) * 0.04;
+    float a = (limb < 3.5 ? -sw : sw) * 0.55 * mv + idle;
+    vec3 pv = vec3(0.0, 0.39, 0.0);
+    p = rotX(p - pv, a) + pv;
+    n = rotX(n, a);
+  }
+  if (limb < 0.5 || limb > 2.5) p.y += abs(cos(ph)) * 0.014 * mv;
+  float slot = aAux.y;
+  vec3 sc = slot < 0.5 ? unpackRGB(iC.x) : slot < 1.5 ? unpackRGB(iC.y) : slot < 2.5 ? unpackRGB(iC.z) : slot < 3.5 ? unpackRGB(iC.w) : slot < 4.5 ? unpackRGB(iD.x) : vec3(1.0);
+  col = aCol * sc;
+  p *= iB.x;
+  p = yawRot(p, iA.w);
+  n = yawRot(n, iA.w);
+  p += iA.xyz;
+  vI = vec4(iD.y, 0.0, 0.0, 0.0);
+#elif defined(MODE_WOLF)
+  // wolf: iA = (x, y, z, yaw), iB = (scale, gait phase, moving 0..1, 0); aux = (part, pivot z)
+  float part = aAux.x;
+  float ph = iB.y;
+  float mv = iB.z;
+  if (part > 0.5 && part < 4.5) {
+    float sgn = (part < 1.5 || part > 3.5) ? 1.0 : -1.0;
+    float a = sin(ph) * sgn * (0.15 + 0.4 * mv);
+    vec3 pv = vec3(0.0, 0.22, aAux.y);
+    p = rotX(p - pv, a) + pv;
+    n = rotX(n, a);
+  } else if (part > 4.5 && part < 5.5) {
+    vec3 pv = vec3(0.0, 0.3, aAux.y);
+    p = yawRot(p - pv, sin(U_TIME * 3.0 + iA.x) * 0.25) + pv;
+  }
+  if (part < 0.5 || part > 4.5) p.y += abs(sin(ph)) * 0.012 * mv;
+  p *= iB.x;
+  p = yawRot(p, iA.w);
+  n = yawRot(n, iA.w);
+  p += iA.xyz;
+  vI = iB;
+#elif defined(MODE_RING)
+  p *= iB.x;
+  p += iA.xyz + vec3(0.0, 0.04, 0.0);
+  vI = iD;
+#endif
+  vW = p;
+  vN = n;
+  vC = col;
+#ifdef SHADOW
+  gl_Position = U_LVP * vec4(p, 1.0);
+#else
+  gl_Position = U_VP * vec4(p, 1.0);
+#endif
+}
+"#
+
+pub const SCENE_FS: str = r#"
+in vec3 vW;
+in vec3 vN;
+in vec3 vC;
+in vec2 vX;
+in vec4 vI;
+out vec4 o;
+const vec2 POISSON[8] = vec2[8](vec2(-0.613, 0.617), vec2(0.170, -0.040), vec2(-0.299, -0.792), vec2(0.645, 0.493),
+  vec2(-0.651, -0.169), vec2(0.421, -0.640), vec2(-0.052, 0.884), vec2(0.877, -0.074));
+float shadowAt(vec3 w, vec3 n) {
+  if (U_SHADOWON < 0.5) return 1.0;
+  vec4 s = U_LVP * vec4(w + n * 0.035, 1.0);
+  vec3 q = s.xyz / s.w * 0.5 + 0.5;
+  if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0 || q.z > 1.0) return 1.0;
+  float t = U_SHADOWTEXEL;
+  float rot = hash12(gl_FragCoord.xy) * 6.2831;
+  mat2 R = mat2(cos(rot), -sin(rot), sin(rot), cos(rot));
+  float acc = 0.0;
+  for (int i = 0; i < 8; i++) acc += texture(T3, vec3(q.xy + R * POISSON[i] * t * 1.8, q.z - 0.0009));
+  return acc / 8.0;
+}
+vec3 light(vec3 alb, vec3 n, vec3 V, float sh, float trans, float ao) {
+  // night: colours fade towards a cool grey-blue
+  float lum = dot(alb, vec3(0.3, 0.55, 0.15));
+  alb = mix(alb, vec3(lum) * vec3(0.75, 0.88, 1.2), U_NIGHT * 0.6);
+  vec3 L = normalize(U_LIGHTDIR);
+  float ndl = dot(n, L);
+  float wrap = clamp((ndl + 0.28) / 1.28, 0.0, 1.0);
+  wrap = smoothstep(0.0, 1.0, wrap);
+  vec3 direct = U_SUNCOL * wrap * sh;
+  direct += U_SUNCOL * trans * pow(max(dot(-V, L), 0.0), 2.0) * sh * 0.6;
+  vec3 amb = mix(U_HEMIDN, U_HEMIUP, n.y * 0.5 + 0.5) * ao;
+  // cool, slightly purple shadows (painterly)
+  amb *= mix(vec3(1.0), vec3(0.92, 0.96, 1.12), (1.0 - sh) * (1.0 - U_NIGHT));
+  vec3 c = alb * (direct + amb);
+  c += alb * U_HEMIUP * pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.22;
+  return c;
+}
+// ---- building surfaces (houses.M_PLASTER / M_MASONRY / M_TIMBER): 2D coordinates on a face
+vec2 facePlane(vec3 w, vec3 n) {
+  if (abs(n.y) > 0.7) return w.xz;
+  vec2 t = normalize(vec2(-n.z, n.x) + vec2(1e-5, 0.0));
+  return vec2(dot(w.xz, t), w.y);
+}
+// masonry cell at q (kind 0 rubble, 1 ashlar, 2 brick): x = stone id, y = mortar 0..1, z = edge bevel 0..1
+vec3 masonry(vec2 q, float kind, float fw) {
+  float rh = kind < 0.5 ? 0.062 : (kind < 1.5 ? 0.11 : 0.034);
+  float rw = kind < 0.5 ? 0.1 : (kind < 1.5 ? 0.23 : 0.075);
+  float jm = kind < 0.5 ? 0.009 : (kind < 1.5 ? 0.006 : 0.0045);
+  if (kind < 0.5) q += (vec2(vnoise(q * 11.0), vnoise(q * 11.0 + 5.3)) - 0.5) * 0.045;
+  float row = floor(q.y / rh);
+  float fy = fract(q.y / rh);
+  float off = kind > 1.5 ? mod(row, 2.0) * 0.5 : hash12(vec2(row, 3.1));
+  float wv = kind < 0.5 ? 0.7 + 0.6 * hash12(vec2(row, 7.7)) : 1.0;
+  float x = q.x / (rw * wv) + off;
+  float cell = floor(x);
+  float fx = fract(x);
+  float id = hash12(vec2(cell, row * 1.37 + kind));
+  float e = min(min(fx, 1.0 - fx) * rw * wv, min(fy, 1.0 - fy) * rh);
+  float aa = max(fw, 0.0008);
+  float mortar = 1.0 - smoothstep(jm - aa, jm + aa, e);
+  float bevel = smoothstep(jm, jm + (kind < 0.5 ? 0.02 : 0.012), e);
+  // too fine to resolve: fade to the average
+  float fade = 1.0 - smoothstep(rh * 0.18, rh * 0.45, fw);
+  return vec3(mix(0.5, id, fade), mortar * fade + 0.18 * (1.0 - fade), mix(0.85, bevel, fade));
+}
+vec3 applyFog(vec3 c, vec3 w) {
+  float d = length(U_CAM - w);
+  float f = 1.0 - exp(-max(0.0, d - U_FOGSTART) * U_FOGDENS);
+  return mix(c, fogColor(normalize(w - U_CAM)), clamp(f, 0.0, 1.0));
+}
+void main() {
+#ifdef SHADOW
+#if defined(MODE_NATURE)
+  natureClip(vX);
+#endif
+  o = vec4(1.0);
+#else
+  vec3 n = normalize(vN);
+#if !defined(MODE_WOLF)
+  if (!gl_FrontFacing) n = -n;
+#endif
+  vec3 V = normalize(U_CAM - vW);
+  vec3 alb = vC;
+  float plk = 1.0;
+  vec3 emit = vec3(0.0);
+  float trans = 0.0;
+  float ao = 1.0;
+  float alpha = 1.0;
+#if defined(MODE_TERRAIN)
+  terrainSurface(alb, n, ao, vW, vX, V);
+  // scorched ground around burning / burned houses
+  vec2 bt = burnAt(vW, 1.0);
+  alb *= 1.0 - bt.x * 0.75;
+#elif defined(MODE_STATIC)
+  float mat = vX.x;
+  alb *= 0.94 + 0.12 * vnoise(vW.xz * 2.3 + vW.y * 1.9);
+  if (mat > 1.5 && mat < 2.5) {
+    float snow = U_SNOW * smoothstep(0.35, 0.6, n.y);
+    alb = mix(alb, vec3(0.88, 0.92, 0.97), snow);
+  } else if (mat > 0.5 && mat < 1.5) {
+    bool pane = abs(n.y) < 0.5 && vC.b >= vC.r;
+    float fr = pow(1.0 - max(dot(n, V), 0.0), 3.0);
+    alb = mix(vec3(0.03, 0.045, 0.06), skyColor(reflect(-V, n)) * 0.6, 0.25 + fr * 0.5);
+    // lit windows: each window its own lamp colour, dusk time and bedtime
+    float hw = hash12(floor(vW.xz * 3.0 + vW.y * 2.0) + vX.y * 17.0);
+    float lit = step(0.26, hw);
+    float h24 = U_MINUTE * 24.0;
+    float hh = h24 < 12.0 ? h24 + 24.0 : h24;
+    float bed = 21.6 + fract(hw * 13.7) * 4.2;
+    float wake = 28.6 + fract(hw * 7.31) * 1.6;
+    lit *= 1.0 - smoothstep(bed, bed + 0.15, hh) * (1.0 - smoothstep(wake, wake + 0.15, hh));
+    float on = smoothstep(0.12 + hw * 0.35, 0.25 + hw * 0.35, U_NIGHT);
+    vec3 wc = mix(vec3(1.0, 0.46, 0.14), vec3(1.0, 0.7, 0.36), fract(hw * 5.13));
+    float fl = 0.86 + 0.14 * vnoise(vec2(U_TIME * 2.3, hw * 61.0));
+    // warmer, brighter towards the sill (hearth / candle below the pane)
+    float gy = 0.85 + 0.3 * clamp(1.0 - fract(vW.y * 3.6), 0.0, 1.0);
+    emit = pane ? wc * lit * on * fl * gy * 3.4 : vec3(0.0);
+    alb *= 1.0 - U_NIGHT * 0.6 * (pane ? lit : 0.0);
+  } else if (mat > 3.5 && mat < 4.5 && vI.w > 0.5) {
+    // shared prop kit (fx.leisure PROP_VS): glow gain per instance (iC.z), not lit by point lights
+    emit = alb * vI.y;
+    plk = 0.0;
+  } else if (mat > 3.5 && mat < 4.5) {
+    emit = alb * (0.25 + 3.8 * smoothstep(0.2, 0.45, U_NIGHT)) * (0.9 + 0.1 * vnoise(vec2(U_TIME * 5.0, vW.x * 9.0 + vW.z * 7.0)));
+  }
+  if (mat > 5.5) {
+    vec2 fp = facePlane(vW, n);
+    float fw = length(fwidth(fp));
+    float fine = 1.0 - smoothstep(0.004, 0.02, fw);
+    if (mat < 6.5) {
+      // lime plaster: soft mottling, uneven wash, fine grain, rain streaks and dirt with wear
+      float wear = vX.y;
+      vec2 so = vec2(vC.r * 13.0, vC.g * 7.0);
+      float big = fbm2(fp * 1.5 + so);
+      alb *= 0.8 + 0.34 * big;
+      float wash = fbm2(fp * 0.7 + 11.0 + so);
+      alb *= mix(vec3(0.97, 0.99, 1.02), vec3(1.06, 1.0, 0.9), smoothstep(0.3, 0.8, wash));
+      // trowel texture: small soft bumps lit by the sun
+      float tr = fbm2(fp * 26.0);
+      alb *= 1.0 + (tr - 0.5) * 0.22 * fine;
+      alb *= 1.0 + (vnoise(fp * 90.0) - 0.5) * 0.1 * fine;
+      float st = vnoise(vec2(fp.x * 22.0, fp.y * 1.3 + fp.x * 0.7));
+      float streak = smoothstep(0.62, 0.92, st) * (0.04 + 0.16 * wear) * (0.6 + 0.4 * fine);
+      alb *= 1.0 - streak;
+      float grime = smoothstep(0.5 - 0.25 * wear, 0.85, fbm2(fp * 3.1 + 4.0)) * (0.05 + 0.35 * wear);
+      alb *= 1.0 - 0.12 * wear;
+      alb *= mix(vec3(1.0), vec3(0.86, 0.84, 0.78), grime);
+    } else if (mat < 7.5) {
+      float kind = vX.y < 0.25 ? 0.0 : (vX.y < 0.75 ? 1.0 : 2.0);
+      vec3 mc = masonry(fp, kind, fw);
+      vec3 stone = alb * (0.72 + 0.5 * mc.x) * mix(vec3(1.0), vec3(1.05, 0.98, 0.92), step(0.7, fract(mc.x * 7.3)));
+      if (kind < 0.5) stone *= 0.92 + 0.16 * vnoise(fp * 30.0);
+      vec3 mortarC = kind > 1.5 ? vec3(0.42, 0.39, 0.35) : alb * 0.5 + vec3(0.04, 0.036, 0.03);
+      alb = mix(stone, mortarC, mc.y);
+      ao *= 0.72 + 0.28 * mc.z;
+    } else {
+      // timber: grain along the beam, darker cracks, a little tone per beam
+      float g = vX.y;
+      float along = g > 0.75 ? fp.y : (g < 0.25 ? fp.x : (fp.x + fp.y) * 0.707);
+      float across = g > 0.75 ? fp.x : (g < 0.25 ? fp.y : (fp.x - fp.y) * 0.707);
+      float gr = vnoise(vec2(along * 6.0, across * 110.0));
+      float kn = vnoise(vec2(along * 1.4, across * 4.0));
+      alb *= 0.84 + (0.22 * gr - 0.11) * fine + 0.2 * (kn - 0.5) + 0.12;
+      alb *= 1.0 - 0.3 * smoothstep(0.8, 0.93, vnoise(vec2(along * 2.6, across * 170.0))) * fine;
+    }
+  }
+  // burning / burned houses: soot, glowing embers in the walls
+  vec2 bs = burnAt(vW, 0.0);
+  if (bs.x > 0.001) {
+    float soot = 0.8 + 0.4 * vnoise(vW.xz * 4.0 + vW.y * 3.0);
+    alb *= 1.0 - clamp(bs.x * soot * 1.25, 0.0, 0.93);
+    emit *= 1.0 - bs.x;
+    plk = 1.0 - bs.y * 0.5;
+    // glowing cracks: thin bright veins that breathe
+    float cn = vnoise(vec2(vW.x + vW.z, vW.y * 1.3) * 24.0 + vec2(0.0, U_TIME * 0.4));
+    float cr = smoothstep(0.06, 0.0, abs(cn - 0.5)) * smoothstep(0.5, 0.85, vnoise(vW.xz * 1.7 + vW.y * 1.3 + U_TIME * 0.15));
+    float fl2 = 0.65 + 0.35 * sin(U_TIME * 7.0 + vW.x * 3.0 + vW.y * 2.0);
+    emit += vec3(1.0, 0.32, 0.06) * cr * bs.y * fl2 * 4.0;
+  } else if (mat > 2.5 && mat < 3.5) {
+    alb *= 0.9 + 0.2 * vnoise(vW.xz * 9.0 + vW.y * 7.0);
+  }
+#elif defined(MODE_NATURE)
+  natureSurface(alb, n, trans, ao, emit, vW, vX, vI, V);
+  alb *= 1.0 - 0.18 * U_WET;
+#elif defined(MODE_PEOPLE)
+  float rim = pow(1.0 - max(dot(n, V), 0.0), 2.0);
+  emit = vec3(1.0, 0.8, 0.35) * vI.x * rim * 0.8;
+  ao = 0.95;
+#elif defined(MODE_WOLF)
+  alb *= 0.9 + 0.2 * vnoise(vW.xz * 20.0 + vW.y * 15.0);
+  // silvery moonlit fur rim so the pack reads in the dark
+  emit = vec3(0.32, 0.38, 0.5) * pow(1.0 - max(dot(n, V), 0.0), 3.0) * U_NIGHT * 0.35;
+  if (vX.x > 5.5) { emit = vec3(1.0, 0.78, 0.3) * (0.4 + 3.0 * U_NIGHT); alb *= 0.2; }
+#endif
+  vec3 albP = alb;
+  vec3 c = light(alb, n, V, shadowAt(vW, n), trans, ao) + emit;
+#if !defined(MODE_RING)
+  // point lights keep the true (warm, saturated) colours of what they light
+  c += albP * pointLight(vW, n) * ao * plk;
+#endif
+#if defined(MODE_RING)
+  c = vec3(1.0, 0.82, 0.35) * (1.2 + 0.6 * sin(U_TIME * 4.0));
+  alpha = 0.85 * vI.x;
+#endif
+  o = vec4(applyFog(c, vW), alpha);
+#endif
+}
+"#
+
+pub const WATER_FS: str = r#"
+in vec3 vW;
+in vec3 vN;
+in vec3 vC;
+in vec2 vX;
+in vec4 vI;
+out vec4 o;
+float wh(vec2 q, float t) {
+  return fbm2(q * 1.1 + vec2(t * 0.12, t * 0.07)) + 0.6 * vnoise(q * 3.3 - vec2(t * 0.23, -t * 0.11)) + 0.25 * vnoise(q * 7.7 + vec2(t * 0.4, t * 0.3));
+}
+void main() {
+  vec2 q = vW.xz;
+  float t = U_TIME;
+  float e = 0.04;
+  float h0 = wh(q, t);
+  float hx = wh(q + vec2(e, 0.0), t);
+  float hz = wh(q + vec2(0.0, e), t);
+  vec3 n = normalize(vec3((h0 - hx) * 0.22 / e * 0.1, 1.0, (h0 - hz) * 0.22 / e * 0.1));
+  vec3 V = normalize(U_CAM - vW);
+  float fres = 0.03 + 0.97 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+  vec3 R = reflect(-V, n);
+  vec3 sky = skyColor(R);
+  float depth = vX.x;
+  vec3 shallow = vec3(0.16, 0.32, 0.3);
+  vec3 deep = vec3(0.025, 0.08, 0.11);
+  vec3 amb = mix(U_HEMIDN, U_HEMIUP, 0.8);
+  vec3 body = mix(shallow, deep, smoothstep(0.0, 0.55, depth)) * (amb * 1.1 + U_SUNCOL * 0.25) * (1.0 - U_NIGHT * 0.4);
+  vec3 L = normalize(U_LIGHTDIR);
+  float spec = pow(max(dot(R, L), 0.0), 140.0) * 3.0 + pow(max(dot(R, L), 0.0), 18.0) * 0.12;
+  vec3 c = mix(body, sky * (1.0 - U_NIGHT * 0.5), clamp(fres * 0.85 + 0.08, 0.0, 1.0)) + U_SUNCOL * spec;
+  // soft foam lines at the banks
+  float foam = 1.0 - smoothstep(0.0, 0.1, depth + (vnoise(q * 5.0 + t * 0.6) - 0.5) * 0.06);
+  c = mix(c, vec3(0.85, 0.9, 0.92) * (amb + U_SUNCOL * 0.5), foam * 0.55);
+  // lantern / fire light on and mirrored in the water
+  vec3 pl = pointLight(vW + vec3(0.0, 0.25, 0.0), vec3(0.0, 1.0, 0.0));
+  float glint = 0.6 + 0.8 * vnoise(q * 9.0 + vec2(t * 0.9, -t * 0.6));
+  c += pl * (0.12 + fres * 0.9) * glint;
+  float a = clamp(0.5 + smoothstep(0.0, 0.45, depth) * 0.42 + fres * 0.3, 0.0, 0.96);
+  a *= smoothstep(-0.03, 0.03, depth);
+  float d = length(U_CAM - vW);
+  float f = 1.0 - exp(-max(0.0, d - U_FOGSTART) * U_FOGDENS);
+  c = mix(c, fogColor(-V), clamp(f, 0.0, 1.0));
+  o = vec4(c, a);
+}
+"#
+
+pub const FULL_VS: str = r#"
+out vec2 vUV;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  vUV = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.9999, 1.0);
+}
+"#
+
+pub const SKY_FS: str = r#"
+in vec2 vUV;
+out vec4 o;
+void main() {
+  vec2 ndc = vUV * 2.0 - 1.0;
+  vec4 a = U_IVP * vec4(ndc, -1.0, 1.0);
+  vec4 b = U_IVP * vec4(ndc, 1.0, 1.0);
+  vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+  vec3 c = skyColor(d);
+  vec3 sd = normalize(U_SUNDIR);
+  float s = max(dot(d, sd), 0.0);
+  c += U_SUNCOL * (smoothstep(0.9993, 0.9997, s) * 6.0 + pow(s, 200.0) * 0.6) * (1.0 - U_NIGHT);
+  vec3 md = normalize(U_MOONDIR);
+  float m = max(dot(d, md), 0.0);
+  c += vec3(0.9, 0.95, 1.1) * (smoothstep(0.9990, 0.9994, m) * 2.5 + pow(m, 60.0) * 0.12) * U_NIGHT;
+  // stars
+  vec2 sp = d.xz / max(0.12, d.y + 0.3) * 60.0;
+  float st = step(0.996, hash12(floor(sp))) * smoothstep(0.0, 0.3, d.y);
+  c += vec3(0.8, 0.85, 1.0) * st * U_NIGHT * (0.5 + 0.5 * sin(U_TIME * 2.0 + hash12(floor(sp)) * 40.0));
+  // [Komet] a comet low in the north-western sky, tail pointing away from the horizon
+  if (U_COMET > 0.0) {
+    vec3 ch = normalize(vec3(-0.62, 0.22, -0.75));
+    vec3 t0 = vec3(0.45, 0.55, -0.2);
+    vec3 td = normalize(t0 - ch * dot(t0, ch));
+    float fw = max(dot(d, ch), 0.0);
+    vec3 rel = d - ch * fw;
+    float al = dot(rel, td);
+    float sd2 = length(rel - td * al);
+    float head = pow(fw, 9000.0) * 4.0 + pow(fw, 900.0) * 0.6;
+    float tl = 0.0;
+    if (al > 0.0 && al < 0.38 && fw > 0.9) tl = exp(-sd2 / (0.003 + al * 0.05)) * pow(1.0 - al / 0.38, 1.5) * (0.7 + 0.3 * sin(al * 60.0 - U_TIME * 0.7));
+    c += (vec3(1.0, 0.97, 0.9) * head + vec3(0.7, 0.85, 1.1) * tl) * U_COMET * smoothstep(0.1, 0.55, U_NIGHT);
+  }
+  // soft painterly clouds
+  vec2 cp = d.xz / max(0.08, d.y + 0.15) * 1.3 + vec2(U_TIME * 0.006, U_TIME * 0.003);
+  float cl = smoothstep(0.52, 0.85, fbm2(cp)) * smoothstep(0.0, 0.25, d.y);
+  vec3 ccol = mix(U_HEMIUP * 1.2 + U_SUNCOL * 0.25, U_HORIZON * 1.1, 0.4);
+  c = mix(c, ccol, cl * 0.6);
+  o = vec4(c, 1.0);
+}
+"#
+
+pub const BRIGHT_FS: str = r#"
+in vec2 vUV;
+out vec4 o;
+void main() {
+  vec2 px = U_VIEWPORT.zw;
+  vec3 c = texture(T0, vUV + px * vec2(-1.0, -1.0)).rgb + texture(T0, vUV + px * vec2(1.0, -1.0)).rgb
+         + texture(T0, vUV + px * vec2(-1.0, 1.0)).rgb + texture(T0, vUV + px * vec2(1.0, 1.0)).rgb;
+  c *= 0.25 * U_EXPOSURE;
+  float l = max(c.r, max(c.g, c.b));
+  float th = U_LMAP.w;
+  float k = smoothstep(th, th * 2.1, l);
+  o = vec4(min(c * k, vec3(16.0)), 1.0);
+}
+"#
+
+pub const BLUR_FS: str = r#"
+in vec2 vUV;
+out vec4 o;
+void main() {
+  vec2 d = uP.xy;
+  vec3 c = texture(T0, vUV).rgb * 0.227;
+  c += (texture(T0, vUV + d * 1.385).rgb + texture(T0, vUV - d * 1.385).rgb) * 0.316;
+  c += (texture(T0, vUV + d * 3.231).rgb + texture(T0, vUV - d * 3.231).rgb) * 0.070;
+  o = vec4(c, 1.0);
+}
+"#
+
+pub const COMPOSITE_FS: str = r#"
+in vec2 vUV;
+out vec4 o;
+vec3 aces(vec3 x) {
+  const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+void main() {
+  float night = U_NIGHT;
+  vec3 c = texture(T0, vUV).rgb * U_EXPOSURE;
+  vec3 bl = texture(T1, vUV).rgb;
+  // bloom: tinted slightly warm at night so lanterns get a soft golden halo
+  c += bl * U_BLOOM * mix(vec3(1.0), vec3(1.08, 0.98, 0.86), night);
+  // warmth of the pixel before tone mapping (lantern light vs moonlight)
+  float warm = clamp((c.r - max(c.g * 0.8, c.b)) / (c.r + 0.02) * 2.5, 0.0, 1.0);
+  c = aces(c);
+  float l = dot(c, vec3(0.299, 0.587, 0.114));
+  // day: warm highlights, cool shadows
+  c = mix(c, c * vec3(1.05, 1.0, 0.93), smoothstep(0.45, 1.0, l) * (1.0 - night));
+  c = mix(c * vec3(0.93, 0.97, 1.07), c, smoothstep(0.0, 0.35, l));
+  // night: moonlit blue-teal shadows with lifted blacks, lantern light stays golden and saturated
+  vec3 moon = c * vec3(0.82, 0.95, 1.18) + vec3(0.006, 0.011, 0.024);
+  vec3 lamp = c * vec3(1.06, 0.98, 0.84);
+  c = mix(c, mix(moon, lamp, smoothstep(0.15, 0.6, warm)), night);
+  float sat = mix(U_SAT, U_SAT * 1.12, night * smoothstep(0.2, 0.7, warm));
+  c = mix(vec3(l), c, sat);
+  // gentle S-curve at night for depth
+  c = mix(c, c * c * (3.0 - 2.0 * c), night * 0.25);
+  vec2 uv = vUV - 0.5;
+  c *= mix(1.0, 1.0 - U_VIGNETTE, smoothstep(0.35, 0.95, length(uv * vec2(1.15, 1.0)) * 1.2));
+  c = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+  c += (hash12(gl_FragCoord.xy + fract(U_TIME) * 100.0) - 0.5) / 255.0 * 1.5;
+  o = vec4(c, 1.0);
+}
+"#

@@ -1383,7 +1383,7 @@ export class Gilden {
         yes: "Eine bezahlte Nachtwache zieht nachts mit Laternen durchs Dorf", no: "Keine Nachtwache auf Kosten der Kasse",
         lage: `Im Dorf gibt es ${G.adults(16).filter((a) => G.fit("nachtwache", a) > 0).length} Nachtwächter. Diebstähle in diesem Jahr: ${G.theftYear()[0] + G.theftYear()[1]}. Die Kasse hat ${Math.round(G.s.treasury)} Taler; die Wache kostet etwa 4 Taler pro Wächter und Woche.`,
       }),
-      lean: (a: Agent) => -0.05 + (a.beliefs.Obrigkeit ?? 0) * 0.35 + a.info.temperament.anxiety * 0.35 + (a.memories.slice(0, 12).some((m) => /bestohlen|eingebrochen|Diebstahl|stehlen/.test(m)) ? 0.4 : 0) - (a.coins > 200 ? 0.05 : 0) - (G.isMember("diebe", a) ? 1 : 0) + (a.info.job === "watchman" ? 1 : 0),
+      lean: (a: Agent) => -0.05 + (a.beliefs.Obrigkeit ?? 0) * 0.35 + a.info.temperament.anxiety * 0.35 + (a.memories.slice(0, 12).some((m) => /bestohlen|eingebrochen|Diebstahl|stehlen/.test(m.text)) ? 0.4 : 0) - (a.coins > 200 ? 0.05 : 0) - (G.isMember("diebe", a) ? 1 : 0) + (a.info.job === "watchman" ? 1 : 0),
       apply: (_q: unknown, pass: boolean) => {
         if (!pass) { G.next.nachtwache = G.day() + 90; G.c("nachtwache_abgelehnt"); return "Die Nachtwächter gehen weiter unbezahlt ihre Runden."; }
         if (G.g("nachtwache")) return "";

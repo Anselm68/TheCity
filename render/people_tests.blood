@@ -1,0 +1,61 @@
+namespace cityrender.people
+
+priv fn test_agent(mut a: Vec<f32>, x: f32, flags: f32, ex1: f32, ex2: f32) {
+    a.push(x)
+    a.push(5.0)
+    a.push(x)
+    a.push(5.0)
+    a.push(0.0)
+    a.push(flags)
+    a.push(0.0)
+    a.push(0.5)
+    a.push(14725264.0)
+    a.push(5913120.0)
+    a.push(8018490.0)
+    a.push(4864554.0)
+    a.push(6965802.0)
+    a.push(10.0)
+    a.push(ex1)
+    a.push(ex2)
+}
+
+test "update writes one instance per visible person, then a badge header with badges" {
+    let a: Vec<f32> = []
+    // speaking farmer (job 1, age 30), happy (emotion 1, intensity 7)
+    test_agent(mut a, 3.0, 1.0, 1050497.0, 15451.0)
+    // invisible person
+    test_agent(mut a, 6.0, 0.0, 0.0, 0.0)
+    let st: Vec<f32> = []
+    for k in 0..16 { st.push(0.0) }
+    let cache: Vec<f32> = []
+    for k in 0..64 { cache.push(0.0) }
+    let inst: Vec<f32> = []
+    let all = cityrender.ortho(-1000.0, 1000.0, -1000.0, 1000.0, -1000.0, 1000.0)
+    let (n, nn) = update(a, mut st, cache, 1.0, 0.016, 0.3, -1, -1, all, cityrender.v3(0.0, 0.0, 0.0), 1000.0, mut inst)
+    assert nn == 1
+    assert n == 1
+    let (first, nb) = badge_range(inst)
+    assert first == 2
+    assert nb == 1
+    assert inst[32 + 3] == K_SPEECH
+}
+
+test "look is deterministic and encodes sex / child bits" {
+    let l1 = look(F_FEMALE, 0.3, 1603u32, 14725264.0, 5913120.0, 8018490.0, 4864554.0, 6965802.0)
+    let l2 = look(F_FEMALE, 0.3, 1603u32, 14725264.0, 5913120.0, 8018490.0, 4864554.0, 6965802.0)
+    assert l1.a == l2.a && l1.b == l2.b
+    assert (l1.a & 1) == 1
+    assert (l1.a & 2) == 0
+    let k = look(F_CHILD, 0.7, 523u32, 14725264.0, 5913120.0, 8018490.0, 4864554.0, 6965802.0)
+    assert (k.a & 2) == 2
+}
+
+test "figure mesh has bone / part / slot tags within range" {
+    let m = figure()
+    assert m.vcount() > 1000
+    for k in 0..m.vcount() {
+        let o = k * cityrender.mesh.STRIDE
+        assert m.v[o + 9] < 2600.0
+        assert m.v[o + 10] < 20.0
+    }
+}

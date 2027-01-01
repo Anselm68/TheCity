@@ -101,7 +101,7 @@ Grundsätze:
 - **Fallen die Modelle aus, entscheiden die Regeln.** Ist ein Modell langsam oder nicht erreichbar, entscheiden die Regeln, und für Dialoge gibt es Vorlagen. Die Simulation wartet nie auf ein Modell.
 - **Budgets und Zeitlimits** begrenzen die Zahl der Aufrufe. Über Tempo 25× werden keine KI-Dialoge geschrieben.
 - **Prompts enthalten Wörter und Zahlen**, etwa Temperament, Gewissen, Freunde, Gegner und die Streitfrage. Nichtlineare Teile wie die Gewissenskurve bleiben im Code.
-- Auf Wunsch wird jede Chat-Anfrage mit Prompt, Antwort, Tokens und Antwortzeit **mitgeschrieben** (`data/llm-capture.jsonl`). Das dient als Trainingsdaten für die Destillation. `tools/llm-usage.ts` wertet die Datei aus.
+- Auf Wunsch wird jede Chat-Anfrage mit Prompt, Antwort, Tokens und Antwortzeit **mitgeschrieben** (`data/llm-capture.jsonl`, einzuschalten mit `LLM_CAPTURE=1`). Das dient als Trainingsdaten für die Destillation. `tools/llm-usage.ts` wertet die Datei aus.
 
 ---
 
@@ -213,6 +213,7 @@ Hardware: Wir entwickeln auf einer NVIDIA DGX Spark (GB10, 128 GB gemeinsamer Sp
 | `LLM_MODEL` | `gemma-4-26b` | Modellname für `LLM_URL` |
 | `DIALOG_LLM_URL` | `http://127.0.0.1:8016/v1` | Dialogmodell; `off` schaltet es ab |
 | `DIALOG_LLM_MODEL` | `dorf-dialog` | Modellname für Dialoge |
+| `LLM_CAPTURE` | aus | `1` = jede Chat-Anfrage in `data/llm-capture.jsonl` mitschreiben |
 | `JEV_URL` | `http://127.0.0.1:8013` | Entscheidungsmodell |
 | `JEV_MODEL` | `Jeff-1.1-Qwen-4B` | Modellname für Entscheidungen |
 | `THECITY_ROOT` | Ort des Skripts | Wurzel des Repositorys für die Shell- und Python-Helfer in `ai/` und `tools/` |

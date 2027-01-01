@@ -67,7 +67,7 @@ if (aiOn) {
 } else console.log("[ai] KI aus – nur Regeln und Satzvorlagen");
 // [Monatsbericht] report files in DATA/reports; first start writes the Rückblick (after AI init: may ask Nemotron)
 const REPORTS = join(DATA, "reports");
-CAPTURE.file = join(DATA, "llm-capture.jsonl"); // [LLM-Erfassung]
+if (process.env.LLM_CAPTURE === "1") CAPTURE.file = join(DATA, "llm-capture.jsonl"); // [LLM-Erfassung] [Sparen] now opt-in
 sim.bericht.dir = REPORTS; sim.bericht.dialogLog = join(DATA, "dialogues.jsonl");
 try { sim.bericht.start(); } catch (e) { console.error("[bericht] Rückblick fehlgeschlagen:", e); }
 
@@ -142,17 +142,23 @@ const server = Bun.serve<{ ip: string }, never>({
   hostname: "0.0.0.0",
   port,
   async fetch(req, srv) {
-    const url = new URL(req.url);
+    let url: URL;
+    try { url = new URL(req.url); }
+    catch { // [Scan-Log] malformed request (scanner/bot): note who sent it, answer 400
+      console.log(`[scan] ungültige Anfrage von ${srv.requestIP(req)?.address ?? "?"}: ${req.method} ${String(req.url).slice(0, 80)}`);
+      return new Response("Bad Request", { status: 400 });
+    }
     const p = url.pathname;
     if (p === WS_PATH) {
       if (srv.upgrade(req, { data: { ip: srv.requestIP(req)?.address ?? "?" } })) return undefined; // [Passwort-Härtung] ip for lockout
       return new Response("WebSocket erwartet", { status: 400 });
     }
-    // 3D client is the default; the old 2D client stays reachable at /2d
-    if (p === "/" || p === "/index.html") {
+    // [Blood] the Blood renderer is the default; the old Three.js client stays at /alt, the 2D client at /2d
+    if (p === "/" || p === "/index.html" || p === "/blood" || p === "/alt") {
       const f = join(CLIENT, "index3d.html");
       if (!existsSync(f)) return new Response("client/index3d.html fehlt noch", { status: 503 });
-      return serveFile(f, "text/html; charset=utf-8");
+      const html = await Bun.file(f).text();
+      return new Response(p === "/alt" ? html : html.replace('src="/main.js"', 'src="/mainblood.js"'), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
     if (p === "/2d") {
       const f = join(CLIENT, "index.html");
@@ -161,6 +167,7 @@ const server = Bun.serve<{ ip: string }, never>({
     }
     if (p === "/main.js") return buildClient("main3d.ts");
     if (p === "/main2d.js") return buildClient("main.ts");
+    if (p === "/mainblood.js") return buildClient("blood/main.ts"); // [Blood]
     if (p === "/style.css" || p === "/style3d.css") {
       const f = join(CLIENT, p.slice(1));
       return existsSync(f) ? serveFile(f, "text/css; charset=utf-8") : new Response("", { status: 404 });
@@ -170,7 +177,7 @@ const server = Bun.serve<{ ip: string }, never>({
       const rel = normalize(decodeURIComponent(p.slice("/assets/".length)));
       const f = resolve(CLIENT, "assets", rel);
       if (!f.startsWith(join(CLIENT, "assets") + "/") || !existsSync(f)) return new Response("nicht gefunden", { status: 404 });
-      return serveFile(f);
+      return serveFile(f, f.endsWith(".wasm") ? "application/wasm" : undefined); // [Blood] wasm streaming needs the MIME type
     }
     // [Monatsbericht] read-only: GET /reports (index, newest first), /reports/<id> (JSON), /reports/<id>.md (markdown)
     if (p === "/reports") { // [Wesenbericht] the live report about the being is always listed first
@@ -234,7 +241,9 @@ setInterval(() => {
   last = now;
   const minutes = (dtReal / REAL_SECONDS_PER_VILLAGE_MINUTE) * sim.nightSpeed(); // [Nachtraffer] quiet nights run fast
   sim.advance(minutes, Date.now());
-  for (const m of sim.outbox.splice(0)) server.publish("world", JSON.stringify(m));
+  const out = sim.outbox.splice(0);
+  if (server.subscriberCount("world") === 0) return; // [Sparen] nobody watching: build nothing
+  for (const m of out) server.publish("world", JSON.stringify(m));
   server.publish("world", JSON.stringify(sim.tickMsg()));
 }, 1000 / TICKS_PER_SECOND);
 

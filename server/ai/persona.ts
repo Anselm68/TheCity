@@ -3,6 +3,7 @@
 // the nonlinear conscience curve itself stays in code (brain.ts → conscienceCurve).
 import type { Agent, Sim } from "../sim.ts";
 import { EMO_DE, JOB_DE, SEASON_DE, jobDe } from "../speech.ts";
+import { MEMORY_PREFIX_RE, memoriesForPrompt } from "../memory.ts"; // [Memory]
 
 const lvl = (v: number) => (v < 0.2 ? "sehr gering" : v < 0.4 ? "gering" : v < 0.6 ? "mittel" : v < 0.8 ? "hoch" : "sehr hoch");
 const pole = (v: number, neg: string, pos: string) =>
@@ -15,14 +16,16 @@ export const BELIEF_POLES: Record<string, [string, string]> = {
   Fremde: ["misstraut Fremden", "offen für Fremde"],
   Neues: ["hält am Alten fest", "neugierig auf Neues"],
   Obrigkeit: ["aufmüpfig gegen Obrigkeit", "achtet die Obrigkeit"],
+  Sitte: ["locker in Liebesdingen und Sitte", "streng in Sitte und Anstand"], // [Romance]
 };
 
 export function relLabel(v: number) {
   return v > 0.7 ? "eng verbunden" : v > 0.4 ? "befreundet" : v > 0.15 ? "mag" : v > -0.15 ? "kennt" : v > -0.4 ? "kann nicht gut mit" : "verfeindet mit";
 }
 
-/** Persona text. `present`: other agents relevant to the situation (relationship lines for them). */
-export function persona(sim: Sim, a: Agent, present: Agent[] = [], compact = false): string {
+/** Persona text. `present`: other agents relevant to the situation (relationship lines for them).
+ *  `opts.memories` [Memory]: which memories (memoriesForPrompt); default 1 for compact, "full" otherwise; dialogues use 3. */
+export function persona(sim: Sim, a: Agent, present: Agent[] = [], compact = false, opts: { memories?: "full" | 1 | 3 } = {}): string {
   const i = a.info, t = i.temperament, n = a.needs;
   const age = Math.floor(sim.age(a));
   const tm = sim.time();
@@ -65,7 +68,10 @@ export function persona(sim: Sim, a: Agent, present: Agent[] = [], compact = fal
   if (entw) lines.push(entw);
   const geld = sim.geld?.personaLine(a); // [Geld] Gewohnheiten, Schmuck, Einquartierung, Vogt
   if (geld) lines.push(geld);
-  const mem = a.memories.slice(0, compact ? 1 : 3).map((m) => (compact && m.length > 160 ? m.slice(0, 157) + "…" : m)).map((m) => m.replace(/^J\d+ T\d+: /, ""));
+  const love = sim.naehe?.personaLine(a); // [Romance] a courtship or a secret affair
+  if (love) lines.push(love);
+  const mem = memoriesForPrompt(a.memories, sim.rng, sim.T, opts.memories ?? (compact ? 1 : "full")).map((m) => m.text)
+    .map((m) => (compact && m.length > 160 ? m.slice(0, 157) + "…" : m)).map((m) => m.replace(MEMORY_PREFIX_RE, ""));
   if (mem.length) lines.push("Zuletzt erlebt: " + mem.join(" | "));
   lines.push(`Zeit: Jahr ${tm.year}, Tag ${tm.day}, ${SEASON_DE[tm.season]}, ${hh}:${mm} Uhr${sim.isSunday() ? ", Sonntag" : ""}. Ort: ${sim.placeOf(a)}.`);
   return lines.join("\n");

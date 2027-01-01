@@ -1,0 +1,1285 @@
+// Transport: ox / horse carts with a carter from `cart` messages, hand carts (server trips and
+// villagers carrying ore, charcoal, wood, grain or flour), the trader wagons at the market, the
+// Schmelzofen glow (sparks, smoke, light pool) and hearts above house roofs.
+//
+// Carts follow the server path with a smoothed, continuous heading: the path polyline is
+// box-filtered along its arc length, the cart body trails the hitch on the same path (a real
+// trailer), and the body is tilted in full 3D (pitch + roll) from the ground under its wheels.
+// Everything is stateless per frame: positions are functions of (path, progress, time).
+//
+// Also the shared kit for the other WP3 modules (fx_smithy, fx_money):
+//   * mesh helpers for oriented boxes, tubes, wheels (obox, tube, wheel, …)
+//   * P_RIGID / P_SH_RIGID: instanced rigid meshes, instance = 3x4 matrix + (phase, coat, gait, var)
+//   * P_SPRITE: camera-facing particles (glow, smoke, heart, spark streak, ground light pool)
+//   * Batch: bucketed instance lists → one upload + one draw per mesh
+//
+// fx section (k = 2, fx[4] = offset, fx[5] = floats), packed by client/blood/fx_transport.ts:
+//   header (16): 0 trips 1 hand carts 2 hearts 3 smelting 0..1 4 wagons 5 night-safe reserved
+//   trips:  kind (0 hand, 1 ox, 2 horse), load (0..7), progress 0..1, id, n points, x0 z0 x1 z1 …
+//   hand:   x, z, yaw, load, walk phase, moving 0..1                       (6 floats each)
+//   hearts: building index, age (s), secret 0/1                             (3 floats each)
+namespace cityrender.fx.transport
+
+// ---------------------------------------------------------------- ids (registry range 80..99)
+pub const M_BED: u32 = 80
+pub const M_WHEEL: u32 = 81
+pub const M_BARROW: u32 = 82
+pub const M_BWHEEL: u32 = 83
+pub const M_OX: u32 = 84
+pub const M_HORSE: u32 = 85
+/// loads 86..93: ore, charcoal, logs, grain, flour, iron, tools, nails
+pub const M_LOAD0: u32 = 86
+pub const LOADS: u32 = 8
+pub const M_WAGON: u32 = 94
+pub const I_PEOPLE: u32 = 95
+pub const M_QUAD: u32 = 97
+pub const I_RIGID: u32 = 98
+pub const I_SPRITE: u32 = 99
+
+// programs (module k = 2 → 40..49); fx_smithy and fx_money draw with these as well
+pub const P_RIGID: u32 = 40
+pub const P_SH_RIGID: u32 = 41
+pub const P_SPRITE: u32 = 42
+
+pub const FX_K: u64 = 2
+pub const HEADER: u64 = 16
+pub const HAND_REC: u64 = 6
+pub const HEART_REC: u64 = 3
+
+// sprite kinds (P_SPRITE)
+pub const SP_GLOW: f32 = 0.0
+pub const SP_SMOKE: f32 = 1.0
+pub const SP_HEART: f32 = 2.0
+pub const SP_SPARK: f32 = 3.0
+pub const SP_POOL: f32 = 4.0
+
+// materials of the core scene shader (MODE_STATIC)
+pub const MAT_PLAIN: f32 = 0.0
+pub const MAT_GLASS: f32 = 1.0
+pub const MAT_ROOF: f32 = 2.0
+pub const MAT_STONE: f32 = 3.0
+pub const MAT_GLOW: f32 = 4.0
+pub const MAT_WOOD: f32 = 5.0
+/// aux.y codes of P_RIGID: + COAT = colour from the instance coat; legs 1..4 ox, 5..8 horse
+pub const COAT: f32 = 16.0
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+priv fn white(k: f32) -> cityrender.V3 { v(k, k, k) }
+
+// ================================================================ shared mesh kit
+
+/// Rotate `p` by Euler angles in three.js 'XYZ' order (R = Rx · Ry · Rz).
+pub fn rot(p: cityrender.V3, rx: f32, ry: f32, rz: f32) -> cityrender.V3 {
+    let cz = std.f32.cos(rz)
+    let sz = std.f32.sin(rz)
+    let a = v(p.x * cz - p.y * sz, p.x * sz + p.y * cz, p.z)
+    let cy = std.f32.cos(ry)
+    let sy = std.f32.sin(ry)
+    let b = v(a.x * cy + a.z * sy, a.y, -a.x * sy + a.z * cy)
+    let cx = std.f32.cos(rx)
+    let sx = std.f32.sin(rx)
+    v(b.x, b.y * cx - b.z * sx, b.y * sx + b.z * cx)
+}
+
+/// Oriented box: centre `o`, half-axes ux, uy, uz (right-handed).
+pub fn obox(mut m: cityrender.mesh.Mesh, o: cityrender.V3, ux: cityrender.V3, uy: cityrender.V3, uz: cityrender.V3, col: cityrender.V3) {
+    let p000 = o.sub(ux).sub(uy).sub(uz)
+    let p100 = o.add(ux).sub(uy).sub(uz)
+    let p010 = o.sub(ux).add(uy).sub(uz)
+    let p110 = o.add(ux).add(uy).sub(uz)
+    let p001 = o.sub(ux).sub(uy).add(uz)
+    let p101 = o.add(ux).sub(uy).add(uz)
+    let p011 = o.sub(ux).add(uy).add(uz)
+    let p111 = o.add(ux).add(uy).add(uz)
+    m.quad(p001, p101, p111, p011, col)
+    m.quad(p100, p000, p010, p110, col)
+    m.quad(p101, p100, p110, p111, col)
+    m.quad(p000, p001, p011, p010, col)
+    m.quad(p011, p111, p110, p010, col)
+    m.quad(p000, p100, p101, p001, col.scale(0.7))
+}
+
+/// Box of size (w, h, d) centred at `o`, rotated by Euler angles (three.js order).
+pub fn rbox(mut m: cityrender.mesh.Mesh, o: cityrender.V3, w: f32, h: f32, d: f32, rx: f32, ry: f32, rz: f32, col: cityrender.V3) {
+    let ux = rot(v(w * 0.5, 0.0, 0.0), rx, ry, rz)
+    let uy = rot(v(0.0, h * 0.5, 0.0), rx, ry, rz)
+    let uz = rot(v(0.0, 0.0, d * 0.5), rx, ry, rz)
+    obox(mut m, o, ux, uy, uz, col)
+}
+
+/// Any perpendicular unit vector pair to `d`.
+priv fn perp(d: cityrender.V3) -> (cityrender.V3, cityrender.V3) {
+    let a = if cityrender.absf(d.y) < 0.9 { v(0.0, 1.0, 0.0) } else { v(1.0, 0.0, 0.0) }
+    let u = d.cross(a).norm()
+    let w = d.cross(u).norm()
+    (u, w)
+}
+
+/// Tube (truncated cone) from a (radius r0) to b (radius r1), smooth sides, both ends capped.
+pub fn tube(mut m: cityrender.mesh.Mesh, a: cityrender.V3, b: cityrender.V3, r0: f32, r1: f32, segs: u64, col: cityrender.V3) {
+    let d = b.sub(a).norm()
+    let (u, w) = perp(d)
+    let base = m.vcount().to_u32()
+    for s in 0..(segs + 1) {
+        let t = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let dir = u.scale(std.f32.cos(t)).add(w.scale(std.f32.sin(t)))
+        let n = dir.add(d.scale((r0 - r1) / b.sub(a).length())).norm()
+        m.raw(a.add(dir.scale(r0)), n, col)
+        m.raw(b.add(dir.scale(r1)), n, col)
+    }
+    for s in 0..segs {
+        let k = base + (s * 2).to_u32()
+        m.tri(k, k + 2, k + 3)
+        m.tri(k, k + 3, k + 1)
+    }
+    // caps
+    for e in 0..2 {
+        let p = if e == 0 { a } else { b }
+        let r = if e == 0 { r0 } else { r1 }
+        if r < 0.002 { continue }
+        let n = if e == 0 { d.scale(-1.0) } else { d }
+        let ctr = m.raw(p, n, col)
+        let ring = m.vcount().to_u32()
+        for s in 0..(segs + 1) {
+            let t = s.to_f32() / segs.to_f32() * cityrender.TAU
+            m.raw(p.add(u.scale(std.f32.cos(t) * r)).add(w.scale(std.f32.sin(t) * r)), n, col)
+        }
+        for s in 0..segs {
+            let k = ring + s.to_u32()
+            if e == 0 { m.tri(ctr, k + 1, k) } else { m.tri(ctr, k, k + 1) }
+        }
+    }
+}
+
+/// Rough low-poly lump (rock, ore, coal) centred at `o`.
+pub fn lump(mut m: cityrender.mesh.Mesh, o: cityrender.V3, r: f32, col: cityrender.V3, seed: u32) {
+    m.blob(o, v(r, r * 0.8, r), 3, 5, col, 0.35, 0.65, seed)
+}
+
+/// Spoked wheel around the local X axis (centre at origin): iron tyre, felloe, spokes, hub.
+pub fn wheel(mut m: cityrender.mesh.Mesh, r: f32, w: f32, spokes: u64, wood: cityrender.V3, iron: cityrender.V3) {
+    let segs: u64 = 18
+    let hw = w * 0.5
+    // felloe + tyre: an extruded annulus (outer tread is iron)
+    let r_in = r * 0.78
+    for s in 0..segs {
+        let a0 = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let a1 = (s + 1).to_f32() / segs.to_f32() * cityrender.TAU
+        let c0 = std.f32.cos(a0)
+        let s0 = std.f32.sin(a0)
+        let c1 = std.f32.cos(a1)
+        let s1 = std.f32.sin(a1)
+        // tread (iron)
+        m.quad(v(hw, c0 * r, s0 * r), v(-hw, c0 * r, s0 * r), v(-hw, c1 * r, s1 * r), v(hw, c1 * r, s1 * r), iron)
+        // inner face
+        m.quad(v(-hw, c0 * r_in, s0 * r_in), v(hw, c0 * r_in, s0 * r_in), v(hw, c1 * r_in, s1 * r_in), v(-hw, c1 * r_in, s1 * r_in), wood.scale(0.8))
+        // sides
+        m.quad(v(hw, c0 * r_in, s0 * r_in), v(hw, c0 * r, s0 * r), v(hw, c1 * r, s1 * r), v(hw, c1 * r_in, s1 * r_in), wood)
+        m.quad(v(-hw, c0 * r, s0 * r), v(-hw, c0 * r_in, s0 * r_in), v(-hw, c1 * r_in, s1 * r_in), v(-hw, c1 * r, s1 * r), wood)
+    }
+    // spokes
+    for k in 0..spokes {
+        let a = k.to_f32() / spokes.to_f32() * cityrender.TAU
+        let d = v(0.0, std.f32.cos(a), std.f32.sin(a))
+        tube(mut m, d.scale(r * 0.18), d.scale(r * 0.8), r * 0.07, r * 0.05, 5, wood.scale(0.9))
+    }
+    // hub
+    tube(mut m, v(-w * 0.75, 0.0, 0.0), v(w * 0.75, 0.0, 0.0), r * 0.2, r * 0.2, 8, wood.scale(0.75))
+    tube(mut m, v(w * 0.7, 0.0, 0.0), v(w * 0.9, 0.0, 0.0), r * 0.1, r * 0.08, 6, iron)
+}
+
+/// Camera-facing unit quad for P_SPRITE (corners in aPos.xy).
+pub fn quad_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let n = v(0.0, 0.0, 1.0)
+    let a = m.raw(v(-1.0, -1.0, 0.0), n, white(1.0))
+    let b = m.raw(v(1.0, -1.0, 0.0), n, white(1.0))
+    let cc = m.raw(v(1.0, 1.0, 0.0), n, white(1.0))
+    let d = m.raw(v(-1.0, 1.0, 0.0), n, white(1.0))
+    m.tri(a, b, cc)
+    m.tri(a, cc, d)
+    m
+}
+
+// ================================================================ frames (bases) and instances
+
+/// Orthonormal frame: right (x), up (y), forward (z) and origin.
+@derive(Copy)
+pub struct Basis {
+    x: cityrender.V3
+    y: cityrender.V3
+    z: cityrender.V3
+    o: cityrender.V3
+}
+
+/// Upright frame turned by `yaw` (three.js rotation.y: local +Z → (sin, 0, cos)).
+pub fn yaw_basis(o: cityrender.V3, yaw: f32) -> Basis {
+    let cs = std.f32.cos(yaw)
+    let sn = std.f32.sin(yaw)
+    Basis { x: v(cs, 0.0, -sn), y: v(0.0, 1.0, 0.0), z: v(sn, 0.0, cs), o }
+}
+
+/// Frame that follows the ground: yaw plus pitch / roll from the heights under the four
+/// contact points (half length hl along the heading, half width hw across).
+pub fn ground_basis(cache: [f32], cx: f32, cz: f32, yaw: f32, hl: f32, hw: f32) -> Basis {
+    let fx = std.f32.sin(yaw)
+    let fz = std.f32.cos(yaw)
+    let rx = std.f32.cos(yaw)
+    let rz = -std.f32.sin(yaw)
+    let hf = cityrender.world.cache_height(cache, cx + fx * hl, cz + fz * hl)
+    let hb = cityrender.world.cache_height(cache, cx - fx * hl, cz - fz * hl)
+    let hr = cityrender.world.cache_height(cache, cx + rx * hw, cz + rz * hw)
+    let hl2 = cityrender.world.cache_height(cache, cx - rx * hw, cz - rz * hw)
+    let za = v(fx * 2.0 * hl, hf - hb, fz * 2.0 * hl).norm()
+    let xa0 = v(rx * 2.0 * hw, hr - hl2, rz * 2.0 * hw).norm()
+    let ya = za.cross(xa0).norm()
+    let xa = ya.cross(za).norm()
+    let y = (hf + hb + hr + hl2) * 0.25
+    Basis { x: xa, y: ya, z: za, o: v(cx, y, cz) }
+}
+
+/// local → world point
+pub fn Basis.at(b: Basis, p: cityrender.V3) -> cityrender.V3 {
+    b.o.add(b.x.scale(p.x)).add(b.y.scale(p.y)).add(b.z.scale(p.z))
+}
+
+/// Child frame at local point `p`, rotated about the local X axis by `a` (wheels).
+pub fn Basis.spin_x(b: Basis, p: cityrender.V3, a: f32) -> Basis {
+    let ca = std.f32.cos(a)
+    let sa = std.f32.sin(a)
+    let y = b.y.scale(ca).add(b.z.scale(sa))
+    let z = b.z.scale(ca).sub(b.y.scale(sa))
+    Basis { x: b.x, y, z, o: b.at(p) }
+}
+
+/// Child frame at local point `p`, rotated about the local Z axis by `a` (clock hands, flags).
+pub fn Basis.spin_z(b: Basis, p: cityrender.V3, a: f32) -> Basis {
+    let ca = std.f32.cos(a)
+    let sa = std.f32.sin(a)
+    let x = b.x.scale(ca).add(b.y.scale(sa))
+    let y = b.y.scale(ca).sub(b.x.scale(sa))
+    Basis { x, y, z: b.z, o: b.at(p) }
+}
+
+/// Frame at `o` whose +Z points along `d` (ropes, beams); `up` hint for the Y axis.
+pub fn along(o: cityrender.V3, d: cityrender.V3, up: cityrender.V3) -> Basis {
+    let z = d.norm()
+    let x0 = up.cross(z)
+    let x = if x0.length() < 0.0001 { v(1.0, 0.0, 0.0) } else { x0.norm() }
+    let y = z.cross(x).norm()
+    Basis { x, y, z, o }
+}
+
+/// Child frame at local point `p`, turned about the local Y axis by `a`.
+pub fn Basis.turn_y(b: Basis, p: cityrender.V3, a: f32) -> Basis {
+    let ca = std.f32.cos(a)
+    let sa = std.f32.sin(a)
+    let x = b.x.scale(ca).sub(b.z.scale(sa))
+    let z = b.z.scale(ca).add(b.x.scale(sa))
+    Basis { x, y: b.y, z, o: b.at(p) }
+}
+
+/// Per-frame instance collector: records are tagged with a group (one group = one mesh draw),
+/// then flushed group by group into the shared instance stream.
+pub struct Batch {
+    rec: Vec<f32> = []
+    groups: u64 = 0
+}
+
+pub fn Batch.new(groups: u64) -> Batch { Batch { groups } }
+
+pub fn Batch.count(b: Batch) -> u64 { b.rec.len() / 17 }
+
+/// Rigid instance: frame `bs` with per-axis scale; iD = (phase, coat colour, gait, variation).
+pub fn Batch.rigid(mut b: Batch, g: u64, bs: Basis, sx: f32, sy: f32, sz: f32, phase: f32, coat: f32, gait: f32, vary: f32) {
+    b.rec.push(g.to_f32())
+    b.rec.push(bs.x.x * sx)
+    b.rec.push(bs.y.x * sy)
+    b.rec.push(bs.z.x * sz)
+    b.rec.push(bs.o.x)
+    b.rec.push(bs.x.y * sx)
+    b.rec.push(bs.y.y * sy)
+    b.rec.push(bs.z.y * sz)
+    b.rec.push(bs.o.y)
+    b.rec.push(bs.x.z * sx)
+    b.rec.push(bs.y.z * sy)
+    b.rec.push(bs.z.z * sz)
+    b.rec.push(bs.o.z)
+    b.rec.push(phase)
+    b.rec.push(coat)
+    b.rec.push(gait)
+    b.rec.push(vary)
+}
+
+/// Sprite instance (P_SPRITE): position, size, linear colour, alpha, kind, rotation, extra, seed, velocity.
+pub fn Batch.sprite(mut b: Batch, g: u64, p: cityrender.V3, size: f32, col: cityrender.V3, alpha: f32, kind: f32, rotation: f32, extra: f32, seed: f32, vel: cityrender.V3) {
+    b.rec.push(g.to_f32())
+    b.rec.push(p.x)
+    b.rec.push(p.y)
+    b.rec.push(p.z)
+    b.rec.push(size)
+    b.rec.push(col.x)
+    b.rec.push(col.y)
+    b.rec.push(col.z)
+    b.rec.push(alpha)
+    b.rec.push(kind)
+    b.rec.push(rotation)
+    b.rec.push(extra)
+    b.rec.push(seed)
+    b.rec.push(vel.x)
+    b.rec.push(vel.y)
+    b.rec.push(vel.z)
+    b.rec.push(0.0)
+}
+
+/// Raw 16-float instance (e.g. villager figures for P_PEOPLE).
+pub fn Batch.raw(mut b: Batch, g: u64, d: [f32; 16]) {
+    b.rec.push(g.to_f32())
+    for i in 0..16 {
+        b.rec.push(d[i])
+    }
+}
+
+/// Bucket the records by group into `out`; returns [first, count] per group (instance units).
+pub fn Batch.flush(b: Batch, mut out: Vec<f32>) -> Vec<u64> {
+    let ranges: Vec<u64> = []
+    let n = b.rec.len() / 17
+    let at: u64 = 0
+    for g in 0..b.groups {
+        let first = at
+        for i in 0..n {
+            let r = i * 17
+            if b.rec[r].to_u64() != g { continue }
+            for k in 1..17 {
+                out.push(b.rec[r + k])
+            }
+            at += 1
+        }
+        ranges.push(first)
+        ranges.push(at - first)
+    }
+    ranges
+}
+
+/// Upload the batch (shadow pass only: the first pass of the frame) and return the group ranges.
+/// The upload is skipped when the instance output would overflow (`cap`).
+pub fn Batch.commit(b: Batch, f: cityrender.frame.Frame, pass: u32, buf: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) -> Vec<u64> {
+    if pass != cityrender.frame.PASS_SHADOW {
+        let scratch: Vec<f32> = []
+        return b.flush(mut scratch)
+    }
+    let base = inst.len()
+    let need = b.count() * 16
+    if need == 0 || base + need > f.cap {
+        let scratch: Vec<f32> = []
+        return b.flush(mut scratch)
+    }
+    let ranges = b.flush(mut inst)
+    c.upload(buf, base.to_u32(), need.to_u32())
+    ranges
+}
+
+/// Draw group `g` of a committed batch with mesh `mesh` from instance buffer `buf`.
+pub fn draw_group(mut c: cityrender.cmd.Cmds, ranges: Vec<u64>, g: u64, mesh: u32, buf: u32) {
+    if g * 2 + 1 >= ranges.len() { return }
+    let n = ranges[g * 2 + 1]
+    if n == 0 { return }
+    c.draw(mesh, buf, ranges[g * 2].to_u32(), n.to_u32())
+}
+
+/// Module section k of the fx buffer: (offset, floats); (0, 0) when absent or out of range.
+pub fn section(fx: [f32], k: u64) -> (u64, u64) {
+    if fx.len() < 2 * k + 2 { return (0, 0) }
+    let off = fx[2 * k]
+    let n = fx[2 * k + 1]
+    if off < 0.0 || n <= 0.0 { return (0, 0) }
+    let o = off.to_u64()
+    let l = n.to_u64()
+    if o + l > fx.len() { return (0, 0) }
+    (o, l)
+}
+
+/// Index of the first building of `kind` in the world cache (-1 if none).
+pub fn find_kind(cache: [f32], kind: f32) -> i64 {
+    let nb = cache[cityrender.world.C_NB].to_u64()
+    let ob = cache[cityrender.world.C_OFF_B].to_u64()
+    for i in 0..nb {
+        let o = ob + i * cityrender.world.CB
+        if o + cityrender.world.CB > cache.len() { break }
+        if cityrender.absf(cache[o + 7] - kind) < 0.5 { return i.to_i64() }
+    }
+    -1
+}
+
+/// Cached building box: (x0, z0, x1, z1, y0, top, yaw).
+@derive(Copy)
+pub struct BBox {
+    x0: f32
+    z0: f32
+    x1: f32
+    z1: f32
+    y0: f32
+    top: f32
+    yaw: f32
+}
+
+pub fn bbox(cache: [f32], i: i64) -> BBox {
+    let ob = cache[cityrender.world.C_OFF_B].to_u64()
+    let o = ob + i.to_u64() * cityrender.world.CB
+    if i < 0 || o + 8 > cache.len() { return BBox { x0: 0.0, z0: 0.0, x1: 0.0, z1: 0.0, y0: 0.0, top: 0.0, yaw: 0.0 } }
+    BBox { x0: cache[o], z0: cache[o + 1], x1: cache[o + 2], z1: cache[o + 3], y0: cache[o + 4], top: cache[o + 5], yaw: cache[o + 6] }
+}
+
+/// Building-local frame (origin at the footprint centre on the ground, +Z towards the door).
+pub fn BBox.frame(b: BBox) -> Basis { yaw_basis(v((b.x0 + b.x1) * 0.5, b.y0, (b.z0 + b.z1) * 0.5), b.yaw) }
+/// Local width (across the door side) and depth.
+pub fn BBox.wd(b: BBox) -> (f32, f32) {
+    let sideways = cityrender.absf(std.f32.sin(b.yaw)) > 0.5
+    let w = b.x1 - b.x0
+    let d = b.z1 - b.z0
+    if sideways { (d, w) } else { (w, d) }
+}
+
+pub fn ground(f: cityrender.frame.Frame, x: f32, z: f32) -> f32 { cityrender.world.cache_height(f.cache, x, z) }
+
+/// Pseudo-random in [0, 1) from two integers (stateless particles).
+pub fn rnd2(a: u32, b: u32) -> f32 { cityrender.hash1(a.wrapping_mul(9781).wrapping_add(b.wrapping_mul(6271)).wrapping_add(17)) }
+
+/// fract
+pub fn fract(x: f32) -> f32 { x - x.floor() }
+
+// ================================================================ shaders
+
+pub const RIGID_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec3 aCol;
+layout(location = 3) in vec2 aAux;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+layout(location = 7) in vec4 iD;
+out vec3 vW;
+out vec3 vN;
+out vec3 vC;
+out vec2 vX;
+out vec4 vI;
+vec3 rotX(vec3 p, float a) { float c = cos(a), s = sin(a); return vec3(p.x, p.y * c - p.z * s, p.y * s + p.z * c); }
+void main() {
+  vec3 p = aPos;
+  vec3 n = aNrm;
+  vec3 col = aCol;
+  float code = aAux.y;
+  bool coat = code > 15.5;
+  if (coat) code -= 16.0;
+  if (code > 0.5) {
+    // draught animal legs swing around the hip / shoulder (1..4 ox, 5..8 horse: FL FR BL BR)
+    bool horse = code > 4.5;
+    float leg = horse ? code - 4.0 : code;
+    float py = horse ? 0.42 : 0.36;
+    float pz = leg < 2.5 ? (horse ? 0.22 : 0.24) : (horse ? -0.22 : -0.24);
+    float sgn = (leg < 1.5 || leg > 3.5) ? 1.0 : -1.0;
+    float a = sin(iD.x) * sgn * 0.5 * iD.z;
+    vec3 pv = vec3(0.0, py, pz);
+    p = rotX(p - pv, a) + pv;
+    n = rotX(n, a);
+  }
+  if (coat) col *= unpackRGB(iD.y);
+  col *= 1.0 + iD.w;
+  vec3 w = vec3(dot(iA.xyz, p), dot(iB.xyz, p), dot(iC.xyz, p)) + vec3(iA.w, iB.w, iC.w);
+  vec3 wn = vec3(dot(iA.xyz, n), dot(iB.xyz, n), dot(iC.xyz, n));
+  vW = w;
+  vN = normalize(wn);
+  vC = col;
+  vX = vec2(aAux.x, 0.37);
+  vI = vec4(0.0);
+#ifdef SHADOW
+  gl_Position = U_LVP * vec4(w, 1.0);
+#else
+  gl_Position = U_VP * vec4(w, 1.0);
+#endif
+}
+"#
+
+pub const SPRITE_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+layout(location = 7) in vec4 iD;
+out vec2 vQ;
+out vec4 vCol;
+out vec4 vK;
+out vec3 vW;
+void main() {
+  vec3 c = iA.xyz;
+  float sz = iA.w;
+  float kind = iC.x;
+  vec3 fwd = normalize(c - U_CAM);
+  vec2 q = aPos.xy;
+  vec3 right;
+  vec3 up;
+  if (kind > 3.5) {
+    // light pool on the ground: horizontal
+    right = vec3(1.0, 0.0, 0.0);
+    up = vec3(0.0, 0.0, 1.0);
+  } else if (kind > 2.5) {
+    // spark streak: stretched along the screen-space velocity
+    vec3 d = iD.xyz - fwd * dot(iD.xyz, fwd);
+    float l = length(d);
+    up = l > 1e-5 ? d / l : vec3(0.0, 1.0, 0.0);
+    right = normalize(cross(up, fwd));
+    q.y *= 1.0 + iC.z;
+  } else {
+    right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+    up = cross(right, fwd);
+    float r = iC.y;
+    q = vec2(q.x * cos(r) - q.y * sin(r), q.x * sin(r) + q.y * cos(r));
+  }
+  vec3 w = c + (right * q.x + up * q.y) * sz;
+  vQ = aPos.xy;
+  vCol = iB;
+  vK = iC;
+  vW = w;
+  gl_Position = U_VP * vec4(w, 1.0);
+}
+"#
+
+pub const SPRITE_FS: str = r#"
+in vec2 vQ;
+in vec4 vCol;
+in vec4 vK;
+in vec3 vW;
+out vec4 o;
+float dot2(vec2 v) { return dot(v, v); }
+float sdHeart(vec2 p) {
+  p.x = abs(p.x);
+  if (p.y + p.x > 1.0) return sqrt(dot2(p - vec2(0.25, 0.75))) - sqrt(2.0) / 4.0;
+  return sqrt(min(dot2(p - vec2(0.0, 1.0)), dot2(p - 0.5 * max(p.x + p.y, 0.0)))) * sign(p.x - p.y);
+}
+void main() {
+  float kind = vK.x;
+  float r2 = dot(vQ, vQ);
+  float d = length(U_CAM - vW);
+  float fog = clamp(1.0 - exp(-max(0.0, d - U_FOGSTART) * U_FOGDENS), 0.0, 1.0);
+  vec3 col = vCol.rgb;
+  float a = vCol.a;
+  if (kind < 0.5) {
+    // soft additive glow
+    float g = exp(-r2 * 4.0) * (1.0 - smoothstep(0.7, 1.0, r2));
+    o = vec4(col * g * a * (1.0 - fog), 1.0);
+  } else if (kind < 1.5) {
+    // smoke puff: noisy soft disc, lit by sky + sun, optional ember light from below (vK.z)
+    float n = fbm2(vQ * 1.6 + vec2(vK.w * 13.7, vK.w * 7.1 + U_TIME * 0.15));
+    float m = 1.0 - smoothstep(0.25, 1.0, sqrt(r2) + (n - 0.5) * 0.6);
+    vec3 amb = mix(U_HEMIDN, U_HEMIUP, 0.55 + vQ.y * 0.35);
+    vec3 lit = amb * 1.15 + U_SUNCOL * (0.35 + 0.25 * vQ.y) * (1.0 - U_NIGHT);
+    vec3 c = col * lit + vec3(1.0, 0.42, 0.12) * vK.z * (0.6 - 0.4 * vQ.y);
+    c = mix(c, fogColor(normalize(vW - U_CAM)), fog);
+    o = vec4(c, m * a);
+  } else if (kind < 2.5) {
+    // heart: SDF with a vertical gradient, a highlight and a soft halo
+    vec2 p = vec2(vQ.x * 0.68, vQ.y * 0.68 + 0.5);
+    float h = sdHeart(p);
+    float inside = 1.0 - smoothstep(-0.015, 0.015, h);
+    float halo = exp(-max(h, 0.0) * 16.0) * 0.45;
+    vec3 c = mix(col * 0.55, col * 1.25, clamp(p.y, 0.0, 1.0));
+    float hl = 1.0 - smoothstep(0.0, 0.11, length((p - vec2(-0.26, 0.78)) * vec2(1.0, 1.7)));
+    c = mix(c, vec3(1.0, 0.95, 0.97), hl * 0.6);
+    c *= 1.0 + 0.6 * U_NIGHT;
+    o = vec4(c * 1.4, max(inside, halo) * a);
+  } else if (kind < 3.5) {
+    // spark streak (additive, hot core)
+    float g = exp(-(vQ.x * vQ.x * 5.0 + vQ.y * vQ.y * 1.1) * 2.2);
+    vec3 c = mix(col, vec3(1.0, 0.95, 0.8) * 2.0, exp(-r2 * 6.0));
+    o = vec4(c * g * a * (1.0 - fog), 1.0);
+  } else {
+    // light pool on the ground (additive)
+    float g = exp(-r2 * 2.8) * (1.0 - smoothstep(0.6, 1.0, r2));
+    o = vec4(col * g * a * (1.0 - fog), 1.0);
+  }
+}
+"#
+
+/// Programs of this module (bodies; HEAD + COMMON are prepended by the registry).
+pub fn program(id: u32, stage: u32) -> str {
+    if id == P_RIGID || id == P_SH_RIGID {
+        let out = if id == P_SH_RIGID { "#define SHADOW\n#define MODE_STATIC\n" } else { "#define MODE_STATIC\n" }
+        out.push(if stage == 0 { RIGID_VS } else { cityrender.shaders.SCENE_FS })
+        return out
+    }
+    if id == P_SPRITE {
+        if stage == 0 { return SPRITE_VS.clone() }
+        return SPRITE_FS.clone()
+    }
+    ""
+}
+
+// ================================================================ meshes
+
+const WOOD: u32 = 0x8a6038
+const DARKW: u32 = 0x5e3f27
+const IRON: u32 = 0x3a3a3c
+
+/// Ox cart bed, local: +Z forward (drawbar), axle at y 0.24 / z 0.05; body centre at the origin.
+pub fn bed_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(MAT_WOOD, 0.0)
+    let wood = c(WOOD)
+    let dark = c(DARKW)
+    // floor planks with small gaps and tone variation
+    for k in 0..6 {
+        let x = -0.26 + k.to_f32() * 0.104
+        let tone = 0.88 + cityrender.hash1(k.to_u32() + 40) * 0.22
+        m.box(v(x - 0.05, 0.29, -0.5), v(x + 0.05, 0.335, 0.5), wood.scale(tone))
+    }
+    // frame beams under the floor
+    m.box(v(-0.3, 0.25, -0.48), v(-0.24, 0.29, 0.48), dark)
+    m.box(v(0.24, 0.25, -0.48), v(0.3, 0.29, 0.48), dark)
+    // side boards (two planks), front and back boards
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -1.0 } else { 1.0 }
+        m.box(v(sx * 0.31 - 0.02, 0.335, -0.5), v(sx * 0.31 + 0.02, 0.42, 0.5), wood.scale(0.92))
+        m.box(v(sx * 0.31 - 0.02, 0.43, -0.48), v(sx * 0.31 + 0.02, 0.5, 0.48), wood.scale(1.02))
+        // stakes
+        for k in 0..4 {
+            let z = -0.42 + k.to_f32() * 0.28
+            m.box(v(sx * 0.33 - 0.022, 0.26, z - 0.022), v(sx * 0.33 + 0.022, 0.53, z + 0.022), dark)
+        }
+    }
+    m.box(v(-0.31, 0.335, -0.52), v(0.31, 0.47, -0.48), wood.scale(0.95))
+    m.box(v(-0.31, 0.335, 0.48), v(0.31, 0.43, 0.52), wood.scale(0.95))
+    // axle + axle blocks
+    m.aux(MAT_PLAIN, 0.0)
+    tube(mut m, v(-0.4, 0.24, 0.05), v(0.4, 0.24, 0.05), 0.026, 0.026, 6, c(IRON))
+    m.aux(MAT_WOOD, 0.0)
+    m.box(v(-0.3, 0.21, 0.0), v(-0.22, 0.29, 0.1), dark)
+    m.box(v(0.22, 0.21, 0.0), v(0.3, 0.29, 0.1), dark)
+    // drawbar (Deichsel) to the yoke of the animal, slightly rising
+    rbox(mut m, v(0.0, 0.31, 0.92), 0.05, 0.05, 0.9, -0.06, 0.0, 0.0, dark)
+    // a little seat board across the front
+    m.box(v(-0.24, 0.5, 0.36), v(0.24, 0.53, 0.46), wood.scale(1.08))
+    m
+}
+
+/// Wheelbarrow frame: wheel at the front (+Z), handles towards the back (-Z).
+pub fn barrow_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(MAT_WOOD, 0.0)
+    let wood = c(WOOD)
+    let dark = c(DARKW)
+    rbox(mut m, v(0.0, 0.17, 0.02), 0.3, 0.025, 0.36, 0.0, 0.0, 0.0, wood)
+    rbox(mut m, v(-0.15, 0.215, 0.02), 0.025, 0.1, 0.36, 0.0, 0.0, 0.18, wood.scale(0.95))
+    rbox(mut m, v(0.15, 0.215, 0.02), 0.025, 0.1, 0.36, 0.0, 0.0, -0.18, wood.scale(0.95))
+    rbox(mut m, v(0.0, 0.215, 0.2), 0.3, 0.1, 0.025, -0.2, 0.0, 0.0, wood.scale(1.05))
+    rbox(mut m, v(0.0, 0.21, -0.16), 0.3, 0.08, 0.025, 0.0, 0.0, 0.0, wood.scale(1.05))
+    rbox(mut m, v(-0.11, 0.17, -0.06), 0.025, 0.025, 0.62, -0.2, 0.0, 0.0, dark)
+    rbox(mut m, v(0.11, 0.17, -0.06), 0.025, 0.025, 0.62, -0.2, 0.0, 0.0, dark)
+    rbox(mut m, v(-0.1, 0.08, -0.08), 0.02, 0.12, 0.02, 0.0, 0.0, 0.0, dark)
+    rbox(mut m, v(0.1, 0.08, -0.08), 0.02, 0.12, 0.02, 0.0, 0.0, 0.0, dark)
+    // wheel fork
+    rbox(mut m, v(-0.05, 0.12, 0.23), 0.018, 0.018, 0.12, 0.5, 0.0, 0.0, dark)
+    rbox(mut m, v(0.05, 0.12, 0.23), 0.018, 0.018, 0.12, 0.5, 0.0, 0.0, dark)
+    m
+}
+
+pub fn wheel_mesh(r: f32, w: f32, spokes: u64) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(MAT_WOOD, 0.0)
+    wheel(mut m, r, w, spokes, c(0x7a5432), c(IRON))
+    m
+}
+
+/// Ox, local +Z forward, hooves on y = 0. Coat-coloured parts take the instance colour.
+pub fn ox_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let coat = white(0.95)
+    m.aux(MAT_PLAIN, COAT)
+    // barrel body, heavy shoulders, rump
+    m.blob(v(0.0, 0.44, -0.04), v(0.165, 0.16, 0.34), 7, 12, coat, 0.04, 0.7, 11)
+    m.blob(v(0.0, 0.47, 0.17), v(0.155, 0.16, 0.17), 6, 10, coat, 0.04, 0.75, 12)
+    m.blob(v(0.0, 0.47, -0.25), v(0.14, 0.13, 0.13), 6, 10, coat, 0.04, 0.8, 13)
+    // dewlap + neck
+    m.blob(v(0.0, 0.4, 0.33), v(0.075, 0.12, 0.1), 5, 8, coat.scale(0.95), 0.02, 0.8, 14)
+    // head (slightly lowered), muzzle
+    m.blob(v(0.0, 0.43, 0.46), v(0.085, 0.085, 0.12), 6, 9, coat.scale(0.9), 0.03, 0.8, 15)
+    m.aux(MAT_PLAIN, 0.0)
+    m.blob(v(0.0, 0.4, 0.56), v(0.07, 0.06, 0.055), 5, 8, c(0x6a5a50), 0.02, 0.85, 16)
+    // horns: pale, curving out and up
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -1.0 } else { 1.0 }
+        tube(mut m, v(sx * 0.06, 0.49, 0.45), v(sx * 0.15, 0.52, 0.47), 0.018, 0.013, 5, c(0xe8dcc0))
+        tube(mut m, v(sx * 0.15, 0.52, 0.47), v(sx * 0.18, 0.59, 0.46), 0.013, 0.004, 5, c(0xd8c8a8))
+        // ears
+        m.aux(MAT_PLAIN, COAT)
+        rbox(mut m, v(sx * 0.1, 0.47, 0.41), 0.07, 0.02, 0.04, 0.0, 0.0, sx * 0.4, coat.scale(0.85))
+        m.aux(MAT_PLAIN, 0.0)
+        // eyes
+        m.blob(v(sx * 0.07, 0.46, 0.5), v(0.012, 0.012, 0.012), 2, 4, c(0x141010), 0.0, 1.0, 17)
+    }
+    // legs (pivot y 0.36, z ±0.24) with dark hooves
+    for k in 0..4 {
+        let front = k < 2
+        let sx: f32 = if k % 2 == 0 { -0.095 } else { 0.095 }
+        let z: f32 = if front { 0.24 } else { -0.24 }
+        let code = (k + 1).to_f32()
+        m.aux(MAT_PLAIN, COAT + code)
+        tube(mut m, v(sx, 0.4, z), v(sx, 0.07, z + 0.01), 0.048, 0.033, 6, coat.scale(0.9))
+        m.aux(MAT_PLAIN, code)
+        tube(mut m, v(sx, 0.07, z + 0.01), v(sx, 0.0, z + 0.015), 0.036, 0.04, 6, c(0x2a221c))
+    }
+    // tail with a tuft
+    m.aux(MAT_PLAIN, COAT)
+    tube(mut m, v(0.0, 0.53, -0.37), v(0.0, 0.26, -0.41), 0.016, 0.012, 5, coat.scale(0.85))
+    m.aux(MAT_PLAIN, 0.0)
+    m.blob(v(0.0, 0.24, -0.41), v(0.025, 0.05, 0.025), 3, 5, c(0x3a2c22), 0.2, 0.9, 18)
+    // wooden yoke over the neck
+    m.aux(MAT_WOOD, 0.0)
+    rbox(mut m, v(0.0, 0.6, 0.31), 0.42, 0.05, 0.06, 0.0, 0.0, 0.0, c(0x6a4a2e))
+    tube(mut m, v(-0.17, 0.6, 0.31), v(-0.17, 0.42, 0.33), 0.012, 0.012, 4, c(0x4a3424))
+    tube(mut m, v(0.17, 0.6, 0.31), v(0.17, 0.42, 0.33), 0.012, 0.012, 4, c(0x4a3424))
+    m
+}
+
+/// Horse (lighter loads): slimmer body, arched neck, mane, collar.
+pub fn horse_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let coat = white(0.95)
+    m.aux(MAT_PLAIN, COAT)
+    m.blob(v(0.0, 0.5, -0.03), v(0.125, 0.13, 0.31), 7, 12, coat, 0.03, 0.72, 21)
+    m.blob(v(0.0, 0.52, 0.17), v(0.12, 0.13, 0.13), 6, 10, coat, 0.03, 0.75, 22)
+    m.blob(v(0.0, 0.53, -0.22), v(0.12, 0.12, 0.12), 6, 10, coat, 0.03, 0.8, 23)
+    // neck rising forward, head angled down
+    tube(mut m, v(0.0, 0.55, 0.22), v(0.0, 0.74, 0.37), 0.075, 0.055, 8, coat)
+    m.blob(v(0.0, 0.73, 0.45), v(0.05, 0.06, 0.12), 5, 9, coat.scale(0.95), 0.02, 0.85, 24)
+    m.aux(MAT_PLAIN, 0.0)
+    m.blob(v(0.0, 0.7, 0.54), v(0.04, 0.045, 0.04), 4, 6, c(0x3a2e28), 0.02, 0.9, 25)
+    // mane + forelock, ears, eyes
+    m.blob(v(0.0, 0.7, 0.31), v(0.025, 0.08, 0.1), 4, 6, c(0x2a201a), 0.15, 0.8, 26)
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -1.0 } else { 1.0 }
+        m.aux(MAT_PLAIN, COAT)
+        rbox(mut m, v(sx * 0.03, 0.8, 0.41), 0.022, 0.06, 0.018, 0.0, 0.0, sx * 0.25, coat.scale(0.9))
+        m.aux(MAT_PLAIN, 0.0)
+        m.blob(v(sx * 0.045, 0.75, 0.47), v(0.011, 0.011, 0.011), 2, 4, c(0x101010), 0.0, 1.0, 27)
+    }
+    // legs (pivot y 0.42, z ±0.22): slim, dark socks and hooves
+    for k in 0..4 {
+        let front = k < 2
+        let sx: f32 = if k % 2 == 0 { -0.07 } else { 0.07 }
+        let z: f32 = if front { 0.22 } else { -0.22 }
+        let code = (k + 5).to_f32()
+        m.aux(MAT_PLAIN, COAT + code)
+        tube(mut m, v(sx, 0.46, z), v(sx, 0.08, z + 0.01), 0.035, 0.022, 6, coat.scale(0.9))
+        m.aux(MAT_PLAIN, code)
+        tube(mut m, v(sx, 0.08, z + 0.01), v(sx, 0.0, z + 0.015), 0.026, 0.03, 6, c(0x221a16))
+    }
+    // flowing tail
+    tube(mut m, v(0.0, 0.58, -0.33), v(0.0, 0.46, -0.42), 0.03, 0.035, 5, c(0x2a201a))
+    tube(mut m, v(0.0, 0.46, -0.42), v(0.0, 0.25, -0.44), 0.035, 0.012, 5, c(0x2a201a))
+    // leather collar and harness straps
+    tube(mut m, v(0.0, 0.62, 0.27), v(0.0, 0.6, 0.3), 0.1, 0.1, 10, c(0x4a2e1e))
+    rbox(mut m, v(0.0, 0.55, -0.02), 0.27, 0.035, 0.05, 0.0, 0.0, 0.0, c(0x3a2418))
+    m
+}
+
+/// Loads in the hand-cart bed frame (bed floor at y ≈ 0.19); the ox cart scales them up.
+pub fn load_mesh(l: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(MAT_PLAIN, 0.0)
+    if l == 0 || l == 1 {
+        // ore (rust-brown lumps) / charcoal (sacks + black lumps)
+        if l == 1 {
+            for i in 0..3 {
+                let x = -0.07 + i.to_f32() * 0.07
+                let top: f32 = if i == 1 { 0.05 } else { 0.0 }
+                m.blob(v(x, 0.25 + top, -0.06 + i.to_f32() * 0.06), v(0.076, 0.094, 0.072), 5, 8, c(if i == 1 { 0x3a332a } else { 0x5a4a38 }), 0.08, 0.7, 30 + i.to_u32())
+            }
+        }
+        let cols: [u32; 4] = if l == 0 { [0xa0623c, 0xb07448, 0x7e5a46, 0x965232] } else { [0x161412, 0x222020, 0x1a1816, 0x2a2624] }
+        let n: u32 = if l == 0 { 14 } else { 6 }
+        for i in 0..n {
+            let a = i.to_f32() * 2.39996
+            let r = 0.12 * std.f32.sqrt((i.to_f32() + 0.5) / n.to_f32())
+            let y = 0.22 + (1.0 - r / 0.12) * 0.06 + cityrender.hash1(i + 50) * 0.02
+            let s: f32 = if l == 0 { 0.05 } else { 0.03 }
+            lump(mut m, v(std.f32.cos(a) * r, y, 0.02 + std.f32.sin(a) * r * 1.2), s * (0.8 + cityrender.hash1(i + 70) * 0.5), c(cols[(i % 4).to_u64()]), i + l * 31)
+        }
+    } else if l == 2 {
+        // logs with light cut ends
+        for i in 0..5 {
+            let x = -0.08 + (i % 3).to_f32() * 0.08
+            let y = 0.225 + (i / 3).to_f32() * 0.06
+            let col = c(if i % 2 == 1 { 0x7d5434 } else { 0x8a6038 })
+            tube(mut m, v(x, y, -0.2), v(x, y, 0.24), 0.035, 0.035, 7, col)
+            m.blob(v(x, y, 0.242), v(0.03, 0.03, 0.004), 2, 6, c(0xc9a070), 0.0, 1.0, 40)
+            m.blob(v(x, y, -0.202), v(0.03, 0.03, 0.004), 2, 6, c(0xc9a070), 0.0, 1.0, 41)
+        }
+    } else if l == 3 {
+        // sheaves: straw bundle, binding band, ears
+        for i in 0..4 {
+            let x = -0.06 + (i % 2).to_f32() * 0.12
+            let y = 0.24 + (i / 2).to_f32() * 0.06
+            let tilt = (if i % 2 == 1 { 1.0 } else { -1.0 }) * 0.08
+            let a = v(x + tilt * 0.2, y, -0.17)
+            let b = v(x - tilt * 0.2, y, 0.13)
+            tube(mut m, a, b, 0.03, 0.045, 7, c(0xcfae5a))
+            tube(mut m, b, b.add(v(0.0, 0.0, 0.1)), 0.045, 0.06, 7, c(0xe6c878))
+            tube(mut m, v(x, y, -0.03), v(x, y, 0.0), 0.049, 0.049, 7, c(0x7a5a30))
+        }
+    } else if l == 4 {
+        // flour sacks with a tied top
+        for i in 0..3 {
+            let x = -0.07 + i.to_f32() * 0.07
+            let top: f32 = if i == 1 { 0.05 } else { 0.0 }
+            let p = v(x, 0.25 + top, -0.06 + i.to_f32() * 0.06)
+            m.blob(p, v(0.077, 0.094, 0.072), 5, 8, c(0xece4d4), 0.06, 0.75, 45 + i.to_u32())
+            m.blob(p.add(v(0.0, 0.09, 0.0)), v(0.025, 0.02, 0.025), 2, 5, c(0xc8b898), 0.1, 0.9, 48)
+        }
+    } else if l == 5 {
+        // iron bars
+        for i in 0..5 {
+            let x = -0.08 + (i % 3).to_f32() * 0.08
+            let y = 0.2 + (i / 3).to_f32() * 0.035
+            m.box(v(x - 0.025, y - 0.015, -0.13), v(x + 0.025, y + 0.015, 0.17), c(0x5a5c60))
+        }
+    } else if l == 6 {
+        // tools: a crate with handles sticking out, an axe head
+        m.aux(MAT_WOOD, 0.0)
+        m.box(v(-0.11, 0.19, -0.1), v(0.11, 0.29, 0.14), c(0xa07448))
+        for i in 0..3 {
+            let x = -0.05 + i.to_f32() * 0.05
+            let a = 0.5 + i.to_f32() * 0.1
+            tube(mut m, v(x, 0.25, 0.0), v(x, 0.25 + std.f32.cos(a) * 0.32, std.f32.sin(a) * 0.32), 0.012, 0.012, 4, c(0x8a6a44))
+        }
+        m.aux(MAT_PLAIN, 0.0)
+        rbox(mut m, v(0.0, 0.47, 0.13), 0.12, 0.03, 0.02, 0.5, 0.0, 0.0, c(0x8c9096))
+    } else {
+        // nails: a small barrel and a crate
+        m.aux(MAT_WOOD, 0.0)
+        m.cylinder(v(-0.05, 0.18, 0.02), 0.07, 0.07, 0.14, 10, c(0x8a5a33))
+        m.box(v(0.03, 0.18, -0.04), v(0.13, 0.26, 0.08), c(0xa07448))
+        m.aux(MAT_PLAIN, 0.0)
+        m.cylinder(v(-0.05, 0.32, 0.02), 0.066, 0.066, 0.008, 10, c(0x4a4a4a))
+        m.cylinder(v(-0.05, 0.21, 0.02), 0.072, 0.072, 0.012, 10, c(0x3a3a3a))
+        m.cylinder(v(-0.05, 0.28, 0.02), 0.072, 0.072, 0.012, 10, c(0x3a3a3a))
+    }
+    m
+}
+
+/// Covered trader wagon (parked; the horse is a separate instance), local +Z forward.
+pub fn wagon_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(MAT_WOOD, 0.0)
+    let wood = c(0x6a4a2e)
+    m.box(v(-0.24, 0.2, -0.42), v(0.24, 0.27, 0.42), wood)
+    m.box(v(-0.25, 0.27, -0.43), v(-0.21, 0.36, 0.43), wood.scale(1.1))
+    m.box(v(0.21, 0.27, -0.43), v(0.25, 0.36, 0.43), wood.scale(1.1))
+    rbox(mut m, v(0.0, 0.22, 0.72), 0.035, 0.035, 0.6, -0.05, 0.0, 0.0, c(DARKW))
+    // canvas cover on hoops (half cylinder along Z), slightly sagging between the hoops
+    m.aux(MAT_PLAIN, 0.0)
+    let canvas = c(0xe8dcc0)
+    let segs: u64 = 10
+    let rings: u64 = 8
+    let base = m.vcount().to_u32()
+    for j in 0..(rings + 1) {
+        let z = -0.4 + j.to_f32() / rings.to_f32() * 0.8
+        let hoop = std.f32.cos(j.to_f32() / 2.0 * cityrender.PI)
+        let sag = 1.0 - 0.04 * (1.0 - hoop * hoop)
+        for s in 0..(segs + 1) {
+            let a = s.to_f32() / segs.to_f32() * cityrender.PI
+            let n = v(std.f32.cos(a), std.f32.sin(a), 0.0)
+            let r = 0.25 * sag
+            let tone = 0.92 + 0.08 * hoop * hoop
+            m.raw(v(n.x * r, 0.34 + n.y * r * 1.2, z), n, canvas.scale(tone))
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for j in 0..rings {
+        for s in 0..segs {
+            let a = base + j.to_u32() * row + s.to_u32()
+            m.tri(a, a + 1, a + row)
+            m.tri(a + 1, a + row + 1, a + row)
+        }
+    }
+    // front / back openings: dark inside
+    m.tri3(v(0.24, 0.34, 0.399), v(-0.24, 0.34, 0.399), v(0.0, 0.62, 0.399), c(0x2a2018))
+    m.tri3(v(-0.24, 0.34, -0.399), v(0.24, 0.34, -0.399), v(0.0, 0.62, -0.399), c(0x2a2018))
+    // wheels
+    m.aux(MAT_WOOD, 0.0)
+    let save = m.vcount()
+    for k in 0..4 {
+        let sx: f32 = if k % 2 == 0 { -0.27 } else { 0.27 }
+        let sz: f32 = if k < 2 { 0.27 } else { -0.27 }
+        let start = m.vcount()
+        wheel(mut m, 0.15, 0.04, 6, c(0x7a5432), c(IRON))
+        for vi in start..m.vcount() {
+            let b = vi * cityrender.mesh.STRIDE
+            m.v[b] = m.v[b] + sx
+            m.v[b + 1] = m.v[b + 1] + 0.15
+            m.v[b + 2] = m.v[b + 2] + sz
+        }
+    }
+    let _ = save
+    m
+}
+
+/// Static scene build: all meshes of the module (instances are per frame).
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    cityrender.mesh.emit_mesh(mut out, M_BED, bed_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_WHEEL, wheel_mesh(0.24, 0.06, 8))
+    cityrender.mesh.emit_mesh(mut out, M_BARROW, barrow_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_BWHEEL, wheel_mesh(0.09, 0.05, 5))
+    cityrender.mesh.emit_mesh(mut out, M_OX, ox_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_HORSE, horse_mesh())
+    for l in 0..LOADS {
+        cityrender.mesh.emit_mesh(mut out, M_LOAD0 + l, load_mesh(l))
+    }
+    cityrender.mesh.emit_mesh(mut out, M_WAGON, wagon_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_QUAD, quad_mesh())
+}
+
+// ================================================================ path following
+
+/// Cumulative arc lengths of a path stored as x z pairs at fx[at ..].
+pub fn path_cum(fx: [f32], at: u64, n: u64) -> Vec<f32> {
+    let cum: Vec<f32> = [0.0]
+    for k in 1..n {
+        let dx = fx[at + k * 2] - fx[at + k * 2 - 2]
+        let dz = fx[at + k * 2 + 1] - fx[at + k * 2 - 1]
+        cum.push(cum[k - 1] + std.f32.sqrt(dx * dx + dz * dz))
+    }
+    cum
+}
+
+/// Point at arc length s on the polyline (extrapolated along the end segments outside [0, L]).
+pub fn path_at(fx: [f32], at: u64, n: u64, cum: [f32], s: f32) -> (f32, f32) {
+    if n < 2 { return (fx[at], fx[at + 1]) }
+    let L = cum[n - 1]
+    // segment index k: cum[k-1] <= s < cum[k]
+    let k: u64 = 1
+    if s >= L { k = n - 1 } else {
+        loop {
+            if k >= n - 1 || cum[k] > s { break }
+            k += 1
+        }
+    }
+    let s0 = cum[k - 1]
+    let s1 = cum[k]
+    let u = if s1 > s0 { (s - s0) / (s1 - s0) } else { 0.0 }
+    let x0 = fx[at + (k - 1) * 2]
+    let z0 = fx[at + (k - 1) * 2 + 1]
+    let x1 = fx[at + k * 2]
+    let z1 = fx[at + k * 2 + 1]
+    (x0 + (x1 - x0) * u, z0 + (z1 - z0) * u)
+}
+
+/// Box-filtered path point: the stair-step tile corners become diagonals and soft curves,
+/// the heading (derivative) is continuous.
+pub fn smooth_at(fx: [f32], at: u64, n: u64, cum: [f32], s: f32) -> (f32, f32) {
+    let w: f32 = 0.7
+    let taps: u64 = 9
+    let sx: f32 = 0.0
+    let sz: f32 = 0.0
+    let wsum: f32 = 0.0
+    for i in 0..taps {
+        let u = i.to_f32() / (taps - 1).to_f32() * 2.0 - 1.0
+        let wt = 1.0 - cityrender.absf(u) * 0.75
+        let (x, z) = path_at(fx, at, n, cum, s + u * w)
+        sx += x * wt
+        sz += z * wt
+        wsum += wt
+    }
+    (sx / wsum, sz / wsum)
+}
+
+/// Smoothed heading (three.js yaw) at arc length s.
+pub fn heading_at(fx: [f32], at: u64, n: u64, cum: [f32], s: f32) -> f32 {
+    let (ax, az) = smooth_at(fx, at, n, cum, s - 0.25)
+    let (bx, bz) = smooth_at(fx, at, n, cum, s + 0.25)
+    std.f32.atan2(bx - ax, bz - az)
+}
+
+// ================================================================ per frame
+
+// rigid groups
+const G_BED: u64 = 0
+const G_WHEEL: u64 = 1
+const G_BARROW: u64 = 2
+const G_BWHEEL: u64 = 3
+const G_OX: u64 = 4
+const G_HORSE: u64 = 5
+const G_LOAD0: u64 = 6
+const G_WAGON: u64 = 14
+const RIGID_GROUPS: u64 = 15
+// sprite groups: additive first, then alpha-blended
+const S_ADD: u64 = 0
+const S_BLEND: u64 = 1
+
+const OX_COATS: [u32; 4] = [0xb08058, 0x8e6646, 0xd8c0a0, 0x9a5a36]
+const HORSE_COATS: [u32; 4] = [0xa0683c, 0x5a4434, 0xe0d6c8, 0x7a4a2c]
+const SHIRTS: [u32; 6] = [0xb8a888, 0x8a6a4a, 0x6a7a5a, 0x9a5a3a, 0x5a6a7a, 0xc8b898]
+const PANTS: [u32; 4] = [0x4a3a2a, 0x3a3a3a, 0x5a4a32, 0x2f3a4a]
+const SKINS: [u32; 4] = [0xe8b898, 0xd8a07a, 0xc08860, 0xf0c8a8]
+
+priv fn coat_of(id: u32, horse: bool) -> f32 {
+    let k = (cityrender.hash_u32(id + 7) % 4).to_u64()
+    if horse { HORSE_COATS[k].to_f32() } else { OX_COATS[k].to_f32() }
+}
+
+/// Villager-figure instance for P_PEOPLE (see people.blood): a carter walking upright.
+priv fn carter(mut people: Batch, x: f32, y: f32, z: f32, yaw: f32, phase: f32, walk: f32, id: u32) {
+    let h = cityrender.hash_u32(id * 31 + 5)
+    let hat = (h % 3) != 0
+    let hatbit: u32 = if hat { 32 } else { 0 }
+    let flags: u32 = 1 | 2 | hatbit
+    let hatc: u32 = if (h >> 12) % 2 == 0 { 0xc8a860 } else { 0x5a4a3a }
+    let d: [f32; 16] = [
+        x, y, z, yaw,
+        cityrender.people.PEOPLE_SCALE * 0.95, phase, walk, flags.to_f32(),
+        SKINS[(h % 4).to_u64()].to_f32(), (0x3a2a1a + (h % 5) * 0x101008).to_f32(), SHIRTS[((h >> 4) % 6).to_u64()].to_f32(), PANTS[((h >> 8) % 4).to_u64()].to_f32(),
+        hatc.to_f32(), 0.0, 0.0, 0.0,
+    ]
+    people.raw(0, d)
+}
+
+/// Hand cart (wheelbarrow) in front of a pusher at (px, pz) heading `yaw`; `roll` = distance rolled.
+priv fn barrow(f: cityrender.frame.Frame, mut b: Batch, px: f32, pz: f32, yaw: f32, roll: f32, load: u32) {
+    let cx = px + std.f32.sin(yaw) * 0.36
+    let cz = pz + std.f32.cos(yaw) * 0.36
+    let bs = ground_basis(f.cache, cx, cz, yaw, 0.28, 0.14)
+    b.rigid(G_BARROW, bs, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    b.rigid(G_LOAD0 + cityrender.minf(load.to_f32(), 7.0).to_u64(), bs, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    b.rigid(G_BWHEEL, bs.spin_x(v(0.0, 0.09, 0.25), roll / 0.09), 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+/// One trip from the fx section at `at` (record start); returns the record length.
+priv fn trip(f: cityrender.frame.Frame, fx: [f32], at: u64, end: u64, mut b: Batch, mut people: Batch) -> u64 {
+    if at + 5 > end { return end - at }
+    let kind = fx[at].to_u32()
+    let load = cityrender.clampf(fx[at + 1], 0.0, 7.0).to_u32()
+    let prog = fx[at + 2]
+    let id = fx[at + 3].to_u32()
+    let n = fx[at + 4].to_u64()
+    let len = 5 + n * 2
+    if at + len > end || n < 2 { return len }
+    if prog < 0.0 || prog >= 1.0 { return len }
+    let pts = at + 5
+    let cum = path_cum(fx, pts, n)
+    let L = cum[n - 1]
+    let s = prog * L
+    if kind == 0 {
+        // hand trip: a carter pushes a wheelbarrow
+        let (px, pz) = smooth_at(fx, pts, n, cum, s)
+        let (bx, bz) = smooth_at(fx, pts, n, cum, s + 0.36)
+        let yaw = std.f32.atan2(bx - px, bz - pz)
+        barrow(f, mut b, px, pz, yaw, s, load)
+        carter(mut people, px, ground(f, px, pz), pz, yaw, s * 13.0, 1.0, id)
+        return len
+    }
+    let horse = kind == 2
+    // hitch point on the path; the animal walks 0.55 ahead, the bed trails 0.75 behind
+    let (hx, hz) = smooth_at(fx, pts, n, cum, s)
+    let (cx, cz) = smooth_at(fx, pts, n, cum, s - 0.75)
+    let (ax, az) = smooth_at(fx, pts, n, cum, s + 0.55)
+    let cyaw = std.f32.atan2(hx - cx, hz - cz)
+    let ayaw = heading_at(fx, pts, n, cum, s + 0.55)
+    // cart bed + load + two wheels, tilted with the ground
+    let bed = ground_basis(f.cache, cx, cz, cyaw, 0.45, 0.37)
+    b.rigid(G_BED, bed, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    let lb = Basis { x: bed.x, y: bed.y, z: bed.z, o: bed.at(v(0.0, 0.05, 0.0)) }
+    b.rigid(G_LOAD0 + load.to_u64(), lb, 2.1, 1.5, 2.3, 0.0, 0.0, 0.0, 0.0)
+    let roll = (s - 0.75) / 0.24
+    // hub caps face outwards: the left wheel is the right one turned by 180 degrees
+    b.rigid(G_WHEEL, bed.spin_x(v(0.37, 0.24, 0.05), roll), 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    b.rigid(G_WHEEL, bed.turn_y(v(-0.37, 0.24, 0.05), cityrender.PI).spin_x(v(0.0, 0.0, 0.0), -roll - 0.4), 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    // draught animal following the slope, legs swinging with the distance walked
+    let ab = ground_basis(f.cache, ax, az, ayaw, 0.3, 0.12)
+    let gait_phase = s * (if horse { 9.0 } else { 11.0 }) + id.to_f32()
+    let sc: f32 = if horse { 1.2 } else { 1.12 }
+    b.rigid(if horse { G_HORSE } else { G_OX }, ab, sc, sc, sc, gait_phase, coat_of(id, horse), 1.0, (cityrender.hash1(id) - 0.5) * 0.12)
+    // the carter walks beside the animal's head, upright
+    let rx = std.f32.cos(ayaw)
+    let rz = -std.f32.sin(ayaw)
+    let lx = ax - rx * 0.42 + std.f32.sin(ayaw) * 0.05
+    let lz = az - rz * 0.42 + std.f32.cos(ayaw) * 0.05
+    carter(mut people, lx, ground(f, lx, lz), lz, ayaw, s * 13.0 + 1.3, 1.0, id)
+    len
+}
+
+/// Trader wagons (Karawane) parked in an arc in front of the market.
+priv fn wagons(f: cityrender.frame.Frame, n: u64, mut b: Batch) {
+    let mi = find_kind(f.cache, cityrender.houses.K_MARKET.to_f32())
+    if mi < 0 || n == 0 { return }
+    let bb = bbox(f.cache, mi)
+    let fr = bb.frame()
+    let (_, d) = bb.wd()
+    for i in 0..cityrender.minf(n.to_f32(), 4.0).to_u64() {
+        let a = (i.to_f32() / cityrender.maxf(1.0, n.to_f32())) * cityrender.PI * 0.9 - 0.4
+        let p = fr.at(v(std.f32.cos(a) * 1.7, 0.0, d * 0.5 + 0.9 + std.f32.sin(a) * 1.1))
+        let yaw = bb.yaw + a + cityrender.PI * 0.5
+        let wb = ground_basis(f.cache, p.x, p.z, yaw, 0.4, 0.27)
+        b.rigid(G_WAGON, wb, 1.15, 1.15, 1.15, 0.0, 0.0, 0.0, (cityrender.hash1(i.to_u32() + 3) - 0.5) * 0.15)
+        let hp = wb.at(v(0.0, 0.0, 1.1))
+        let hb = ground_basis(f.cache, hp.x, hp.z, yaw, 0.3, 0.12)
+        // standing horse, a slow idle sway of the legs
+        b.rigid(G_HORSE, hb, 1.15, 1.15, 1.15, std.f32.sin(f.time * 0.7 + i.to_f32()) * 0.4, coat_of(i.to_u32() + 11, true), 0.25, 0.0)
+    }
+}
+
+/// Schmelzofen: glow at the top and the mouth, a warm light pool, sparks and smoke while smelting.
+priv fn smelter(f: cityrender.frame.Frame, k: f32, mut sp: Batch) {
+    if k < 0.02 { return }
+    let si = find_kind(f.cache, cityrender.houses.K_SMELTER.to_f32())
+    if si < 0 { return }
+    let bb = bbox(f.cache, si)
+    let fr = bb.frame()
+    let t = f.time
+    let flick = 0.75 + std.f32.sin(t * 13.0) * 0.12 + std.f32.sin(t * 7.3) * 0.13
+    let top = fr.at(v(0.0, 1.22, 0.0))
+    let mouth = fr.at(v(0.0, 0.16, 0.42))
+    let hot = c(0xff8a30)
+    let night = f.night
+    sp.sprite(S_ADD, top, 0.3, hot.scale(1.5 * flick), k, SP_GLOW, 0.0, 0.0, 0.0, v(0.0, 0.0, 0.0))
+    sp.sprite(S_ADD, top.add(v(0.0, 0.06, 0.0)), 0.11, v(1.0, 0.8, 0.45).scale(2.6 * flick), k, SP_GLOW, 0.0, 0.0, 0.0, v(0.0, 0.0, 0.0))
+    sp.sprite(S_ADD, mouth, 0.3, hot.scale(3.0 * flick), k, SP_GLOW, 0.0, 0.0, 0.0, v(0.0, 0.0, 0.0))
+    // light pool on the ground in front of the mouth (stronger at night)
+    let pool = fr.at(v(0.0, 0.0, 0.9))
+    // highest of five ground samples under the decal, so slopes do not cut it
+    let py0 = cityrender.maxf(ground(f, pool.x, pool.z), cityrender.maxf(ground(f, pool.x + 0.5, pool.z), ground(f, pool.x - 0.5, pool.z)))
+    let py = cityrender.maxf(py0, cityrender.maxf(ground(f, pool.x, pool.z + 0.5), ground(f, pool.x, pool.z - 0.5))) + 0.05
+    sp.sprite(S_ADD, v(pool.x, py, pool.z), 1.1, hot.scale((0.2 + night * 0.6) * flick), k, SP_POOL, 0.0, 0.0, 0.0, v(0.0, 0.0, 0.0))
+    // sparks thrown up from the top: ballistic, stateless (age from time and index)
+    for i in 0..16 {
+        let ii = i.to_u32()
+        let life = 0.9 + rnd2(ii, 1) * 0.6
+        let ph = fract(t / life + rnd2(ii, 2))
+        let cyc = (t / life + rnd2(ii, 2)).floor().to_i64().to_u32()
+        let a = rnd2(ii, cyc) * cityrender.TAU
+        let sp0 = 0.15 + rnd2(ii + 40, cyc) * 0.25
+        let vy = 0.8 + rnd2(ii + 80, cyc) * 1.2
+        let age = ph * life
+        let vel = v(std.f32.cos(a) * sp0, vy - 1.2 * age, std.f32.sin(a) * sp0)
+        let p = top.add(v(std.f32.cos(a) * sp0 * age, vy * age - 0.6 * age * age, std.f32.sin(a) * sp0 * age))
+        let fade = (1.0 - ph) * cityrender.minf(1.0, ph * 8.0)
+        sp.sprite(S_ADD, p, 0.013, v(1.0, 0.55, 0.18).scale(5.0), fade * k, SP_SPARK, 0.0, 1.5, 0.0, vel)
+    }
+    // smoke rising and drifting with the wind
+    for i in 0..10 {
+        let ph = fract(t * 0.11 + i.to_f32() / 10.0)
+        let drift = v(0.5 + std.f32.sin(t * 0.2) * 0.2, 0.0, 0.25)
+        let p = top.add(v(std.f32.sin(i.to_f32() * 2.3 + t * 0.4) * 0.08 * (1.0 + ph * 3.0), 0.15 + ph * 3.2, std.f32.cos(i.to_f32() * 1.7) * 0.08)).add(drift.scale(ph * ph * 2.0))
+        let a = cityrender.minf(1.0, ph * 5.0) * (1.0 - ph) * 0.5 * k
+        let ember = (1.0 - ph) * (1.0 - ph) * 0.8 * (0.4 + night)
+        sp.sprite(S_BLEND, p, 0.16 + ph * 0.85, c(0x6a6460), a, SP_SMOKE, ph * 2.0 + i.to_f32(), ember, i.to_f32() * 0.37, v(0.0, 0.0, 0.0))
+    }
+}
+
+/// Hearts rising above a house roof (`heart` message): three hearts, staggered.
+priv fn hearts(f: cityrender.frame.Frame, fx: [f32], at: u64, n: u64, mut sp: Batch) {
+    let life: f32 = 5.2
+    let scale = 0.17 * cityrender.maxf(1.0, f.dist / 20.0)
+    for h in 0..n {
+        let r = at + h * HEART_REC
+        let bi = fx[r].to_i64()
+        let age = fx[r + 1]
+        let secret = fx[r + 2] > 0.5
+        let bb = bbox(f.cache, bi)
+        if bb.top <= bb.y0 { continue }
+        let cx = (bb.x0 + bb.x1) * 0.5
+        let cz = (bb.z0 + bb.z1) * 0.5
+        let col = if secret { c(0xa070f0) } else { c(0xff5a86) }
+        for i in 0..3 {
+            let a = (age - i.to_f32() * 0.65) / life
+            if a < 0.0 || a > 1.0 { continue }
+            let k: f32 = if i == 0 { 1.0 } else { 0.7 }
+            let pulse = 1.0 + std.f32.sin(age * 7.0 + i.to_f32()) * 0.1
+            let size = scale * k * pulse * (0.6 + 0.4 * cityrender.minf(1.0, a * 4.0))
+            let p = v(cx + std.f32.sin(a * 5.0 + i.to_f32() * 2.0) * 0.12 * (1.0 + i.to_f32() * 0.5) + (i.to_f32() - 1.0) * 0.24 * scale, bb.top + 0.2 + a * 1.3 * cityrender.maxf(1.0, f.dist / 30.0), cz)
+            let alpha = cityrender.minf(1.0, a * 6.0) * (1.0 - cityrender.maxf(0.0, (a - 0.6) / 0.4)) * 0.95
+            sp.sprite(S_BLEND, p, size, col, alpha, SP_HEART, std.f32.sin(a * 6.0 + i.to_f32()) * 0.18, 0.0, 0.0, v(0.0, 0.0, 0.0))
+        }
+    }
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let (off, len) = section(fx, FX_K)
+    if len < HEADER { return }
+    let end = off + len
+    let n_trips = fx[off].to_u64()
+    let n_hand = fx[off + 1].to_u64()
+    let n_hearts = fx[off + 2].to_u64()
+    let smelt = fx[off + 3]
+    let n_wagons = fx[off + 4].to_u64()
+    let b = Batch.new(RIGID_GROUPS)
+    let people = Batch.new(1)
+    let sp = Batch.new(2)
+    let at = off + HEADER
+    for t in 0..n_trips {
+        if at >= end { break }
+        at += trip(f, fx, at, end, mut b, mut people)
+    }
+    for h in 0..n_hand {
+        if at + HAND_REC > end { break }
+        let x = fx[at]
+        let z = fx[at + 1]
+        let yaw = fx[at + 2]
+        let load = fx[at + 3].to_u32()
+        let roll = fx[at + 4] * 0.11
+        barrow(f, mut b, x, z, yaw, roll, load)
+        at += HAND_REC
+    }
+    if at + n_hearts * HEART_REC <= end { hearts(f, fx, at, n_hearts, mut sp) }
+    wagons(f, n_wagons, mut b)
+    smelter(f, smelt, mut sp)
+
+    let rr = b.commit(f, pass, I_RIGID, mut c, mut inst)
+    let pr = people.commit(f, pass, I_PEOPLE, mut c, mut inst)
+    let sr = sp.commit(f, pass, I_SPRITE, mut c, mut inst)
+    let meshes: [u32; 15] = [M_BED, M_WHEEL, M_BARROW, M_BWHEEL, M_OX, M_HORSE, M_LOAD0, M_LOAD0 + 1, M_LOAD0 + 2, M_LOAD0 + 3, M_LOAD0 + 4, M_LOAD0 + 5, M_LOAD0 + 6, M_LOAD0 + 7, M_WAGON]
+    if pass == cityrender.frame.PASS_SHADOW || pass == cityrender.frame.PASS_OPAQUE {
+        let shadow = pass == cityrender.frame.PASS_SHADOW
+        if b.count() > 0 {
+            if shadow {
+                c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_OFFSET)
+            } else {
+                c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+            }
+            c.prog(if shadow { P_SH_RIGID } else { P_RIGID })
+            for g in 0..RIGID_GROUPS {
+                draw_group(mut c, rr, g, meshes[g], I_RIGID)
+            }
+        }
+        if people.count() > 0 {
+            if !shadow { c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_CULL_BACK) }
+            c.prog(if shadow { cityrender.registry.P_SH_PEOPLE } else { cityrender.registry.P_PEOPLE })
+            draw_group(mut c, pr, 0, cityrender.registry.M_PERSON, I_PEOPLE)
+        }
+    } else if pass == cityrender.frame.PASS_TRANSPARENT && sp.count() > 0 {
+        draw_sprites(mut c, sr, I_SPRITE)
+    }
+}
+
+/// Draw a committed sprite batch (group 0 additive, group 1 alpha-blended); restores the
+/// transparent-pass state (depth test + blend) afterwards.
+pub fn draw_sprites(mut c: cityrender.cmd.Cmds, sr: Vec<u64>, buf: u32) {
+    c.prog(P_SPRITE)
+    c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_ADD)
+    draw_group(mut c, sr, 0, M_QUAD, buf)
+    c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+    draw_group(mut c, sr, 1, M_QUAD, buf)
+}
+
+/// Lights hook (registry.light_modules): the glowing Schmelzofen (top + mouth) while smelting.
+pub fn lights(f: cityrender.frame.Frame, fx: [f32], mut lights: Vec<f32>) {
+    let (off, len) = section(fx, FX_K)
+    if len < HEADER { return }
+    let k = fx[off + 3]
+    if k < 0.02 { return }
+    let si = find_kind(f.cache, cityrender.houses.K_SMELTER.to_f32())
+    if si < 0 { return }
+    let fr = bbox(f.cache, si).frame()
+    cityrender.lights.add(mut lights, fr.at(v(0.0, 0.45, 0.75)), 3.6, c(0xff8a30), 1.8 * k, 0.35, 45.0, 0.0, 0.0)
+    cityrender.lights.add(mut lights, fr.at(v(0.0, 1.5, 0.0)), 2.4, c(0xff9a40), 0.8 * k, 0.4, 46.0, 0.0, 0.0)
+}

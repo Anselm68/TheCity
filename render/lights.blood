@@ -1,0 +1,305 @@
+// Point lights: many small warm lights (lanterns, windows, fires, wisps) for the night village.
+//
+// Technique: a top-down *light map*. Every light is one instance (16 floats, see `push`) drawn as
+// a quad into two world-aligned float targets that cover the whole map:
+//   T_LIGHT    rgb = Σ colour·intensity·falloff(d), a = Σ luminance weight w
+//   T_LIGHTDIR rg  = Σ w·(horizontal direction to the light), b = Σ w·light height, a = Σ w·distance
+// The scene shaders sample both (`pointLight(w, n)` in shaders.COMMON) and reconstruct a dominant
+// light direction and height per pixel, so walls facing a lantern are lit, back faces are not, roofs
+// above the light fall off, and the ground gets a soft pool. Cost is independent of the light
+// count (hundreds of lights = hundreds of tiny quads), static lights never need CPU work per frame,
+// and the same instance records also drive the glow halos (bloom picks them up).
+//
+// Light record (16 floats = one instance, attributes iA..iD):
+//   iA = (x, y, z, radius)              world position (y absolute), reach in tiles
+//   iB = (r, g, b, intensity)           linear colour; intensity ~1 = a candle lantern
+//   iC = (flicker 0..1, seed, flags, night threshold)
+//   iD = (halo size, halo strength, 0, 0)  halo size 0 = no halo sprite
+// Flags: F_NIGHT (on only after dusk: smoothstep(threshold, threshold + 0.15, night)),
+//        F_CURFEW (house light: goes out between a per-light bedtime 21:50..01:00 and dawn).
+//
+// See docs/blood-renderer.md "## Lights API" for how other modules register lights.
+namespace cityrender.lights
+
+// ids (core range 30..39 of registry.blood)
+pub const M_QUAD: u32 = 30
+pub const I_DYNAMIC: u32 = 31
+pub const I_HOUSES: u32 = 32
+// programs (free core program ids 14..19)
+pub const P_LM_IRR: u32 = 14
+pub const P_LM_DIR: u32 = 15
+pub const P_HALO: u32 = 16
+// render targets (rows added to registry.targets)
+pub const T_LIGHT: u32 = 5
+pub const T_LIGHTDIR: u32 = 6
+
+pub const F_NIGHT: f32 = 1.0
+pub const F_CURFEW: f32 = 2.0
+
+/// floats per light record
+pub const LS: u64 = 16
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+
+/// Light map resolution (square) per quality level.
+pub fn map_size(quality: u32) -> f32 {
+    if quality == 0 { 512.0 } else if quality == 1 { 1024.0 } else { 1536.0 }
+}
+
+/// Append one light record to `out` (a static buffer at build time, or the per-frame light list
+/// `inst` that frame.blood passes to modules in PASS_LIGHTS).
+pub fn push(mut out: Vec<f32>, p: cityrender.V3, radius: f32, col: cityrender.V3, intensity: f32, flicker: f32, seed: f32, flags: f32, threshold: f32, halo: f32, halo_gain: f32) {
+    out.push(p.x)
+    out.push(p.y)
+    out.push(p.z)
+    out.push(radius)
+    out.push(col.x)
+    out.push(col.y)
+    out.push(col.z)
+    out.push(intensity)
+    out.push(flicker)
+    out.push(seed)
+    out.push(flags)
+    out.push(threshold)
+    out.push(halo)
+    out.push(halo_gain)
+    out.push(0.0)
+    out.push(0.0)
+}
+
+/// Convenience: a warm night lantern (flickers a little, halo, switches on at dusk).
+pub fn lantern(mut out: Vec<f32>, p: cityrender.V3, radius: f32, intensity: f32, seed: f32) {
+    let th = 0.25 + cityrender.hash1((seed * 977.0).to_u32()) * 0.3
+    push(mut out, p, radius, cityrender.rgb(0xffb45a), intensity, 0.18, seed, F_NIGHT, th, 0.42, 1.0)
+}
+
+/// Per-frame dynamic light (in PASS_LIGHTS `inst` is the light list): always on, no curfew.
+pub fn add(mut lights: Vec<f32>, p: cityrender.V3, radius: f32, col: cityrender.V3, intensity: f32, flicker: f32, seed: f32, halo: f32, halo_gain: f32) {
+    push(mut lights, p, radius, col, intensity, flicker, seed, 0.0, 0.0, halo, halo_gain)
+}
+
+/// In PASS_LIGHTS: draw a static light buffer built with `push` + mesh.emit_instances.
+pub fn draw_static(mut c: cityrender.cmd.Cmds, buf: u32) {
+    c.draw(M_QUAD, buf, 0, cityrender.cmd.NONE)
+}
+
+// ---------------------------------------------------------------- house lights
+
+priv fn rnd(seed: u32, k: u32) -> f32 { cityrender.hash1(seed.wrapping_mul(7919).wrapping_add(k.wrapping_mul(104729))) }
+
+/// Kinds whose model is built from houses.house_body (they carry the small door lantern).
+priv fn body_kind(kind: u32) -> bool {
+    kind == 0 || kind == 2 || kind == 4 || kind == 6 || kind == 7 || kind == 8 || kind == 10 || kind == 15
+        || kind == 16 || kind == 17 || kind == 21 || kind == 22 || kind == 23 || kind == 24 || kind == 25
+        || kind == 27 || kind == 28 || kind == 29
+}
+
+/// Public buildings that stay lit late (no curfew, brighter door light).
+priv fn public_kind(kind: u32) -> bool {
+    kind == 1 || kind == 2 || kind == 10 || kind == 21 || kind == 25 || kind == 27 || kind == 28 || kind == 29
+}
+
+/// World position of the door lantern of building record `o` (the small glowing box that
+/// houses.house_body puts beside the door), plus the outward door normal. `ok` = false for kinds
+/// without one. Modules that add lantern models next to doors should use this to stay aligned.
+pub fn door_lantern_pos(b: [f32], o: u64, g: cityrender.world.Ground) -> (cityrender.V3, cityrender.V3, bool) {
+    let x = b[o + cityrender.world.B_X]
+    let y = b[o + cityrender.world.B_Y]
+    let bw = b[o + cityrender.world.B_W]
+    let bh = b[o + cityrender.world.B_H]
+    let kind = b[o + cityrender.world.B_KIND].to_u32()
+    let seed = b[o + cityrender.world.B_SEED].to_u32()
+    let yaw0 = cityrender.world.door_yaw(b, o)
+    let sideways = cityrender.absf(std.f32.sin(yaw0)) > 0.5
+    let W0 = if sideways { bh } else { bw }
+    let D0 = if sideways { bw } else { bh }
+    let cx = x + bw * 0.5
+    let cz = y + bh * 0.5
+    let base = g.height(cx, cz)
+    let jit = (rnd(seed, 99) - 0.5) * 2.0
+    let free: f32 = if kind == 0 || kind == 18 { 0.16 } else { 0.04 }
+    let yaw = yaw0 + jit * free
+    if !body_kind(kind) { return (v(cx, base, cz), v(0.0, 0.0, 1.0), false) }
+    // sub-body offset and scale (farm house, lime kiln hut)
+    let ox: f32 = if kind == 4 { -W0 * 0.18 } else if kind == 16 { -W0 * 0.22 } else { 0.0 }
+    let oz: f32 = if kind == 4 { 0.1 } else if kind == 16 { -D0 * 0.2 } else { 0.0 }
+    let sc: f32 = if kind == 4 { 0.62 } else if kind == 16 { 0.5 } else { 1.0 }
+    let W = W0 * sc
+    let D = D0 * sc
+    let inset = cityrender.houses.door_inset(b, o)
+    let hw = W * 0.5 - inset
+    let hd = D * 0.5 - inset
+    let nwin: u32 = if hw > 0.9 { 3 } else if hw > 0.45 { 2 } else { 1 }
+    let dx = if nwin == 2 { hw * 0.42 } else { 0.0 }
+    let lx = ox + dx + 0.22
+    let lz = oz + hd + 0.09
+    let cs = std.f32.cos(yaw)
+    let sn = std.f32.sin(yaw)
+    let p = v(cx + lx * cs + lz * sn, base + 0.52, cz - lx * sn + lz * cs)
+    let n = v(sn, 0.0, cs)
+    (p, n, true)
+}
+
+/// Static lights of all buildings: door lanterns (halo), a soft window spill in front of houses,
+/// warm interior glow for taverns and the church. Records → `out` (one instance buffer I_HOUSES).
+pub fn house_lights(buildings: [f32], g: cityrender.world.Ground) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let nb = buildings.len() / cityrender.world.BS
+    for bi in 0..nb {
+        let o = bi * cityrender.world.BS
+        let kind = buildings[o + cityrender.world.B_KIND].to_u32()
+        let seed = buildings[o + cityrender.world.B_SEED].to_u32()
+        let constr = buildings[o + cityrender.world.B_CONSTR]
+        let sd = (seed % 9973).to_f32() * 0.01
+        let (p, n, ok) = door_lantern_pos(buildings, o, g)
+        let pub_b = public_kind(kind)
+        if ok && constr < 0.0 {
+            let th = 0.22 + rnd(seed, 51) * 0.35
+            let flags = if pub_b { F_NIGHT } else { F_NIGHT + F_CURFEW }
+            let inten: f32 = if pub_b { 1.9 } else { 1.25 }
+            let col = if rnd(seed, 52) < 0.5 { cityrender.rgb(0xffb050) } else { cityrender.rgb(0xffc070) }
+            // the light sits a little in front of the wall so the wall itself catches it
+            push(mut out, p.add(n.scale(0.12)), if pub_b { 3.6 } else { 3.0 }, col, inten, 0.22, sd, flags, th, 0.34, 1.1)
+            // window spill: big, soft, dim, no halo – the house glows onto the street
+            let hb = cityrender.houses.approx_height(buildings, o)
+            let sp = p.add(n.scale(0.55)).add(v(0.0, cityrender.minf(hb * 0.35, 0.9) - 0.25, 0.0))
+            let sc: f32 = if kind == 2 { 1.25 } else { 0.5 }
+            push(mut out, sp, 2.6, cityrender.rgb(0xff9e48), sc, 0.06, sd + 3.0, flags, th + 0.05, 0.0, 0.0)
+        }
+        if kind == 1 {
+            // church: candle light through the nave windows, onto the yard
+            let x = buildings[o + cityrender.world.B_X] + buildings[o + cityrender.world.B_W] * 0.5
+            let z = buildings[o + cityrender.world.B_Y] + buildings[o + cityrender.world.B_H] * 0.5
+            let y = g.height(x, z)
+            push(mut out, v(x, y + 1.1, z), 4.5, cityrender.rgb(0xffb868), 1.3, 0.1, sd, F_NIGHT, 0.3, 0.0, 0.0)
+        }
+    }
+    out
+}
+
+/// A unit quad in the XZ plane (corners ±1): light map footprints and billboards.
+pub fn quad() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let up = v(0.0, 1.0, 0.0)
+    let c = v(1.0, 1.0, 1.0)
+    let a = m.raw(v(-1.0, 0.0, -1.0), up, c)
+    let b = m.raw(v(1.0, 0.0, -1.0), up, c)
+    let d = m.raw(v(1.0, 0.0, 1.0), up, c)
+    let e = m.raw(v(-1.0, 0.0, 1.0), up, c)
+    m.tri(a, e, d)
+    m.tri(a, d, b)
+    m
+}
+
+/// Scene build hook (registry.build_modules).
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    cityrender.mesh.emit_mesh(mut out, M_QUAD, quad())
+    let hl = house_lights(buildings, g)
+    cityrender.mesh.emit_instances(mut out, I_HOUSES, hl)
+}
+
+/// Static light buffers owned by this module (drawn in PASS_LIGHTS by frame.blood).
+pub fn draw_lights(mut c: cityrender.cmd.Cmds) {
+    draw_static(mut c, I_HOUSES)
+}
+
+// ---------------------------------------------------------------- programs
+
+pub fn program(id: u32, stage: u32) -> str {
+    if id == P_LM_IRR {
+        if stage == 0 { LM_VS.clone() } else { LM_FS.clone() }
+    } else if id == P_LM_DIR {
+        if stage == 0 { LM_VS.clone() } else {
+            let s = "#define LM_DIR\n"
+            s.push(LM_FS)
+            s
+        }
+    } else if id == P_HALO {
+        if stage == 0 { HALO_VS.clone() } else { HALO_FS.clone() }
+    } else { "" }
+}
+
+pub const LM_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+layout(location = 7) in vec4 iD;
+out vec2 vL;
+out vec4 vE;
+out vec2 vH;
+void main() {
+  vec3 col = iB.rgb * (iB.w * lightGain(iC));
+  float lum = dot(col, vec3(0.3, 0.55, 0.15));
+  vL = aPos.xz;
+  vE = vec4(col, lum);
+  vH = vec2(iA.y, iA.w);
+  vec2 uv = (iA.xz + aPos.xz * iA.w) * U_LMAP.x;
+  gl_Position = lum > 0.0005 && iA.w > 0.02 ? vec4(uv * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+}
+"#
+
+pub const LM_FS: str = r#"
+in vec2 vL;
+in vec4 vE;
+in vec2 vH;
+out vec4 o;
+void main() {
+  float s2 = dot(vL, vL);
+  if (s2 >= 1.0) discard;
+  float R = vH.y;
+  float s = sqrt(s2);
+  float d = s * R;
+  // smooth window × soft inverse-square core: wide gentle pool with a brighter centre
+  float win = (1.0 - s2) * (1.0 - s2);
+  float att = win * (0.1 + 0.9 / (1.0 + 16.0 * s2));
+#ifdef LM_DIR
+  float w = vE.a * att;
+  vec2 dir = -vL / max(s, 0.001);
+  o = vec4(dir * w, vH.x * w, d * w);
+#else
+  o = vec4(vE.rgb * att, vE.a * att);
+#endif
+}
+"#
+
+pub const HALO_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+layout(location = 7) in vec4 iD;
+out vec2 vL;
+out vec3 vC;
+out vec3 vW;
+void main() {
+  float g = lightGain(iC) * iB.w * iD.y;
+  vec3 c = iA.xyz;
+  vec3 V = normalize(U_CAM - c);
+  vec3 r = normalize(cross(vec3(0.0, 1.0, 0.0), V));
+  vec3 u = cross(V, r);
+  float s = iD.x * (0.85 + 0.15 * clamp(g, 0.0, 2.0));
+  // pulled towards the camera so it does not clip into the wall it hangs on
+  vec3 p = c + V * min(s * 0.7, 0.45) + (r * aPos.x + u * aPos.z) * s;
+  vL = aPos.xz;
+  vC = iB.rgb * g;
+  vW = p;
+  gl_Position = (g > 0.002 && iD.x > 0.0) ? U_VP * vec4(p, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+}
+"#
+
+pub const HALO_FS: str = r#"
+in vec2 vL;
+in vec3 vC;
+in vec3 vW;
+out vec4 o;
+void main() {
+  float r2 = dot(vL, vL);
+  if (r2 >= 1.0) discard;
+  float glow = exp(-r2 * 4.0) * 0.22 + exp(-r2 * 22.0) * 0.7 + exp(-r2 * 140.0) * 3.0;
+  glow *= (1.0 - r2);
+  float d = length(U_CAM - vW);
+  float f = 1.0 - exp(-max(0.0, d - U_FOGSTART) * U_FOGDENS);
+  o = vec4(vC * glow * (1.0 - clamp(f, 0.0, 1.0) * 0.8), 1.0);
+}
+"#

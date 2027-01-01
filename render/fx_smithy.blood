@@ -1,0 +1,497 @@
+// Smithy sites (server/smithy.ts): the Kohlenmeiler at the Köhlerei (log stack growing ring by ring,
+// then an earth dome that smoulders with smoke, embers and a warm glow, then cools down), the open
+// Erzgrube (timber-framed adit in the rock face, ore heap, mine cart, lantern), the anvil in front of
+// the smithy with bursts of sparks while a smith forges, and the Haspel (windlass) at the mine that
+// turns while miners work. Geometry and instancing use the kit in fx_transport.blood.
+//
+// fx section (k = 1, fx[2] = offset, fx[3] = floats), packed by client/blood/fx_smithy.ts:
+//   0 meiler 0/1  1 x  2 z (tile)  3 phase (0 schichten, 1 brennt, 2 kuehlt)  4 wood  5 fire 0/1
+//   6 pit 0/1  7 rock x  8 rock z  9 mouth x  10 mouth z  11 forging 0/1  12 mining 0/1
+namespace cityrender.fx.smithy
+
+// ids (registry range 60..79)
+pub const M_PLATE: u32 = 60
+/// log rings 61..66 (ring r: 6 + 5 r billets around the centre pole)
+pub const M_RING0: u32 = 61
+pub const RINGS: u32 = 6
+pub const M_DOME: u32 = 67
+pub const M_PIT: u32 = 68
+pub const M_ANVIL: u32 = 69
+pub const M_HASPEL: u32 = 70
+pub const M_DRUM: u32 = 71
+pub const I_RIGID: u32 = 78
+pub const I_SPRITE: u32 = 79
+
+pub const FX_K: u64 = 1
+pub const SECTION: u64 = 16
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+
+const DOME_R: f32 = 1.22
+const DOME_H: f32 = 0.92
+
+// ---------------------------------------------------------------- meshes
+
+/// Flat charcoal ground (Kohlplatte) with a darker rim of soot.
+pub fn plate_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.cylinder(v(0.0, -0.06, 0.0), 1.5, 1.42, 0.09, 22, c(0x3e3529))
+    m.cylinder(v(0.0, -0.06, 0.0), 1.62, 1.55, 0.05, 22, c(0x52473a))
+    // scattered charcoal bits
+    for i in 0..14 {
+        let a = i.to_f32() * 2.4
+        let r = 1.0 + cityrender.hash1(i.to_u32() + 3) * 0.5
+        cityrender.fx.transport.lump(mut m, v(std.f32.cos(a) * r, 0.03, std.f32.sin(a) * r), 0.035, c(0x181614), i.to_u32())
+    }
+    m
+}
+
+/// Ring r of upright billets leaning slightly inwards (ring 0 also has the central Quandel pole).
+pub fn ring_mesh(r: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    let wood = c(0x9e6c42)
+    let cut = c(0xc9a070)
+    if r == 0 {
+        cityrender.fx.transport.tube(mut m, v(0.0, 0.0, 0.0), v(0.0, 1.45, 0.0), 0.045, 0.04, 6, c(0x6a4a2e))
+    }
+    let rad = 0.15 + r.to_f32() * 0.17
+    let n = 6 + r * 5
+    let hgt = 0.95 - r.to_f32() * 0.1
+    for i in 0..n {
+        let a = (i.to_f32() / n.to_f32()) * cityrender.TAU + r.to_f32() * 0.3
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        let lean: f32 = 0.1
+        let foot = v(ca * rad, 0.03, sa * rad)
+        let top = v(ca * (rad - hgt * lean), hgt, sa * (rad - hgt * lean))
+        let col = if i % 3 == 0 { cut } else { wood.scale(0.9 + cityrender.hash1(i + r * 50) * 0.2) }
+        cityrender.fx.transport.tube(mut m, foot, top, 0.062, 0.058, 6, col)
+        // the light cut face on top
+        cityrender.fx.transport.tube(mut m, top, top.add(top.sub(foot).norm().scale(0.008)), 0.058, 0.055, 6, cut)
+    }
+    m
+}
+
+/// Earth and sod dome (Meilerdecke) with grass patches and a few vent holes.
+pub fn dome_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    // dome: upper half ellipsoid with a noisy earth colour
+    let rings: u64 = 9
+    let segs: u64 = 22
+    let base = m.vcount().to_u32()
+    for j in 0..(rings + 1) {
+        let t = j.to_f32() / rings.to_f32()
+        let phi = t * cityrender.PI * 0.5
+        let sy = std.f32.sin(phi)
+        let sr = std.f32.cos(phi)
+        for s in 0..(segs + 1) {
+            let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+            let si = if s == segs { 0 } else { s }
+            let wob = 1.0 + (cityrender.hash2(si.to_i32(), j.to_i32(), 91) - 0.5) * 0.08 * sr
+            let p = v(std.f32.cos(a) * sr * DOME_R * wob, sy * DOME_H * wob - 0.02, std.f32.sin(a) * sr * DOME_R * wob)
+            let n = v(std.f32.cos(a) * sr / DOME_R, sy / DOME_H, std.f32.sin(a) * sr / DOME_R).norm()
+            let k = 0.85 + cityrender.hash2(si.to_i32() * 3, j.to_i32() * 5, 17) * 0.3
+            m.raw(p, n, c(0x6a5a46).scale(k))
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for j in 0..rings {
+        for s in 0..segs {
+            let a = base + j.to_u32() * row + s.to_u32()
+            m.tri(a, a + row, a + 1)
+            m.tri(a + 1, a + row, a + row + 1)
+        }
+    }
+    // sods: small grassy plates lying on the cover
+    for i in 0..11 {
+        let a = i.to_f32() * 2.1 + 0.4
+        let r = 0.35 + cityrender.hash1(i.to_u32() + 9) * 0.65
+        let y = DOME_H * std.f32.sqrt(cityrender.maxf(0.0, 1.0 - (r / DOME_R) * (r / DOME_R))) - 0.01
+        let p = v(std.f32.cos(a) * r, y, std.f32.sin(a) * r)
+        let n = v(std.f32.cos(a) * r / (DOME_R * DOME_R), y / (DOME_H * DOME_H), std.f32.sin(a) * r / (DOME_R * DOME_R)).norm()
+        let t = cityrender.v3(-std.f32.sin(a), 0.0, std.f32.cos(a))
+        let b = n.cross(t).norm()
+        cityrender.fx.transport.obox(mut m, p, t.scale(0.13), n.scale(0.025), b.scale(0.1), c(if i % 3 == 0 { 0x6a7a40 } else { 0x58683a }))
+    }
+    // vent holes (dark)
+    for i in 0..5 {
+        let a = i.to_f32() * 1.26 + 0.2
+        let r: f32 = 0.55
+        let y = DOME_H * std.f32.sqrt(1.0 - (r / DOME_R) * (r / DOME_R)) + 0.005
+        m.blob(v(std.f32.cos(a) * r, y, std.f32.sin(a) * r), v(0.045, 0.02, 0.045), 2, 6, c(0x141210), 0.0, 1.0, 5)
+    }
+    // the top opening (Quandel)
+    m.blob(v(0.0, DOME_H - 0.01, 0.0), v(0.08, 0.025, 0.08), 2, 8, c(0x100e0c), 0.0, 1.0, 6)
+    m
+}
+
+/// Erzgrube: adit frame in the rock face, ore heap, a mine cart (Hunt) on planks, a lantern.
+/// Local frame: origin on the ground at the opening, +Z out of the rock towards the mouth tile.
+pub fn pit_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let timber = c(0x6b4a2b)
+    let rock = c(0x8a857a)
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    // rock face around the opening, stacked boulders
+    let rocks: [f32; 36] = [
+        -0.85, 0.35, -0.3, 0.5,   0.85, 0.32, -0.3, 0.48,   0.0, 1.45, -0.4, 0.6,
+        -0.62, 1.2, -0.35, 0.42,  0.64, 1.25, -0.35, 0.44,  -1.2, 0.2, -0.1, 0.36,
+        1.18, 0.18, -0.05, 0.34,  -0.35, 1.75, -0.6, 0.5,   0.4, 1.8, -0.62, 0.48,
+    ]
+    for i in 0..9 {
+        let o = i * 4
+        let s = rocks[o + 3]
+        let tone = 0.85 + cityrender.hash1(i.to_u32() + 21) * 0.3
+        m.blob(v(rocks[o], rocks[o + 1], rocks[o + 2]), v(s, s * 0.85, s * 0.9), 4, 7, rock.scale(tone), 0.28, 0.6, i.to_u32() + 40)
+    }
+    // the dark opening
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.quad(v(-0.37, 0.0, -0.05), v(0.37, 0.0, -0.05), v(0.37, 1.05, -0.05), v(-0.37, 1.05, -0.05), c(0x0b0908))
+    m.box(v(-0.4, -0.02, -0.6), v(0.4, 0.01, -0.05), c(0x1a1612))
+    // timber set: two posts, lintel, a cap piece
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    cityrender.fx.transport.rbox(mut m, v(-0.42, 0.57, 0.0), 0.12, 1.15, 0.12, 0.0, 0.0, -0.06, timber)
+    cityrender.fx.transport.rbox(mut m, v(0.42, 0.57, 0.0), 0.12, 1.15, 0.12, 0.0, 0.0, 0.06, timber)
+    cityrender.fx.transport.rbox(mut m, v(0.0, 1.16, 0.0), 1.15, 0.14, 0.16, 0.0, 0.0, 0.0, timber.scale(0.9))
+    // plank track from the opening to the heap
+    for i in 0..5 {
+        let z = 0.12 + i.to_f32() * 0.17
+        m.box(v(-0.3, 0.0, z), v(0.3, 0.03, z + 0.12), c(0x7a5a3a).scale(0.9 + cityrender.hash1(i.to_u32()) * 0.2))
+    }
+    // ore heap (rust brown) with loose lumps
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    m.blob(v(-0.95, 0.0, 0.75), v(0.42, 0.36, 0.4), 4, 9, c(0x8a5234), 0.25, 0.7, 51)
+    for i in 0..9 {
+        let a = i.to_f32() * 1.3
+        let col = c(if i % 2 == 1 { 0x9a6440 } else { 0x6a4a3a })
+        cityrender.fx.transport.lump(mut m, v(-0.95 + std.f32.cos(a) * 0.48, 0.04, 0.75 + std.f32.sin(a) * 0.44), 0.07, col, i.to_u32() + 60)
+    }
+    // mine cart (Hunt) with ore, on four small wheels
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    let hc = v(0.95, 0.0, 0.8)
+    let ry: f32 = 0.4
+    let hx = cityrender.fx.transport.rot(v(1.0, 0.0, 0.0), 0.0, ry, 0.0)
+    let hz = cityrender.fx.transport.rot(v(0.0, 0.0, 1.0), 0.0, ry, 0.0)
+    let hy = v(0.0, 1.0, 0.0)
+    cityrender.fx.transport.obox(mut m, hc.add(v(0.0, 0.27, 0.0)), hx.scale(0.28), hy.scale(0.13), hz.scale(0.19), c(0x7d5434))
+    for k in 0..4 {
+        let sx: f32 = if k % 2 == 0 { -0.17 } else { 0.17 }
+        let sz: f32 = if k < 2 { 0.21 } else { -0.21 }
+        let p = hc.add(hx.scale(sx)).add(hz.scale(sz)).add(v(0.0, 0.09, 0.0))
+        cityrender.fx.transport.tube(mut m, p.sub(hz.scale(0.025)), p.add(hz.scale(0.025)), 0.09, 0.09, 10, c(0x3a2a1c))
+    }
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    m.blob(hc.add(v(0.0, 0.4, 0.0)), v(0.24, 0.1, 0.17), 3, 7, c(0x8a5234), 0.3, 0.8, 70)
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    cityrender.fx.transport.tube(mut m, hc.add(hx.scale(0.28)).add(v(0.0, 0.33, 0.0)), hc.add(hx.scale(0.62)).add(v(0.0, 0.45, 0.0)), 0.02, 0.02, 5, timber)
+    // lantern on a hook at the right post
+    cityrender.fx.transport.rbox(mut m, v(0.55, 1.0, 0.06), 0.18, 0.025, 0.025, 0.0, 0.0, 0.0, timber)
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.box(v(0.6, 0.78, 0.02), v(0.68, 0.9, 0.1), c(0x2a2a2a))
+    m.aux(cityrender.fx.transport.MAT_GLOW, 0.0)
+    m.box(v(0.61, 0.795, 0.03), v(0.67, 0.885, 0.09), c(0xffb040))
+    m
+}
+
+/// Anvil on a wooden block, a quench tub and a hammer leaning on it (in front of the smithy).
+pub fn anvil_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    m.cylinder(v(0.0, -0.05, 0.0), 0.13, 0.12, 0.3, 10, c(0x6a4a2e))
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    let iron = c(0x4a4a4e)
+    m.box(v(-0.07, 0.25, -0.05), v(0.07, 0.31, 0.05), iron.scale(0.9))
+    m.box(v(-0.12, 0.31, -0.06), v(0.12, 0.38, 0.06), iron)
+    // horn
+    cityrender.fx.transport.tube(mut m, v(0.12, 0.35, 0.0), v(0.25, 0.36, 0.0), 0.04, 0.005, 8, iron)
+    m.box(v(-0.13, 0.375, -0.055), v(0.12, 0.385, 0.055), c(0x707078))
+    // quench tub with dark water
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    m.cylinder(v(-0.42, -0.05, 0.12), 0.15, 0.16, 0.27, 12, c(0x7a5432))
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.cylinder(v(-0.42, 0.215, 0.12), 0.135, 0.135, 0.01, 12, c(0x1e2a30))
+    m.cylinder(v(-0.42, 0.0, 0.12), 0.165, 0.165, 0.025, 12, c(0x3a3a3a))
+    m.cylinder(v(-0.42, 0.17, 0.12), 0.16, 0.16, 0.025, 12, c(0x3a3a3a))
+    // hammer leaning against the block
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    cityrender.fx.transport.tube(mut m, v(0.15, 0.0, 0.14), v(0.1, 0.32, 0.08), 0.012, 0.012, 5, c(0x8a6a44))
+    m.aux(cityrender.fx.transport.MAT_STONE, 0.0)
+    cityrender.fx.transport.rbox(mut m, v(0.1, 0.33, 0.08), 0.1, 0.04, 0.04, 0.0, 0.3, 0.15, iron)
+    m
+}
+
+/// Haspel frame: two trestles over a small shaft with a boarded collar.
+pub fn haspel_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let timber = c(0x6b4a2b)
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    // shaft collar (boards) and the dark shaft
+    m.box(v(-0.36, -0.05, -0.3), v(0.36, 0.06, -0.22), timber.scale(0.9))
+    m.box(v(-0.36, -0.05, 0.22), v(0.36, 0.06, 0.3), timber.scale(0.9))
+    m.box(v(-0.36, -0.05, -0.22), v(-0.28, 0.06, 0.22), timber.scale(0.85))
+    m.box(v(0.28, -0.05, -0.22), v(0.36, 0.06, 0.22), timber.scale(0.85))
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    m.box(v(-0.28, 0.0, -0.22), v(0.28, 0.035, 0.22), c(0x0a0908))
+    // trestles (A-frames) on both sides
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    for s in 0..2 {
+        let x: f32 = if s == 0 { -0.32 } else { 0.32 }
+        cityrender.fx.transport.tube(mut m, v(x, 0.0, -0.2), v(x, 0.5, 0.0), 0.03, 0.028, 5, timber)
+        cityrender.fx.transport.tube(mut m, v(x, 0.0, 0.2), v(x, 0.5, 0.0), 0.03, 0.028, 5, timber)
+        m.box(v(x - 0.03, 0.18, -0.12), v(x + 0.03, 0.22, 0.12), timber.scale(0.9))
+    }
+    m
+}
+
+/// Haspel drum (rotates about local X) with crank handles and a rope.
+pub fn drum_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    cityrender.fx.transport.tube(mut m, v(-0.3, 0.0, 0.0), v(0.3, 0.0, 0.0), 0.06, 0.06, 8, c(0x8a6038))
+    m.aux(cityrender.fx.transport.MAT_PLAIN, 0.0)
+    cityrender.fx.transport.tube(mut m, v(-0.12, 0.0, 0.0), v(0.1, 0.0, 0.0), 0.068, 0.068, 8, c(0xb8a070))
+    m.aux(cityrender.fx.transport.MAT_WOOD, 0.0)
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let sz: f32 = if s == 0 { 1.0 } else { -1.0 }
+        cityrender.fx.transport.tube(mut m, v(sx * 0.3, 0.0, 0.0), v(sx * 0.36, 0.0, 0.0), 0.02, 0.02, 5, c(0x5a3a24))
+        cityrender.fx.transport.tube(mut m, v(sx * 0.36, 0.0, 0.0), v(sx * 0.36, 0.0, sz * 0.18), 0.018, 0.018, 5, c(0x5a3a24))
+        cityrender.fx.transport.tube(mut m, v(sx * 0.36, 0.0, sz * 0.18), v(sx * 0.46, 0.0, sz * 0.18), 0.022, 0.022, 5, c(0x7a5a3a))
+    }
+    m
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    cityrender.mesh.emit_mesh(mut out, M_PLATE, plate_mesh())
+    for r in 0..RINGS {
+        cityrender.mesh.emit_mesh(mut out, M_RING0 + r, ring_mesh(r))
+    }
+    cityrender.mesh.emit_mesh(mut out, M_DOME, dome_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_PIT, pit_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_ANVIL, anvil_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_HASPEL, haspel_mesh())
+    cityrender.mesh.emit_mesh(mut out, M_DRUM, drum_mesh())
+}
+
+// ---------------------------------------------------------------- per frame
+
+// rigid groups: plate, rings 0..5, dome, pit, anvil, haspel, drum
+const G_PLATE: u64 = 0
+const G_RING0: u64 = 1
+const G_DOME: u64 = 7
+const G_PIT: u64 = 8
+const G_ANVIL: u64 = 9
+const G_HASPEL: u64 = 10
+const G_DRUM: u64 = 11
+const GROUPS: u64 = 12
+const S_ADD: u64 = 0
+const S_BLEND: u64 = 1
+
+priv fn none() -> cityrender.V3 { v(0.0, 0.0, 0.0) }
+
+priv fn meiler(f: cityrender.frame.Frame, fx: [f32], o: u64, mut b: cityrender.fx.transport.Batch, mut sp: cityrender.fx.transport.Batch) {
+    let cx = fx[o + 1] + 0.5
+    let cz = fx[o + 2] + 0.5
+    let phase = fx[o + 3].to_u32()
+    let wood = fx[o + 4]
+    let fire = fx[o + 5] > 0.5
+    let y = cityrender.fx.transport.ground(f, cx, cz)
+    let bs = cityrender.fx.transport.yaw_basis(v(cx, y, cz), 0.3)
+    b.rigid(G_PLATE, bs, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    let t = f.time
+    if phase == 0 {
+        let rings = cityrender.clampf((wood / 10.0).floor(), 1.0, 6.0).to_u64()
+        for r in 0..rings {
+            b.rigid(G_RING0 + r, bs, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+        }
+        return
+    }
+    let burning = phase == 1
+    b.rigid(G_DOME, bs, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, if burning { 0.0 } else { -0.22 })
+    // smoke from the vents and the top: thick and pale while smouldering, thin while cooling,
+    // dark and heavy if the kiln caught fire
+    let n: u64 = if fire { 16 } else if burning { 14 } else { 6 }
+    let col = if fire { c(0x4a4440) } else { c(0xb8b4aa) }
+    let strength: f32 = if fire { 0.55 } else if burning { 0.38 } else { 0.18 }
+    let rise: f32 = if burning || fire { 4.2 } else { 2.4 }
+    for i in 0..n {
+        let fi = i.to_f32()
+        let speed: f32 = if burning || fire { 0.2 } else { 0.12 }
+        let ph = cityrender.fx.transport.fract(t * speed + fi / n.to_f32())
+        // source: the top opening or one of the vents
+        let vent = i % 3
+        let va = fi * 1.26 + 0.2
+        let src = if vent == 0 { v(0.0, DOME_H, 0.0) } else { v(std.f32.cos(va) * 0.55, DOME_H * 0.89, std.f32.sin(va) * 0.55) }
+        let wind = v(0.7 + std.f32.sin(t * 0.13) * 0.25, 0.0, 0.3)
+        let p = v(cx, y, cz).add(src).add(v(std.f32.sin(fi * 2.3 + t * 0.3) * 0.12 * (1.0 + ph * 2.0), ph * rise, std.f32.cos(fi * 1.7 + t * 0.2) * 0.12)).add(wind.scale(ph * ph * 1.8))
+        let a = cityrender.minf(1.0, ph * 5.0) * (1.0 - ph) * strength
+        let ember = if fire { (1.0 - ph) * 1.2 } else if burning { (1.0 - ph) * (1.0 - ph) * 0.25 * f.night } else { 0.0 }
+        sp.sprite(S_BLEND, p, 0.18 + ph * (if burning || fire { 1.2 } else { 0.7 }), col, a, cityrender.fx.transport.SP_SMOKE, fi + ph, ember, fi * 0.41, none())
+    }
+    // glowing vents (smouldering) and flames / glow when it caught fire
+    if burning || fire {
+        let flick = 0.8 + std.f32.sin(t * 9.0) * 0.12 + std.f32.sin(t * 5.3 + 1.0) * 0.1
+        for i in 0..5 {
+            let va = i.to_f32() * 1.26 + 0.2
+            let p = v(cx + std.f32.cos(va) * 0.55, y + DOME_H * 0.89 + 0.03, cz + std.f32.sin(va) * 0.55)
+            let k = (0.35 + 0.65 * f.night) * (if fire { 2.5 } else { 1.0 })
+            sp.sprite(S_ADD, p, 0.13, c(0xff6a20).scale(2.2 * flick * k), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+        }
+        if fire {
+            sp.sprite(S_ADD, v(cx + 0.3, y + 0.75, cz + 0.2), 0.7, c(0xff7a28).scale(3.0 * flick), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+            sp.sprite(S_ADD, v(cx, y + 0.05, cz), 3.0, c(0xff6a20).scale((0.08 + f.night * 0.3) * flick), 1.0, cityrender.fx.transport.SP_POOL, 0.0, 0.0, 0.0, none())
+        } else {
+            sp.sprite(S_ADD, v(cx, y + 0.05, cz), 2.2, c(0xff6a20).scale(0.15 * f.night * flick), 1.0, cityrender.fx.transport.SP_POOL, 0.0, 0.0, 0.0, none())
+        }
+    }
+}
+
+priv fn pit(f: cityrender.frame.Frame, fx: [f32], o: u64, mut b: cityrender.fx.transport.Batch, mut sp: cityrender.fx.transport.Batch) {
+    let px = fx[o + 7]
+    let pz = fx[o + 8]
+    let mx = fx[o + 9]
+    let mz = fx[o + 10]
+    let dx = mx - px
+    let dz = mz - pz
+    let ex = px + 0.5 + dx * 0.45
+    let ez = pz + 0.5 + dz * 0.45
+    let y = cityrender.fx.transport.ground(f, mx + 0.5, mz + 0.5)
+    let yaw = std.f32.atan2(dx, dz)
+    let bs = cityrender.fx.transport.yaw_basis(v(ex, y, ez), yaw)
+    b.rigid(G_PIT, bs, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    // the lantern glows at dusk and night
+    if f.night > 0.05 {
+        let lp = bs.at(v(0.64, 0.84, 0.06))
+        let flick = 0.9 + std.f32.sin(f.time * 7.0) * 0.06
+        sp.sprite(S_ADD, lp, 0.22, c(0xffb050).scale(2.2 * f.night * flick), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+        let gp = bs.at(v(0.5, 0.0, 0.5))
+        sp.sprite(S_ADD, v(gp.x, cityrender.fx.transport.ground(f, gp.x, gp.z) + 0.04, gp.z), 1.3, c(0xffa040).scale(0.35 * f.night * flick), 1.0, cityrender.fx.transport.SP_POOL, 0.0, 0.0, 0.0, none())
+    }
+}
+
+priv fn anvil(f: cityrender.frame.Frame, forging: bool, mut b: cityrender.fx.transport.Batch, mut sp: cityrender.fx.transport.Batch) {
+    let si = cityrender.fx.transport.find_kind(f.cache, cityrender.houses.K_SMITHY.to_f32())
+    if si < 0 { return }
+    let bb = cityrender.fx.transport.bbox(f.cache, si)
+    let (w, d) = bb.wd()
+    let fr = bb.frame()
+    let ap = fr.at(v(w * 0.5 - 0.55, 0.0, d * 0.5 + 0.38))
+    let ab = cityrender.fx.transport.yaw_basis(v(ap.x, cityrender.fx.transport.ground(f, ap.x, ap.z), ap.z), bb.yaw + 0.25)
+    b.rigid(G_ANVIL, ab, 1.25, 1.25, 1.25, 0.0, 0.0, 0.0, 0.0)
+    if !forging { return }
+    let t = f.time
+    let face = ab.at(v(0.0, 0.49, 0.0))
+    // the glowing workpiece on the anvil
+    sp.sprite(S_ADD, face.add(v(0.0, 0.01, 0.0)), 0.09, c(0xff8a30).scale(4.0), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+    // hammer strikes every 0.55 s: a flash and a burst of sparks
+    let period: f32 = 0.55
+    let since = cityrender.fx.transport.fract(t / period) * period
+    let flash = std.f32.exp(-since * 14.0)
+    sp.sprite(S_ADD, face.add(v(0.0, 0.03, 0.0)), 0.35, c(0xffc060).scale(3.0 * flash), 1.0, cityrender.fx.transport.SP_GLOW, 0.0, 0.0, 0.0, none())
+    let burst = (t / period).floor().to_i64().to_u32()
+    for i in 0..22 {
+        let ii = i.to_u32()
+        // each spark belongs to the current or the previous burst
+        let back = ii % 2
+        let age = since + back.to_f32() * period
+        let cyc = burst.wrapping_sub(back)
+        let life = 0.45 + cityrender.fx.transport.rnd2(ii, cyc.wrapping_add(7)) * 0.5
+        if age > life { continue }
+        let a = cityrender.fx.transport.rnd2(ii, cyc) * cityrender.TAU
+        let spd = 0.6 + cityrender.fx.transport.rnd2(ii + 31, cyc) * 1.3
+        let vy0 = 0.8 + cityrender.fx.transport.rnd2(ii + 63, cyc) * 1.4
+        let vel = v(std.f32.cos(a) * spd, vy0 - 5.0 * age, std.f32.sin(a) * spd)
+        let p = face.add(v(std.f32.cos(a) * spd * age, vy0 * age - 2.5 * age * age, std.f32.sin(a) * spd * age))
+        if p.y < face.y - 0.55 { continue }
+        let fade = 1.0 - age / life
+        sp.sprite(S_ADD, p, 0.013, c(0xffb040).scale(6.0), fade, cityrender.fx.transport.SP_SPARK, 0.0, 1.8, 0.0, vel)
+    }
+}
+
+priv fn haspel(f: cityrender.frame.Frame, mining: bool, mut b: cityrender.fx.transport.Batch) {
+    let mi = cityrender.fx.transport.find_kind(f.cache, cityrender.houses.K_MINE.to_f32())
+    if mi < 0 { return }
+    let bb = cityrender.fx.transport.bbox(f.cache, mi)
+    let (w, _) = bb.wd()
+    let fr = bb.frame()
+    let p = fr.at(v(-w * 0.5 - 0.15, 0.0, w * 0.45 + 0.25))
+    let hb = cityrender.fx.transport.yaw_basis(v(p.x, cityrender.fx.transport.ground(f, p.x, p.z), p.z), bb.yaw + 0.35)
+    b.rigid(G_HASPEL, hb, 1.2, 1.2, 1.2, 0.0, 0.0, 0.0, 0.0)
+    let a = if mining { f.time * 2.2 } else { 0.4 }
+    let db = hb.spin_x(v(0.0, 0.6, 0.0), a)
+    b.rigid(G_DRUM, db, 1.2, 1.2, 1.2, 0.0, 0.0, 0.0, 0.0)
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let (o, len) = cityrender.fx.transport.section(fx, FX_K)
+    let b = cityrender.fx.transport.Batch.new(GROUPS)
+    let sp = cityrender.fx.transport.Batch.new(2)
+    let ok = len >= SECTION
+    if ok && fx[o] > 0.5 { meiler(f, fx, o, mut b, mut sp) }
+    if ok && fx[o + 6] > 0.5 { pit(f, fx, o, mut b, mut sp) }
+    anvil(f, ok && fx[o + 11] > 0.5, mut b, mut sp)
+    haspel(f, ok && fx[o + 12] > 0.5, mut b)
+    let rr = b.commit(f, pass, I_RIGID, mut c, mut inst)
+    let sr = sp.commit(f, pass, I_SPRITE, mut c, mut inst)
+    if pass == cityrender.frame.PASS_SHADOW || pass == cityrender.frame.PASS_OPAQUE {
+        if b.count() == 0 { return }
+        let shadow = pass == cityrender.frame.PASS_SHADOW
+        if shadow {
+            c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_OFFSET)
+        } else {
+            c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        }
+        c.prog(if shadow { cityrender.fx.transport.P_SH_RIGID } else { cityrender.fx.transport.P_RIGID })
+        let meshes: [u32; 12] = [M_PLATE, M_RING0, M_RING0 + 1, M_RING0 + 2, M_RING0 + 3, M_RING0 + 4, M_RING0 + 5, M_DOME, M_PIT, M_ANVIL, M_HASPEL, M_DRUM]
+        for g in 0..GROUPS {
+            cityrender.fx.transport.draw_group(mut c, rr, g, meshes[g], I_RIGID)
+        }
+    } else if pass == cityrender.frame.PASS_TRANSPARENT && sp.count() > 0 {
+        cityrender.fx.transport.draw_sprites(mut c, sr, I_SPRITE)
+    }
+}
+
+/// Lights hook (registry.light_modules): smouldering / burning Kohlenmeiler, the lantern at the
+/// Erzgrube and the glowing workpiece on the anvil (same positions as the sprites in draw()).
+pub fn lights(f: cityrender.frame.Frame, fx: [f32], mut lights: Vec<f32>) {
+    let (o, len) = cityrender.fx.transport.section(fx, FX_K)
+    if len < SECTION { return }
+    let t = f.time
+    if fx[o] > 0.5 {
+        let burning = fx[o + 3].to_u32() == 1
+        let fire = fx[o + 5] > 0.5
+        if burning || fire {
+            let cx = fx[o + 1] + 0.5
+            let cz = fx[o + 2] + 0.5
+            let y = cityrender.fx.transport.ground(f, cx, cz)
+            let k = if fire { 2.6 } else { 0.5 + 0.7 * f.night }
+            cityrender.lights.add(mut lights, v(cx, y + DOME_H + 0.2, cz), if fire { 5.0 } else { 3.2 }, c(0xff7a2a), k, 0.45, 41.0, 0.0, 0.0)
+        }
+    }
+    if fx[o + 6] > 0.5 && f.night > 0.05 {
+        let px = fx[o + 7]
+        let pz = fx[o + 8]
+        let mx = fx[o + 9]
+        let mz = fx[o + 10]
+        let dx = mx - px
+        let dz = mz - pz
+        let y = cityrender.fx.transport.ground(f, mx + 0.5, mz + 0.5)
+        let bs = cityrender.fx.transport.yaw_basis(v(px + 0.5 + dx * 0.45, y, pz + 0.5 + dz * 0.45), std.f32.atan2(dx, dz))
+        cityrender.lights.add(mut lights, bs.at(v(0.64, 0.84, 0.16)), 2.6, c(0xffb050), 1.1 * cityrender.sstep(0.05, 0.4, f.night), 0.2, 43.0, 0.0, 0.0)
+    }
+    if fx[o + 11] > 0.5 {
+        let si = cityrender.fx.transport.find_kind(f.cache, cityrender.houses.K_SMITHY.to_f32())
+        if si >= 0 {
+            let bb = cityrender.fx.transport.bbox(f.cache, si)
+            let (w, d) = bb.wd()
+            let ap = bb.frame().at(v(w * 0.5 - 0.55, 0.0, d * 0.5 + 0.38))
+            let since = cityrender.fx.transport.fract(t / 0.55) * 0.55
+            let flash = std.f32.exp(-since * 14.0)
+            cityrender.lights.add(mut lights, v(ap.x, cityrender.fx.transport.ground(f, ap.x, ap.z) + 0.7, ap.z), 1.8, c(0xff9a40), 0.5 + 1.4 * flash, 0.1, 44.0, 0.0, 0.0)
+        }
+    }
+}

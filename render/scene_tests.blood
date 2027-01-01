@@ -1,0 +1,109 @@
+namespace cityrender.abi
+
+// End-to-end tests over the exported ABI on a small synthetic world:
+// 24x20 grass map, one 2x2 house at (10,8) with its door on the south side.
+
+priv fn world_terrain() -> Vec<u8> { Vec.filled(24 * 20, 0) }
+priv fn world_elev() -> Vec<f32> { Vec.filled(24 * 20, 0.3) }
+priv fn world_buildings() -> Vec<f32> {
+    let b: Vec<f32> = Vec.filled(20, 0.0)
+    b[0] = 10.0
+    b[1] = 8.0
+    b[2] = 2.0
+    b[3] = 2.0
+    b[4] = 10.0
+    b[5] = 10.0
+    b[7] = 1234.0
+    b[8] = 1.0
+    b[9] = 1.0
+    b[15] = -1.0
+    b
+}
+
+test "build emits terrain, buildings and a terminated stream" {
+    let cache: Vec<f32> = Vec.filled(cr_cache_size(24, 20, 1).to_u64(), 0.0)
+    let out: Vec<f32> = Vec.filled(4000000, 0.0)
+    let props: Vec<f32> = [1.0, 3.0, 3.0, 0.5, 0.0, 18.0, 15.0, 0.2]
+    let n = cr_build(world_terrain(), world_elev(), props, world_buildings(), 24, 20, cityrender.registry.B_ALL, mut cache, mut out)
+    assert n > 0
+    assert n.to_u64() <= out.len()
+    // first record is the terrain mesh with indices forming whole triangles
+    assert out[0] == 1.0
+    assert out[1] == cityrender.registry.M_TERRAIN.to_f32()
+    let ic = out[3].to_u64()
+    assert ic > 0 && ic % 3 == 0
+    // stream is terminated
+    assert out[n.to_u64() - 1] == 0.0
+    // house bounding box is in the cache and above the ground
+    assert cache[cityrender.world.C_NB] == 1.0
+    let ob = cache[cityrender.world.C_OFF_B].to_u64()
+    assert cache[ob + 5] > cache[ob + 4] + 1.0
+}
+
+test "cache too small returns zero instead of trapping" {
+    let cache: Vec<f32> = Vec.filled(16, 0.0)
+    let out: Vec<f32> = Vec.filled(64, 0.0)
+    let props: Vec<f32> = []
+    assert cr_build(world_terrain(), world_elev(), props, world_buildings(), 24, 20, cityrender.registry.B_ALL, mut cache, mut out) == 0
+}
+
+test "every program has both stages" {
+    let buf: Vec<u8> = Vec.filled(200000, 0)
+    for id in 1..14 {
+        assert cr_program_src(id.to_u32(), 0, mut buf) > 100
+        assert cr_program_src(id.to_u32(), 1, mut buf) > 100
+    }
+}
+
+test "camera, frame and picking work together" {
+    let cache: Vec<f32> = Vec.filled(cr_cache_size(24, 20, 1).to_u64(), 0.0)
+    let out: Vec<f32> = Vec.filled(4000000, 0.0)
+    let props: Vec<f32> = []
+    let n = cr_build(world_terrain(), world_elev(), props, world_buildings(), 24, 20, cityrender.registry.B_ALL, mut cache, mut out)
+    assert n > 0
+    let cam: Vec<f32> = Vec.filled(cr_cam_size().to_u64(), 0.0)
+    cr_cam_init(mut cam, cache)
+    cr_cam_input(mut cam, cityrender.camera.OP_JUMP, 11.0, 9.0, 1.0)
+    cr_cam_input(mut cam, cityrender.camera.OP_DIST, 12.0, 1.0, 0.0)
+    cr_cam_snap(mut cam, cache)
+    // one visible villager standing south of the house
+    let agents: Vec<f32> = Vec.filled(cityrender.people.AG, 0.0)
+    agents[0] = 8.5
+    agents[1] = 11.5
+    agents[2] = 8.5
+    agents[3] = 11.5
+    agents[5] = 1.0
+    agents[8] = 14000000.0
+    agents[10] = 3000000.0
+    let ast: Vec<f32> = Vec.filled(cityrender.people.AS, 0.0)
+    let input: Vec<f32> = Vec.filled(cityrender.frame.INPUT_SIZE, 0.0)
+    input[cityrender.frame.I_DT] = 0.016
+    input[cityrender.frame.I_W] = 800.0
+    input[cityrender.frame.I_H] = 600.0
+    input[cityrender.frame.I_MINUTE] = 720.0
+    input[cityrender.frame.I_TICK] = 0.2
+    input[cityrender.frame.I_SELECTED] = -1.0
+    input[cityrender.frame.I_HOVER] = -1.0
+    input[cityrender.frame.I_CSSW] = 800.0
+    input[cityrender.frame.I_CSSH] = 600.0
+    let fx: Vec<f32> = Vec.filled(16, 0.0)
+    let uni: Vec<f32> = Vec.filled(cityrender.frame.U_COUNT, 0.0)
+    let inst: Vec<f32> = Vec.filled(4096, 0.0)
+    let cmds: Vec<u32> = Vec.filled(8192, 0)
+    let words = cr_frame(mut cam, input, agents, mut ast, cache, fx, mut uni, mut inst, mut cmds)
+    assert words > 10
+    assert cmds[words.to_u64() - 1] == cityrender.cmd.END
+    // the agent state was initialised at the agent position
+    assert cityrender.absf(ast[0] - 8.5) < 0.01 && cityrender.absf(ast[1] - 11.5) < 0.01
+    // project the villager to the screen and pick it back
+    let p: Vec<f32> = Vec.filled(4, 0.0)
+    cr_project(cam, ast[0], ast[5] + 0.4, ast[1], 800.0, 600.0, mut p)
+    assert p[3] > 0.5
+    assert p[0] > 0.0 && p[0] < 800.0 && p[1] > 0.0 && p[1] < 600.0
+    assert cr_pick(cam, cache, agents, ast, p[0], p[1], 800.0, 600.0) == 0
+    // the house centre picks building 0
+    cr_project(cam, 11.0, cr_height(cache, 11.0, 9.0) + 0.8, 9.0, 800.0, 600.0, mut p)
+    assert cr_pick(cam, cache, agents, ast, p[0], p[1], 800.0, 600.0) == -2
+    // a screen corner far from both hits nothing or ground only
+    assert cr_pick(cam, cache, agents, ast, 2.0, 2.0, 800.0, 600.0) == -1
+}

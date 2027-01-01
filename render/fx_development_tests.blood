@@ -1,0 +1,223 @@
+namespace cityrender.fx.development
+
+// Synthetic village: 40 x 32 grass, a 3 x 3 plaza at (18..20, 14..16), an east-west road through it,
+// a river (x = 30) crossed by the road, a market and a ring of houses.
+
+priv fn t_w() -> u64 { 40 }
+priv fn t_h() -> u64 { 32 }
+
+priv fn t_terrain() -> Vec<u8> {
+    let t: Vec<u8> = Vec.filled(40 * 32, cityrender.world.T_GRASS)
+    for y in 0..32 {
+        t[y * 40 + 30] = cityrender.world.T_WATER
+        t[y * 40 + 31] = cityrender.world.T_WATER
+    }
+    for x in 0..40 {
+        t[15 * 40 + x] = cityrender.world.T_ROAD
+    }
+    for y in 14..17 {
+        for x in 18..21 {
+            t[y * 40 + x] = cityrender.world.T_PLAZA
+        }
+    }
+    t
+}
+
+priv fn put_building(mut b: Vec<f32>, x: f32, y: f32, kind: f32, seed: f32, annex: f32, plot: f32, constr: f32) {
+    let o = b.len()
+    for k in 0..cityrender.world.BS { b.push(0.0) }
+    b[o + cityrender.world.B_X] = x
+    b[o + cityrender.world.B_Y] = y
+    b[o + cityrender.world.B_W] = 2.0
+    b[o + cityrender.world.B_H] = 2.0
+    b[o + cityrender.world.B_DOORX] = x
+    b[o + cityrender.world.B_DOORY] = y + 2.0
+    b[o + cityrender.world.B_KIND] = kind
+    b[o + cityrender.world.B_SEED] = seed
+    b[o + cityrender.world.B_TIER] = 2.0
+    b[o + cityrender.world.B_COND] = 0.35
+    b[o + cityrender.world.B_CONSTR] = constr
+    b[o + cityrender.world.B_ANNEX] = annex
+    b[o + cityrender.world.B_SIGN] = plot
+}
+
+priv fn t_buildings() -> Vec<f32> {
+    let b: Vec<f32> = []
+    put_building(mut b, 17.0, 11.0, cityrender.houses.K_MARKET.to_f32(), 5.0, 0.0, 0.0, -1.0)
+    put_building(mut b, 12.0, 8.0, 0.0, 101.0, 31.0, 63.0, -1.0)
+    put_building(mut b, 24.0, 8.0, 0.0, 202.0, 9.0, 5.0, -1.0)
+    put_building(mut b, 12.0, 19.0, 0.0, 303.0, 0.0, 0.0, 0.4)
+    put_building(mut b, 24.0, 19.0, 0.0, 404.0, 2.0, 16.0, -1.0)
+    put_building(mut b, 6.0, 12.0, cityrender.houses.K_BAUSTELLE.to_f32(), 505.0, 0.0, 0.0, 0.8)
+    b
+}
+
+priv fn t_ground() -> cityrender.world.Ground {
+    let elev: Vec<f32> = Vec.filled(40 * 32, 0.3)
+    cityrender.world.build_ground(t_terrain(), elev, t_w(), t_h(), t_buildings())
+}
+
+/// Every mesh record in a resource stream: (id, vertex count, all indices in range).
+priv fn stream_ids(out: [f32]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let i: u64 = 0
+    while i < out.len() {
+        let tag = out[i]
+        if tag == 1.0 {
+            let id = out[i + 1].to_u32()
+            let vc = out[i + 2].to_u64()
+            let ic = out[i + 3].to_u64()
+            let base = i + 4 + vc * cityrender.mesh.STRIDE
+            for k in 0..ic {
+                assert out[base + k].to_u64() < vc
+            }
+            assert ic % 3 == 0
+            ids.push(id)
+            i = base + ic
+        } else if tag == 2.0 {
+            let n = out[i + 2].to_u64()
+            i = i + 4 + n * 16
+        } else {
+            i = out.len()
+        }
+    }
+    ids
+}
+
+priv fn mesh_ok(m: cityrender.mesh.Mesh) -> bool {
+    let vc = m.vcount()
+    for k in m.i {
+        if k.to_u64() >= vc { return false }
+    }
+    for vi in 0..vc {
+        let o = vi * cityrender.mesh.STRIDE
+        for j in 0..9 {
+            let x = m.v[o + j]
+            if !(x > -1000000.0 && x < 1000000.0) { return false }
+        }
+    }
+    m.i.len() % 3 == 0
+}
+
+test "village centre and wall radius follow the server rules" {
+    let g = t_ground()
+    let (cx, cz) = centre(t_terrain(), g)
+    assert cityrender.absf(cx - 19.5) < 0.001 && cityrender.absf(cz - 15.5) < 0.001
+    let r = wall_radius(t_buildings(), cx, cz)
+    assert r >= 3.0 && r <= 26.0
+    assert r == r.floor()
+}
+
+test "scene build emits all development meshes with valid indices" {
+    let g = t_ground()
+    let out: Vec<f32> = []
+    build(t_terrain(), [], t_buildings(), g, mut out)
+    let ids = stream_ids(out)
+    assert ids.contains(M_SQUARE)
+    assert ids.contains(M_PAVE)
+    assert ids.contains(M_WALL_DONE)
+    assert ids.contains(M_WALL_LOW)
+    assert ids.contains(M_MARKET)
+    assert ids.contains(M_BRIDGE_WOOD)
+    assert ids.contains(M_BRIDGE_STONE)
+    assert ids.contains(M_WAGONS)
+    assert ids.contains(M_WAGONS + MAX_WAGONS - 1)
+}
+
+test "fx section switches parts on and off" {
+    let none: Vec<f32> = Vec.filled(4096, 0.0)
+    let ids0 = visible(none)
+    assert ids0.len() == 2
+    assert ids0.contains(M_SQUARE) && ids0.contains(M_BRIDGE_WOOD)
+    let fx: Vec<f32> = Vec.filled(4096, 0.0)
+    let off: u64 = 64 + 400 * K
+    fx[2 * K] = off.to_f32()
+    fx[2 * K + 1] = S_LEN.to_f32()
+    fx[off + S_FLAGS] = 63.0
+    fx[off + S_WAGONS] = 3.0
+    fx[off + S_LIT] = 0.5
+    let ids = visible(fx)
+    assert ids.contains(M_PAVE) && ids.contains(M_LANTERN) && ids.contains(M_MARKET)
+    assert ids.contains(M_WALL_DONE) && !ids.contains(M_WALL_LOW)
+    assert ids.contains(M_BRIDGE_STONE) && !ids.contains(M_BRIDGE_WOOD)
+    assert ids.contains(M_WAGONS + 2)
+    assert lit_groups(fx) == 2
+    assert ids.contains(M_HEAD_LIT) && ids.contains(M_HEAD_LIT + 1) && ids.contains(M_HEAD_DARK + 2) && ids.contains(M_HEAD_DARK + 3)
+    // unfinished wall
+    fx[off + S_FLAGS] = 4.0
+    let ids2 = visible(fx)
+    assert ids2.contains(M_WALL_LOW) && !ids2.contains(M_WALL_DONE)
+    assert lit_groups(fx) == 0
+    // garbage section is ignored
+    fx[2 * K] = 5000.0
+    assert visible(fx).len() == 2
+}
+
+test "lantern lights sit above the ground next to the streets" {
+    let g = t_ground()
+    let l = lantern_lights(t_terrain(), t_buildings(), g)
+    assert l.len() % 3 == 0
+    let n = l.len() / 3
+    for i in 0..n {
+        assert l[i * 3 + 1] > g.height(l[i * 3], l[i * 3 + 2]) + 0.5
+    }
+}
+
+test "houses with annexes, plots, decay and construction build valid meshes" {
+    let g = t_ground()
+    let b = t_buildings()
+    let nb = b.len() / cityrender.world.BS
+    for bi in 0..nb {
+        let m = cityrender.mesh.Mesh.new()
+        cityrender.houses.building(mut m, b, bi * cityrender.world.BS, g)
+        assert m.vcount() > 0
+        assert mesh_ok(m)
+    }
+    // the annexes and plot extras add geometry
+    let plain = cityrender.mesh.Mesh.new()
+    let rich = cityrender.mesh.Mesh.new()
+    let b2 = b.clone()
+    b2[cityrender.world.BS + cityrender.world.B_ANNEX] = 0.0
+    b2[cityrender.world.BS + cityrender.world.B_SIGN] = 0.0
+    cityrender.houses.building(mut plain, b2, cityrender.world.BS, g)
+    cityrender.houses.building(mut rich, b, cityrender.world.BS, g)
+    assert rich.vcount() > plain.vcount() + 500
+    // every construction stage
+    for k in 0..11 {
+        let b3 = b.clone()
+        let o = 5 * cityrender.world.BS
+        b3[o + cityrender.world.B_CONSTR] = k.to_f32() / 10.0
+        let m = cityrender.mesh.Mesh.new()
+        cityrender.houses.building(mut m, b3, o, g)
+        assert mesh_ok(m)
+    }
+}
+
+test "paving overlay is an exact copy of the terrain cells around the paved tiles" {
+    let g = t_ground()
+    let terrain = t_terrain()
+    let t = cityrender.terrain.build_terrain(terrain, g)
+    let (cx, cz) = centre(terrain, g)
+    let streets = paving(terrain, g, cx, cz, 12.0)
+    let plaza = cityrender.terrain.build_pave_overlay(terrain, g, pave_mask(terrain, g, cx, cz, 0.0, false))
+    assert mesh_ok(streets) && mesh_ok(plaza)
+    assert plaza.i.len() > 0 && streets.i.len() > plaza.i.len()
+    let rf = cityrender.world.R.to_f32()
+    let st = cityrender.mesh.STRIDE
+    let paved_seen = false
+    for vi in 0..streets.vcount() {
+        let o = vi * st
+        let i = (streets.v[o] * rf + 0.5).floor().to_u64()
+        let j = (streets.v[o + 2] * rf + 0.5).floor().to_u64()
+        let to = (j * g.vw + i) * st
+        // position, normal, colour and path weight are bit-identical (same depth, no seam)
+        for k in 0..10 {
+            assert streets.v[o + k] == t.v[to + k]
+        }
+        let a1 = streets.v[o + 10]
+        if a1 < -0.5 { paved_seen = true }
+        // where nothing is paved the field / forest weight matches the terrain too
+        if t.v[to + 10] >= 0.0 && a1 >= 0.0 { assert a1 == t.v[to + 10] }
+    }
+    assert paved_seen
+}

@@ -7,26 +7,27 @@
 // Decisions: Jeff (via AIBrain.askNoul/askChoice, small own budget) with rule fallbacks; offline / without
 // AI everything is decided synchronously by the rules.
 import { DAYS_PER_YEAR, MINUTES_PER_DAY, type Building, type ChronicleEntry, type Emotion, type GodEvent, type Season, type VillageView } from "../shared/protocol.ts";
-import { clamp, r2 } from "./rng.ts";
+import { clamp, r2, REAKTION } from "./rng.ts";
 import type { Agent, Sim } from "./sim.ts";
 import { conscienceCurve } from "./ai/brain.ts";
 import { persona } from "./ai/persona.ts";
 import { FEMALE, JOB_DE, MALE, STRANGER_SURNAMES } from "./speech.ts";
+import { IMP } from "./memory.ts";
 
 interface Pt { x: number; y: number }
 type Belief = "Glaube" | "Teilen" | "Fremde" | "Neues" | "Obrigkeit";
 const BELIEFS: Belief[] = ["Glaube", "Teilen", "Fremde", "Neues", "Obrigkeit"];
 
 /** god-mode events handled by this module (new ones) */
-export const DRAMA_GODS: GodEvent[] = ["fire", "wolves", "flood", "traders", "tax_collector", "preacher", "inheritance", "missing_child", "theft", "council"];
+export const DRAMA_GODS: GodEvent[] = ["comet", "fire", "wolves", "flood", "traders", "tax_collector", "preacher", "inheritance", "missing_child", "theft", "council"];
 
 const STAGE_DE = ["", "Kränkung", "Fehde", "Handgreiflichkeit", "Dorfgericht"] as const;
 
-interface Feud { g: number; st: number; day: number; fights: number; why?: string; court?: boolean; fightAt?: number; again?: boolean }
+interface Feud { g: number; st: number; day: number; fights: number; why?: string; court?: boolean; fightAt?: number; again?: boolean; /** [Folgen] times this pair stood before the Dorfgericht; oath of peace until village day */ courts?: number; oathUntil?: number }
 
 type QKind = "tax" | "poor_relief" | "strangers" | "stranger_stay" | "banish" | "wolf_hunt" | "project" | "refuse_tax" | "depose_priest"
   | "ext"; // [Figuren] motion of another module (handler in Drama.extMotions, e.g. server/figures.ts)
-export interface Question { kind: QKind; subject?: string; dir?: 1 | -1; project?: string; prio: number; /** [Figuren] */ ext?: string; arg?: string; by?: string }
+export interface Question { kind: QKind; subject?: string; dir?: 1 | -1; project?: string; prio: number; /** [Figuren] */ ext?: string; arg?: string; by?: string; /** [Orphans] voting round and guardians already voted down */ round?: number; tried?: string[] }
 /** [Figuren] handler for council motions filed by other modules (registered at runtime; questions persist as plain data) */
 export interface ExtMotion {
   text(q: Question): { title: string; yes: string; no: string; lage: string };
@@ -59,6 +60,8 @@ export interface DramaSave {
   timers: Timer[];
   burned: Record<string, Burned>;
   wolvesUntil: number; lordAngry: boolean; millBrokenUntil: number;
+  /** [Folgen] court convictions per person (decay slowly) */ conv?: Record<string, { n: number; day: number }>;
+  /** [Komet] comet visible until T */ cometUntil?: number;
   preacher?: { id: string; until: number };
   missing?: { child: string; since: number; nights: number };
   injured: Record<string, number>;
@@ -108,6 +111,7 @@ const EVENTS: { ev: GodEvent; tier: 1 | 2 | 3; gap: number; s: Record<Season, nu
   { ev: "tax_collector", tier: 2, gap: 150, s: { spring: 0.2, summer: 0.4, autumn: 2.5, winter: 0.5 } },
   { ev: "harvest_fail", tier: 3, gap: 150, s: { spring: 0, summer: 0.8, autumn: 2, winter: 0 } },
   { ev: "flood", tier: 3, gap: 120, s: { spring: 2.5, summer: 0.3, autumn: 0.8, winter: 0 } },
+  { ev: "comet", tier: 2, gap: 300, s: { spring: 0.6, summer: 0.5, autumn: 0.8, winter: 1 } }, // [Komet]
   { ev: "plague", tier: 3, gap: 240, s: { spring: 0.4, summer: 0.5, autumn: 0.4, winter: 0.3 } },
 ];
 
@@ -119,6 +123,10 @@ export class Drama {
   feuds: Record<string, Feud> = {};
   rep: Record<string, number> = {};
   record: Record<string, number> = {};
+  /** [Folgen] court convictions for feuds */
+  conv: Record<string, { n: number; day: number }> = {};
+  /** [Komet] */
+  cometUntil = 0;
   rules = { tax: 0.01, strangers: true, poorRelief: false, refuseTax: false, projects: [] as Project[], built: [] as string[] };
   agenda: Question[] = [];
   lastCouncilDay = -99;
@@ -156,7 +164,7 @@ export class Drama {
       wolvesUntil: this.wolvesUntil, lordAngry: this.lordAngry, millBrokenUntil: this.millBrokenUntil,
       preacher: this.preacher, missing: this.missing, injured: this.injured, secrets: this.secrets, fireVictims: this.fireVictims,
       priestSince: this.priestSince, noPriestDays: this.noPriestDays, priestComing: this.priestComing, lastDoctrine: this.lastDoctrine,
-      stats: this.stats,
+      stats: this.stats, conv: this.conv, cometUntil: this.cometUntil,
     };
   }
   load(d?: Partial<DramaSave>) {
@@ -172,7 +180,7 @@ export class Drama {
       burned: d.burned ?? {}, wolvesUntil: d.wolvesUntil ?? 0, lordAngry: d.lordAngry ?? false, millBrokenUntil: d.millBrokenUntil ?? 0,
       preacher: d.preacher, missing: d.missing, injured: d.injured ?? {}, secrets: d.secrets ?? [], fireVictims: d.fireVictims ?? [],
       priestSince: d.priestSince ?? day - 2000, noPriestDays: d.noPriestDays ?? 0, priestComing: d.priestComing ?? false,
-      lastDoctrine: d.lastDoctrine, stats: d.stats ?? {},
+      lastDoctrine: d.lastDoctrine, stats: d.stats ?? {}, conv: d.conv ?? {}, cometUntil: d.cometUntil ?? 0,
     });
     this.rules = { tax: 0.01, strangers: true, poorRelief: false, refuseTax: false, projects: [], built: [], ...(d.rules ?? {}) };
     this.viewCache = undefined;
@@ -261,7 +269,9 @@ export class Drama {
     const stub = (a.info.temperament.stubbornness + b.info.temperament.stubbornness) / 2;
     const angry = (a.emotion === "anger" ? 0.04 : 0) + (b.emotion === "anger" ? 0.04 : 0);
     const fam = this.isFamily(a, b) ? 0.6 : 1;
-    f.g = clamp(f.g + w * (0.1 + 0.12 * stub + angry) * (f.st >= 1 ? 1.4 : 1) * (1 - 0.6 * Math.max(0, this.s.mutual(a, b))) * fam);
+    f.g = clamp(f.g + w * REAKTION * (0.1 + 0.12 * stub + angry) * (f.st >= 1 ? 1.4 : 1) * (1 - 0.6 * Math.max(0, this.s.mutual(a, b))) * fam);
+    // [Folgen] under an oath of peace sworn before the court, people hold back (fear of harsher punishment)
+    if ((f.oathUntil ?? 0) > this.day()) { f.g = Math.max(0, f.g - w * REAKTION * 0.05); this.count("oath_held"); }
     f.day = this.day();
     if (why) f.why = why;
     this.count("disputes");
@@ -327,6 +337,10 @@ export class Drama {
       if (!a || until < this.T()) { delete this.injured[id]; continue; }
       a.needs.energy = Math.min(a.needs.energy, 0.35);
     }
+    for (const [id, c] of Object.entries(this.conv)) { // [Folgen] convictions are forgiven slowly
+      if (!this.ag(id)) { delete this.conv[id]; continue; }
+      if (d - c.day > 90) { c.n--; c.day = d; if (c.n <= 0) delete this.conv[id]; }
+    }
     this.dailyFeuds();
     this.dailyEconomy(d);
     this.dailyPriest(d);
@@ -358,6 +372,7 @@ export class Drama {
       case "priest_arrive": this.newPriest(t.s ?? "vakant"); break;
       case "traders_day2": this.tradersDay2(); break;
       case "fire_out": this.fireOut(t.s ?? ""); break;
+      case "comet": this.cometStep(t.s ?? "", t.n ?? 0); break;
       case "plague_over": {
         if (this.s.plagueUntil > this.T()) { this.timer({ at: this.s.plagueUntil + 600, kind: "plague_over" }); break; }
         const pr = this.priest();
@@ -397,6 +412,7 @@ export class Drama {
       if (e.ev === "harvest_fail" && this.s.food < pop * 40) return false;
       if (e.ev === "preacher" && this.preacher) return false;
       if (e.ev === "wolves" && this.wolvesUntil > this.T()) return false;
+      if (e.ev === "comet" && this.cometUntil > this.T()) return false;
       if (e.ev === "tax_collector" && this.s.geld?.enabled) return false; // [Geld] the liege lord demands his Zins on a fixed day (server/geld.ts)
       if (e.tier === 3 && (sinceCrisis < 45 || this.tension < 0.4 || st.avgMood < -0.25)) return false;
       return true;
@@ -461,6 +477,7 @@ export class Drama {
     if (ev !== "council" && ev !== "theft") this.note(ev, auto || this.autoFlag);
     switch (ev) {
       case "new_priest": this.newPriest("gott"); return true;
+      case "comet": this.comet(); return true;
       case "fire": this.fireEvent(); return true;
       case "wolves": this.wolves(); return true;
       case "flood": this.flood(); return true;
@@ -482,6 +499,114 @@ export class Drama {
       }
       case "stranger": if (!this.rules.strangers) this.count("stranger_blocked"); return false;
       default: return false;
+    }
+  }
+
+  // ================================================================== [Komet] a sign in the sky
+  private comet() {
+    if (this.cometUntil > this.T()) return;
+    const nights = this.r.int(5, 8);
+    this.cometUntil = this.atHour(6, nights);
+    this.chron("event", "Am Abendhimmel steht ein Komet mit langem, fahl leuchtendem Schweif. Die Alten sagen, so etwas habe es seit Menschengedenken nicht gegeben. Was hat das zu bedeuten?", [], true);
+    this.everyoneLearns();
+    for (const a of this.s.living()) this.emo(a, a.info.temperament.anxiety > 0.55 ? "fear" : "curious", 0.5);
+    for (let n = 0; n < nights; n++) this.timer({ at: this.atHour(21, n), kind: "comet", s: "night", n });
+    this.timer({ at: this.atHour(10, 1), kind: "comet", s: "sermon" });
+    this.timer({ at: this.atHour(15, 1), kind: "comet", s: "omen" });
+    this.timer({ at: this.atHour(11, 2), kind: "comet", s: "study" });
+    this.timer({ at: this.atHour(16, 3), kind: "comet", s: "amulet" });
+    this.timer({ at: this.atHour(9, nights), kind: "comet", s: "end" });
+    this.timers.sort((x, y) => x.at - y.at);
+    this.count("comet");
+  }
+  private cometStep(what: string, n: number) {
+    const s = this.s, living = s.living();
+    const job = (j: string) => living.find((x) => x.info.job === j);
+    const adults = this.adults(14);
+    switch (what) {
+      case "night": { // people gather on the plaza to watch
+        const watchers = this.r.shuffle(adults.filter((a) => this.awake(a) && !this.injured[a.info.id] && (a.info.temperament.curiosity > 0.35 || this.r.chance(0.3)))).slice(0, this.r.int(12, 30));
+        if (!watchers.length) return;
+        this.gather(watchers, s.tiles.plaza, "idle", 75, "geht hinaus, den Kometen zu sehen", "schaut zum Kometen hinauf", "comet");
+        // standing together under the sky: grudges soften a little, friendships grow
+        for (let i = 0; i < watchers.length; i++) for (let j = i + 1; j < watchers.length; j++) {
+          const x = watchers[i]!, y = watchers[j]!;
+          const f = this.feuds[s.pair(x, y)];
+          if (f) f.g = Math.max(0, f.g - 0.05);
+          else if (this.r.chance(0.05)) { this.addRel(x, y, 0.03); this.addRel(y, x, 0.03); }
+        }
+        if (n === 0) this.chron("event", `${watchers.length} Menschen stehen am späten Abend auf dem Dorfplatz und starren schweigend zum Kometen hinauf. Niemand streitet in dieser Nacht.`, watchers.slice(0, 4).map((a) => a.info.id), false, 8);
+        break;
+      }
+      case "sermon": { // the priest: a call to repentance → believers make peace
+        const pr = this.priest();
+        if (!pr) return;
+        const church = this.byKind("church");
+        const flock = adults.filter((a) => a !== pr && a.beliefs.Glaube! > 0.15);
+        this.gather([pr, ...flock.slice(0, 40)], church ? s.neighbourTiles(church.door, 3) : s.tiles.plaza, "praying", 90, "eilt zur Kirche", "hört die Predigt über das Zeichen am Himmel", "sermon");
+        this.chron("event", `Pfarrer ${this.name(pr)} predigt über den Kometen: „Der Herr zeigt uns ein Zeichen. Wer mit seinem Nächsten in Feindschaft lebt, der versöhne sich, solange noch Zeit ist!“ ${flock.length} Gläubige hören zu.`, [pr.info.id], true);
+        this.everyoneLearns();
+        let made = 0;
+        for (const [k, f] of Object.entries(this.feuds)) {
+          if (f.st < 1 || f.st >= 4) continue;
+          const [x, y] = k.split("+").map((id) => this.ag(id));
+          if (!x || !y || x.beliefs.Glaube! < 0.15 || y.beliefs.Glaube! < 0.15) continue;
+          const p = 0.2 + 0.25 * (x.info.conscience + y.info.conscience) / 2 + 0.15 * ((x.beliefs.Glaube! + y.beliefs.Glaube!) / 2);
+          if (this.r.chance(p)) { made++; if (f.st >= 2) this.reconcile(x, y, made === 1 ? "Im Angesicht des Kometen" : "Auch", pr); else delete this.feuds[k]; }
+        }
+        for (const a of flock) { a.needs.faith = clamp(a.needs.faith - 0.3); a.beliefs.Glaube = clamp(a.beliefs.Glaube! + 0.04 * REAKTION, -1, 1); }
+        this.addRep(pr, made > 3 ? 0.1 : 0.02);
+        this.count("comet_peace", made);
+        if (made) this.chron("misc", `Nach der Predigt über den Kometen legen ${made} zerstrittene Paare ihren Streit bei.`, [pr.info.id], true);
+        break;
+      }
+      case "omen": { // the demon / a fearful soul: doom and envy
+        const bart = living.find((x) => x.info.job === "peddler" && x.info.name.startsWith("Bartimäus"));
+        const voice = bart ?? adults.filter((a) => a.info.temperament.anxiety > 0.6).sort((x, y) => y.info.temperament.anxiety - x.info.temperament.anxiety)[0];
+        if (!voice) return;
+        const tav = this.byKind("tavern");
+        this.chron("event", `${this.name(voice)} raunt im ${tav?.name ?? "Wirtshaus"}: „Ein Komet bringt Krieg, Pest oder Hunger. Wer klug ist, legt jetzt Vorräte an – und traut seinem Nachbarn nicht.“`, [voice.info.id], false);
+        this.everyoneLearns();
+        for (const a of adults) if (a !== voice && a.info.temperament.anxiety > 0.5 && a.beliefs.Glaube! < 0.4) {
+          this.emo(a, "fear", 0.6);
+          a.mood = Math.max(-1, a.mood - 0.1);
+          this.addRel(a, voice, -0.02);
+        }
+        this.tension = clamp(this.tension + 0.05);
+        break;
+      }
+      case "study": { // the curious: observe, measure, argue with the believers
+        const scholar = job("mathematician") ?? job("scholar") ?? job("philosopher") ?? adults.sort((x, y) => y.info.temperament.curiosity - x.info.temperament.curiosity)[0];
+        if (!scholar) return;
+        this.chron("discovery", `${this.name(scholar)} beobachtet den Kometen Nacht für Nacht und zeichnet seine Bahn auf: „Er wandert wie die Planeten. Ein Stein am Himmel, kein Zeichen.“ Die Frommen sind empört, die Neugierigen fasziniert.`, [scholar.info.id], true);
+        this.everyoneLearns();
+        this.s.remember(scholar, "Ich habe die Bahn des Kometen vermessen. Er folgt Regeln, nicht dem Zorn Gottes.", IMP.important);
+        for (const a of adults) {
+          if (a === scholar) continue;
+          if (a.info.temperament.curiosity > 0.6 && a.beliefs.Glaube! < 0.3) { a.beliefs.Neues = clamp(a.beliefs.Neues! + 0.05 * REAKTION, -1, 1); this.addRel(a, scholar, 0.03); }
+          else if (a.beliefs.Glaube! > 0.5) this.addRel(a, scholar, -0.04);
+        }
+        this.addRep(scholar, 0.03);
+        break;
+      }
+      case "amulet": { // someone makes money from the fear
+        const seller = job("mystic") ?? living.find((x) => x.info.job === "peddler");
+        if (!seller) return;
+        let buyers = 0, coins = 0;
+        for (const a of adults) if (a !== seller && a.coins >= 3 && (a.emotion === "fear" || a.info.temperament.anxiety > 0.65) && this.r.chance(0.4)) {
+          const p = this.r.int(1, 3); a.coins -= p; seller.coins += p; buyers++; coins += p;
+          this.emo(a, "calm", 0.3);
+        }
+        if (buyers) this.chron("event", `${this.name(seller)} verkauft Amulette gegen das Unheil des Kometen – ${buyers} Leute zahlen zusammen ${coins} Taler. Pfarrer und Gelehrte schütteln den Kopf.`, [seller.info.id], false);
+        this.count("comet_amulets", buyers);
+        break;
+      }
+      case "end": {
+        this.cometUntil = 0;
+        this.chron("event", "Der Komet ist verblasst. Das Dorf streitet noch lange darüber, was er bedeutet hat.", [], true);
+        this.tension = Math.max(0, this.tension - 0.1);
+        break;
+      }
     }
   }
 
@@ -545,8 +670,12 @@ export class Drama {
       const [ia, ib] = k.split("+");
       const a = this.ag(ia), b = this.ag(ib);
       if (!a || !b) { delete this.feuds[k]; continue; }
-      // time heals (faster for people who still like each other)
-      f.g = Math.max(0, f.g - 0.005 - (this.s.mutual(a, b) > 0 ? 0.006 : 0));
+      // time heals (faster for people who still like each other); [Folgen] and faster the longer nothing happened
+      const quiet = this.day() - f.day;
+      const fest = this.s.festivalUntil > this.T();
+      f.g = Math.max(0, f.g - 0.005 - (this.s.mutual(a, b) > 0 ? 0.006 : 0) - (quiet > 15 ? 0.008 : 0) - (quiet > 40 ? 0.012 : 0) - (fest ? 0.02 : 0));
+      if (quiet > 60 && f.st >= 2 && f.st < 4 && this.r.chance(0.1)) { f.st--; f.day = this.day() - 30; this.count("feud_faded"); }
+      if (fest && f.st >= 2 && f.st < 4 && f.g < 0.4 && this.r.chance(0.08)) { this.reconcile(a, b, "Beim Fest auf dem Dorfplatz", undefined); continue; }
       if (f.st >= 2 && f.g >= 0.3 && this.r.chance(0.06 * (a.info.temperament.stubbornness + b.info.temperament.stubbornness))) {
         // a fresh incident keeps the feud burning
         f.g = clamp(f.g + 0.07);
@@ -561,18 +690,26 @@ export class Drama {
       if (f.st === 1 && f.g < 0.08) { f.st = 0; continue; }
       if (f.st === 0 && f.g < 0.03) { delete this.feuds[k]; continue; }
       // reconciliation attempt: priest, a common friend, or on their own
-      if (f.st >= 2 && f.st < 4 && this.r.chance(0.05)) {
-        const friend = this.s.living().find((x) => x !== a && x !== b && (x.rel[a.info.id] ?? 0) > 0.4 && (x.rel[b.info.id] ?? 0) > 0.4);
-        const viaPriest = pr && pr !== a && pr !== b && a.beliefs.Glaube! > -0.1 && b.beliefs.Glaube! > -0.1;
-        const mediator = viaPriest ? pr : friend;
-        const bonus = viaPriest ? 0.8 : friend ? 0.5 : 0;
+      if (f.st >= 2 && f.st < 4 && this.r.chance(0.09)) {
+        // [Folgen] many possible peacemakers: priest, a common friend, family, the innkeeper, a respected elder
+        const ok = (x: Agent) => x !== a && x !== b && this.s.age(x) >= 16;
+        const friend = this.s.living().find((x) => ok(x) && (x.rel[a.info.id] ?? 0) > 0.25 && (x.rel[b.info.id] ?? 0) > 0.25);
+        const kin = this.s.living().find((x) => ok(x) && ((this.isFamily(x, a) && (x.rel[b.info.id] ?? 0) > 0.1) || (this.isFamily(x, b) && (x.rel[a.info.id] ?? 0) > 0.1)));
+        const wirt = this.s.living().find((x) => ok(x) && x.info.job === "innkeeper");
+        const elder = this.s.living().filter((x) => ok(x) && (x.info.job === "elder" || this.s.age(x) >= 60) && this.repOf(x) > 0.1).sort((x, y) => this.repOf(y) - this.repOf(x))[0];
+        const viaPriest = !!pr && pr !== a && pr !== b && a.beliefs.Glaube! > -0.1 && b.beliefs.Glaube! > -0.1 && this.r.chance(0.5);
+        const opts: [Agent | undefined, number][] = [[viaPriest ? pr : undefined, 0.8], [friend, 0.5], [kin, 0.6], [elder, 0.5], [wirt, 0.4]];
+        const avail = opts.filter((o): o is [Agent, number] => !!o[0]);
+        const pick = avail.length ? this.r.pick(avail) : undefined;
+        const mediator = pick?.[0];
+        const bonus = pick?.[1] ?? 0;
         const [hard, soft] = a.info.temperament.stubbornness >= b.info.temperament.stubbornness ? [a, b] : [b, a];
         const t = hard.info.temperament;
         const ruleP = sig(2.2 * (hard.info.conscience + 0.4 * t.sociability - t.stubbornness - f.g + bonus * 0.6 + 0.1));
         this.yesNo(hard, [soft, ...(mediator ? [mediator] : [])], `${this.name(hard)} liegt mit ${this.name(soft)} in Fehde${f.why ?? ""}.${mediator ? ` ${this.name(mediator)} will vermitteln.` : ""}`,
           `Ist ${this.name(hard)} bereit, sich mit ${this.name(soft)} zu versöhnen?`, "reicht die Hand", "bleibt unversöhnlich", ruleP, (yes) => {
             if (!a.alive || !b.alive || !this.feuds[k]) return;
-            if (yes) this.reconcile(a, b, mediator ? (viaPriest ? `Durch Vermittlung von Pfarrer ${this.name(mediator)}` : `Auf Zureden von ${this.name(mediator)}`) : "Nach langem Groll", mediator);
+            if (yes) this.reconcile(a, b, mediator ? (mediator === pr ? `Durch Vermittlung von Pfarrer ${this.name(mediator)}` : mediator === wirt ? `Bei einem Krug, den ${this.name(mediator)} im Wirtshaus ausgibt,` : mediator === kin ? `Auf Drängen der Familie (${this.name(mediator)})` : `Auf Zureden von ${this.name(mediator)}`) : "Nach langem Groll", mediator);
             else {
               this.count("reconcile_refused");
               if (mediator) this.s.story(`unversoehnlich:${k}`, 30, "conflict", `${this.name(mediator)} versucht zwischen ${this.name(hard)} und ${this.name(soft)} zu vermitteln – vergeblich.`, [mediator.info.id, hard.info.id, soft.info.id]);
@@ -717,11 +854,32 @@ export class Drama {
     this.gather([a, ...(b ? [b] : []), ...panel], s.neighbourTiles(pf, 2).length ? s.neighbourTiles(pf, 2) : s.tiles.plaza, "talking", 45, "geht zum Dorfgericht", "steht vor dem Dorfgericht", "court");
     const vorsitz = `Dorfgericht unter Vorsitz von ${head.info.job === "priest" ? "Pfarrer " : ""}${this.name(head)}`;
     if (kind === "feud" && b) {
+      // [Folgen] punishment grows with every conviction; the third time for the same pair the Dorfrat decides on banishment
       const f = this.feuds[s.pair(a, b)];
-      const fine = 5;
-      for (const p of [a, b]) { const paid = Math.min(p.coins, fine); p.coins -= paid; s.treasury += paid; this.addRep(p, -0.05); this.emo(p, "shame", 0.5); }
-      if (f) { f.g = 0.3; f.st = 1; f.court = false; f.fights = 0; f.again = true; }
-      this.chron("conflict", `${vorsitz}: ${this.name(a)} und ${this.name(b)} müssen je ${fine} Taler Sühne in die Gemeinschaftskasse zahlen und schwören, Frieden zu halten.`, [a.info.id, b.info.id, head.info.id], true);
+      const pc = (f?.courts ?? 0) + 1;
+      const n = (p: Agent) => { const c = this.conv[p.info.id] ??= { n: 0, day: this.day() }; c.n++; c.day = this.day(); return c.n; };
+      const na = n(a), nb = n(b);
+      const fineOf = (k: number) => Math.min(40, 5 * k);
+      const paidTxt: string[] = [];
+      for (const [p, k] of [[a, na], [b, nb]] as [Agent, number][]) {
+        const fine = fineOf(k), paid = Math.min(p.coins, fine);
+        p.coins -= paid; s.treasury += paid; this.addRep(p, -0.05 * k); this.emo(p, "shame", 0.5 + 0.1 * k);
+        paidTxt.push(`${this.name(p)} ${fine} Taler${k > 1 ? ` (${k}. Verurteilung)` : ""}`);
+        if (k >= 3) this.s.remember(p, `Schon ${k}-mal vom Dorfgericht verurteilt – die Leute reden über mich.`, IMP.important);
+      }
+      // the more guilty one: more convictions, then the more stubborn
+      const [worse, other] = (na !== nb ? na > nb : a.info.temperament.stubbornness >= b.info.temperament.stubbornness) ? [a, b] : [b, a];
+      if (f) { f.g = 0.12; f.st = 1; f.court = false; f.fights = 0; f.again = true; f.courts = pc; f.oathUntil = this.day() + 30 + 15 * pc; }
+      this.count("court_feud_" + Math.min(pc, 3));
+      let extra = ` Beide schwören, ${30 + 15 * pc} Tage Frieden zu halten.`;
+      if (pc === 2) {
+        extra += ` Weil es schon das zweite Mal ist, muss ${this.name(worse)} außerdem einen Vormittag an den Pranger.`;
+        this.timer({ at: this.nextHour(9) + MINUTES_PER_DAY * (this.s.hour() < 9 ? 1 : 0), kind: "pranger", a: worse.info.id });
+      } else if (pc >= 3 || Math.max(na, nb) >= 5) {
+        extra += ` Das Gericht hat genug: Der Dorfrat soll entscheiden, ob ${this.name(worse)} das Dorf verlassen muss.`;
+        if (!this.agenda.some((q) => q.kind === "banish" && q.subject === worse.info.id)) this.ask({ kind: "banish", subject: worse.info.id, arg: "fehde", by: other.info.id, prio: 5 });
+      }
+      this.chron("conflict", `${vorsitz}: Sühne für die Fehde zwischen ${this.name(a)} und ${this.name(b)} – ${paidTxt.join(", ")} in die Gemeinschaftskasse.${extra}`, [a.info.id, b.info.id, head.info.id], true);
       return;
     }
     // theft
@@ -1429,7 +1587,8 @@ export class Drama {
         ? { title: "Sollen Fremde sich künftig nicht mehr im Dorf niederlassen dürfen?", yes: "Fremde werden künftig abgewiesen", no: "Fremde dürfen weiterhin bleiben", lage: "Manche fürchten die Fremden, andere brauchen Hände für die Arbeit." }
         : { title: "Sollen Fremde sich wieder im Dorf niederlassen dürfen?", yes: "Fremde dürfen wieder bleiben", no: "Fremde bleiben ausgesperrt", lage: "Das Dorf ist klein, es fehlen Hände – doch Fremde bringen fremde Sitten." };
       case "stranger_stay": return { title: `Darf ${sub ? this.name(sub) : "der Fremde"} im Dorf bleiben?`, yes: `${sub ? this.name(sub) : "Der Fremde"} darf bleiben`, no: `${sub ? this.name(sub) : "Der Fremde"} muss weiterziehen`, lage: sub ? `${this.name(sub)} (${JOB_DE[sub.info.job]}) ist neu angekommen und möchte sich niederlassen.` : "" };
-      case "banish": return { title: `Soll ${sub ? this.name(sub) : "der Dieb"} wegen wiederholten Diebstahls verbannt werden?`, yes: `${sub ? this.name(sub) : "Der Dieb"} wird verbannt`, no: `${sub ? this.name(sub) : "Der Dieb"} bekommt noch eine Chance`, lage: sub ? `${this.name(sub)} wurde schon ${this.record[sub.info.id] ?? 2}-mal beim Stehlen erwischt.` : "" };
+      case "banish": if (q.arg === "fehde") return { title: `Soll ${sub ? this.name(sub) : "der Streithahn"} wegen ständiger Fehden aus dem Dorf verbannt werden?`, yes: `${sub ? this.name(sub) : "Der Streithahn"} muss gehen`, no: `${sub ? this.name(sub) : "Der Streithahn"} bekommt eine letzte Chance`, lage: sub ? `${this.name(sub)} stand schon ${this.conv[sub.info.id]?.n ?? 3}-mal wegen Fehden vor dem Dorfgericht.` : "" };
+        return { title: `Soll ${sub ? this.name(sub) : "der Dieb"} wegen wiederholten Diebstahls verbannt werden?`, yes: `${sub ? this.name(sub) : "Der Dieb"} wird verbannt`, no: `${sub ? this.name(sub) : "Der Dieb"} bekommt noch eine Chance`, lage: sub ? `${this.name(sub)} wurde schon ${this.record[sub.info.id] ?? 2}-mal beim Stehlen erwischt.` : "" };
       case "wolf_hunt": return { title: "Sollen die Männer und Frauen des Dorfes eine Wolfsjagd wagen?", yes: "Morgen früh wird gejagt", no: "Man wartet, bis die Wölfe weiterziehen", lage: "Wölfe streifen am Waldrand umher; eine Jagd ist gefährlich." };
       case "project": {
         const p = PROJECTS[q.project ?? "brunnen"]!;
@@ -1453,7 +1612,7 @@ export class Drama {
       case "poor_relief": return (this.rules.poorRelief ? -1 : 1) * (b.Teilen! * 0.7 + a.info.conscience * 0.3 - 0.2 + poor * 0.6 - rich * 0.2);
       case "strangers": return (this.rules.strangers ? -1 : 1) * (b.Fremde! * 0.9 + (t.anxiety - 0.5) * -0.4);
       case "stranger_stay": return b.Fremde! * 0.7 + (sub ? (a.rel[sub.info.id] ?? 0) * 0.8 : 0) + 0.15;
-      case "banish": return (sub ? -(a.rel[sub.info.id] ?? 0) * 0.9 - (sub && this.isFamily(a, sub) ? 1.5 : 0) : 0) + b.Obrigkeit! * 0.3 - b.Teilen! * 0.2 + 0.25;
+      case "banish": return (sub ? -(a.rel[sub.info.id] ?? 0) * 0.9 - (sub && this.isFamily(a, sub) ? 1.5 : 0) : 0) + b.Obrigkeit! * 0.3 - b.Teilen! * 0.2 + 0.25 + (q.arg === "fehde" ? (q.by === a.info.id ? 0.6 : -0.1) : 0); // [Folgen] feud: the opponent wants them gone; banishing a brawler is harder than a thief
       case "wolf_hunt": return 0.35 - t.anxiety * 0.7 + (a.info.job === "woodcutter" ? 0.5 : 0) + (this.s.living().some((k) => k.info.parents.includes(a.info.id) && this.s.age(k) < 12) ? 0.2 : 0);
       case "project": return b.Neues! * 0.4 + b.Teilen! * 0.3 + 0.15 - rich * 0.1 + (q.project === "palisade" ? t.anxiety * 0.3 : 0);
       case "refuse_tax": return (this.rules.refuseTax ? 1 : -1) * (b.Obrigkeit! * 0.8 + t.anxiety * 0.4 - 0.2);
@@ -1536,6 +1695,7 @@ export class Drama {
         return "";
       case "banish":
         if (pass && sub) { this.count("banished"); this.depart(sub, "verbannt", `${this.name(sub)} wird aus dem Dorf verbannt und zieht mit einem Bündel auf dem Rücken davon.`, "conflict"); }
+        else if (sub && q.arg === "fehde") { const c = this.conv[sub.info.id]; if (c) c.n = 2; this.emo(sub, "joy", 0.4); this.s.remember(sub, "Der Dorfrat hat mir eine letzte Chance gegeben. Noch ein Streit vor Gericht, und ich muss gehen.", IMP.important); }
         else if (sub) { this.record[sub.info.id] = 1; this.emo(sub, "joy", 0.5); }
         return "";
       case "wolf_hunt": if (pass && this.wolvesUntil > this.T()) this.timer({ at: this.atHour(7, 1), kind: "hunt" }); return "";
@@ -1571,6 +1731,7 @@ export class Drama {
       projects: this.rules.projects.map((p) => ({ name: PROJECTS[p.id]?.name ?? p.id, progress: r2(p.progress) })),
       built: this.rules.built.map((id) => PROJECTS[id]?.name ?? id),
       tension: r2(this.tension),
+      ...(this.cometUntil > T ? { comet: true } : {}),
       feuds: Object.values(this.feuds).filter((f) => f.st >= 2).length,
       councils: this.councils.slice(-1).map((c) => c.kind)[0],
       priest: pr ? pr.info.name : undefined,

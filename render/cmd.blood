@@ -1,0 +1,89 @@
+// Draw-list (command buffer) builder. The JS host (client/blood/gl.ts) executes these words
+// generically; it has no scene knowledge. Floats are stored as their IEEE bits.
+//   1 TARGET t clearbits r g b a   bind render target t (0 = screen), clear (1 colour, 2 depth)
+//   2 PROG p                       use program p
+//   3 STATE flags                  S_* bits below
+//   4 TEX unit target              bind target's colour (or depth for depth-only targets) texture
+//   5 PARAM x y z w                set `uniform vec4 uP` for following draws
+//   6 DRAW mesh inst first count   draw mesh; inst = instance buffer id or NONE; count NONE = all
+//   7 FULLSCREEN                   draw a fullscreen triangle (gl_VertexID, no attributes)
+//   8 UPLOAD buf offset count      upload inst[offset .. offset+count] floats to dynamic instance buffer buf
+//   9 RESOLVE t                    resolve multisampled target t into its texture
+//   0 END
+namespace cityrender.cmd
+
+pub const END: u32 = 0
+pub const TARGET: u32 = 1
+pub const PROG: u32 = 2
+pub const STATE: u32 = 3
+pub const TEX: u32 = 4
+pub const PARAM: u32 = 5
+pub const DRAW: u32 = 6
+pub const FULLSCREEN: u32 = 7
+pub const UPLOAD: u32 = 8
+pub const RESOLVE: u32 = 9
+
+pub const NONE: u32 = 0xffffffff
+
+pub const S_DEPTH_TEST: u32 = 1
+pub const S_DEPTH_WRITE: u32 = 2
+pub const S_BLEND: u32 = 4
+pub const S_ADD: u32 = 8
+pub const S_CULL_BACK: u32 = 16
+pub const S_CULL_FRONT: u32 = 32
+pub const S_OFFSET: u32 = 64
+
+pub struct Cmds {
+    w: Vec<u32> = []
+}
+
+pub fn Cmds.new() -> Cmds { Cmds {} }
+
+pub fn Cmds.target(mut c: Cmds, t: u32, clear: u32, col: cityrender.V3, a: f32) {
+    c.w.push(TARGET)
+    c.w.push(t)
+    c.w.push(clear)
+    c.w.push(col.x.to_bits())
+    c.w.push(col.y.to_bits())
+    c.w.push(col.z.to_bits())
+    c.w.push(a.to_bits())
+}
+pub fn Cmds.prog(mut c: Cmds, p: u32) {
+    c.w.push(PROG)
+    c.w.push(p)
+}
+pub fn Cmds.state(mut c: Cmds, flags: u32) {
+    c.w.push(STATE)
+    c.w.push(flags)
+}
+pub fn Cmds.tex(mut c: Cmds, unit: u32, target: u32) {
+    c.w.push(TEX)
+    c.w.push(unit)
+    c.w.push(target)
+}
+pub fn Cmds.param(mut c: Cmds, x: f32, y: f32, z: f32, w: f32) {
+    c.w.push(PARAM)
+    c.w.push(x.to_bits())
+    c.w.push(y.to_bits())
+    c.w.push(z.to_bits())
+    c.w.push(w.to_bits())
+}
+pub fn Cmds.draw(mut c: Cmds, mesh: u32, inst: u32, first: u32, count: u32) {
+    c.w.push(DRAW)
+    c.w.push(mesh)
+    c.w.push(inst)
+    c.w.push(first)
+    c.w.push(count)
+}
+pub fn Cmds.fullscreen(mut c: Cmds) { c.w.push(FULLSCREEN) }
+pub fn Cmds.upload(mut c: Cmds, buf: u32, offset: u32, count: u32) {
+    c.w.push(UPLOAD)
+    c.w.push(buf)
+    c.w.push(offset)
+    c.w.push(count)
+}
+pub fn Cmds.resolve(mut c: Cmds, t: u32) {
+    c.w.push(RESOLVE)
+    c.w.push(t)
+}
+pub fn Cmds.end(mut c: Cmds) { c.w.push(END) }

@@ -1,0 +1,456 @@
+// World input decoding (flat arrays packed by client/blood/pack.ts) and the ground model:
+// smoothed height field, river beds, water level, flattened building footprints.
+// The result is written to the persistent "world cache" (a JS-owned f32 buffer) so that
+// per-frame code (camera, people, picking) can sample heights without rebuilding anything.
+namespace cityrender.world
+
+// ---------------------------------------------------------------- input codes (mirror pack.ts)
+pub const T_GRASS: u8 = 0
+pub const T_MEADOW: u8 = 1
+pub const T_FOREST: u8 = 2
+pub const T_WATER: u8 = 3
+pub const T_SAND: u8 = 4
+pub const T_ROCK: u8 = 5
+pub const T_FIELD: u8 = 6
+pub const T_ROAD: u8 = 7
+pub const T_PLAZA: u8 = 8
+
+/// building record stride (floats) and field offsets
+pub const BS: u64 = 20
+pub const B_X: u64 = 0
+pub const B_Y: u64 = 1
+pub const B_W: u64 = 2
+pub const B_H: u64 = 3
+pub const B_DOORX: u64 = 4
+pub const B_DOORY: u64 = 5
+pub const B_KIND: u64 = 6
+pub const B_SEED: u64 = 7
+pub const B_TIER: u64 = 8
+pub const B_COND: u64 = 9
+pub const B_FLOORS: u64 = 10
+pub const B_ROOF: u64 = 11
+pub const B_PAINT: u64 = 12
+pub const B_FLOWERS: u64 = 13
+pub const B_STUFE: u64 = 14
+pub const B_CONSTR: u64 = 15
+pub const B_ALTAR: u64 = 16
+pub const B_RUINE: u64 = 17
+pub const B_ANNEX: u64 = 18
+pub const B_SIGN: u64 = 19
+
+/// prop record stride: kind, x, y, v
+pub const PS: u64 = 4
+
+/// Vertices per tile edge of the ground grid.
+pub const R: u64 = 3
+pub const HEIGHT_SCALE: f32 = 2.2
+
+// ---------------------------------------------------------------- cache layout
+pub const C_W: u64 = 0
+pub const C_H: u64 = 1
+pub const C_R: u64 = 2
+pub const C_VW: u64 = 3
+pub const C_VH: u64 = 4
+pub const C_NB: u64 = 5
+pub const C_OFF_H: u64 = 6
+pub const C_OFF_L: u64 = 7
+pub const C_OFF_M: u64 = 8
+pub const C_OFF_B: u64 = 9
+pub const C_PLAZA_X: u64 = 10
+pub const C_PLAZA_Z: u64 = 11
+/// the standing maypole on the village square (fx.development.maypole_spot; ok = 1 if there is one),
+/// written by abi.cr_build so per-frame modules (leisure dance, festival bunting) can attach to it
+pub const C_MAYPOLE_X: u64 = 12
+pub const C_MAYPOLE_Z: u64 = 13
+pub const C_MAYPOLE_OK: u64 = 14
+/// offset of the nature chunk table (see NT_SIZE; written by abi.cr_build on a nature build)
+pub const C_OFF_N: u64 = 15
+pub const C_HEADER: u64 = 32
+/// per building in the cache: x0 z0 x1 z1 y0 y1 yaw kind
+pub const CB: u64 = 8
+
+/// Nature chunk table (frustum culling of the instanced nature draws, nature.blood): chunks of
+/// NT_CHUNK × NT_CHUNK tiles, row-major; [ncx, ncz, then per species per chunk (first, count)].
+/// It sits before the building records so it survives rebuilds with other masks.
+pub const NT_CHUNK: u64 = 16
+pub const NT_MAXCH: u64 = 256
+pub const NT_SPECIES: u64 = 20
+pub const NT_SIZE: u64 = 2 + NT_SPECIES * NT_MAXCH * 2
+
+pub fn cache_size(w: u64, h: u64, nb: u64) -> u64 {
+    let vw = w * R + 1
+    let vh = h * R + 1
+    C_HEADER + vw * vh * 3 + NT_SIZE + nb * CB
+}
+
+pub struct Ground {
+    w: u64
+    h: u64
+    vw: u64
+    vh: u64
+    hv: Vec<f32>
+    lv: Vec<f32>
+    mv: Vec<f32>
+    dist: Vec<f32>
+    bridge: Vec<u8>
+}
+
+priv fn tat(terrain: [u8], w: u64, h: u64, x: i64, y: i64) -> u8 {
+    let xx = if x < 0 { 0 } else if x >= w.to_i64() { w.to_i64() - 1 } else { x }
+    let yy = if y < 0 { 0 } else if y >= h.to_i64() { h.to_i64() - 1 } else { y }
+    terrain[yy.to_u64() * w + xx.to_u64()]
+}
+
+/// Road tiles that cross water (water on two opposite sides, or mostly surrounded by water).
+pub fn is_bridge(terrain: [u8], w: u64, h: u64, x: i64, y: i64) -> bool {
+    if tat(terrain, w, h, x, y) != T_ROAD { return false }
+    let wn = tat(terrain, w, h, x, y - 1) == T_WATER
+    let ws = tat(terrain, w, h, x, y + 1) == T_WATER
+    let we = tat(terrain, w, h, x + 1, y) == T_WATER
+    let ww = tat(terrain, w, h, x - 1, y) == T_WATER
+    if (wn && ws) || (we && ww) { return true }
+    let n: u64 = 0
+    for dy in 0..3 {
+        for dx in 0..3 {
+            if tat(terrain, w, h, x + dx.to_i64() - 1, y + dy.to_i64() - 1) == T_WATER { n += 1 }
+        }
+    }
+    n >= 6
+}
+
+priv fn blur(move src: Vec<f32>, w: u64, h: u64, passes: u64, mask: Vec<u8>, use_mask: bool) -> Vec<f32> {
+    let a = src
+    let b: Vec<f32> = Vec.filled(w * h, 0.0)
+    for p in 0..passes {
+        for y in 0..h {
+            for x in 0..w {
+                let k = y * w + x
+                if use_mask && mask[k] == 0 {
+                    b[k] = a[k]
+                    continue
+                }
+                let s: f32 = 0.0
+                let n: f32 = 0.0
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        let xx = x.to_i64() + dx.to_i64() - 1
+                        let yy = y.to_i64() + dy.to_i64() - 1
+                        if xx < 0 || yy < 0 || xx >= w.to_i64() || yy >= h.to_i64() { continue }
+                        let kk = yy.to_u64() * w + xx.to_u64()
+                        if use_mask && mask[kk] == 0 { continue }
+                        let wt: f32 = if dx == 1 && dy == 1 { 2.0 } else { 1.0 }
+                        s += a[kk] * wt
+                        n += wt
+                    }
+                }
+                b[k] = s / n
+            }
+        }
+        let t = std.mem.replace(mut a, [])
+        a = std.mem.replace(mut b, t)
+    }
+    a
+}
+
+/// bilinear sample of a per-tile field at world point (tile centres at +0.5)
+pub fn sample_tile(f: [f32], w: u64, h: u64, x: f32, z: f32) -> f32 {
+    let fx = cityrender.clampf(x - 0.5, 0.0, w.to_f32() - 1.0001)
+    let fz = cityrender.clampf(z - 0.5, 0.0, h.to_f32() - 1.0001)
+    let x0 = fx.floor().to_u64()
+    let z0 = fz.floor().to_u64()
+    let tx = fx - x0.to_f32()
+    let tz = fz - z0.to_f32()
+    let x1 = if x0 + 1 < w { x0 + 1 } else { x0 }
+    let z1 = if z0 + 1 < h { z0 + 1 } else { z0 }
+    let a = f[z0 * w + x0]
+    let b = f[z0 * w + x1]
+    let c = f[z1 * w + x0]
+    let d = f[z1 * w + x1]
+    (a * (1.0 - tx) + b * tx) * (1.0 - tz) + (c * (1.0 - tx) + d * tx) * tz
+}
+
+pub fn build_ground(terrain: [u8], elev: [f32], w: u64, h: u64, buildings: [f32]) -> Ground {
+    let n = w * h
+    let bridge: Vec<u8> = Vec.filled(n, 0)
+    let wet: Vec<u8> = Vec.filled(n, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let k = y * w + x
+            if is_bridge(terrain, w, h, x.to_i64(), y.to_i64()) { bridge[k] = 1 }
+            if terrain[k] == T_WATER || bridge[k] == 1 { wet[k] = 1 }
+        }
+    }
+    let he: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 0..n {
+        he[k] = elev[k] * HEIGHT_SCALE
+    }
+    let none: Vec<u8> = []
+    let hb = blur(move he, w, h, 3, none, false)
+
+    // water level: local minimum of the land around each water tile, smoothed along the river
+    let lvl: Vec<f32> = Vec.filled(n, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            if wet[y * w + x] == 0 { continue }
+            let m: f32 = 1000000.0
+            for dy in 0..5 {
+                for dx in 0..5 {
+                    let xx = x.to_i64() + dx.to_i64() - 2
+                    let yy = y.to_i64() + dy.to_i64() - 2
+                    if xx < 0 || yy < 0 || xx >= w.to_i64() || yy >= h.to_i64() { continue }
+                    m = cityrender.minf(m, hb[yy.to_u64() * w + xx.to_u64()])
+                }
+            }
+            lvl[y * w + x] = m - 0.08
+        }
+    }
+    let lvls = blur(move lvl, w, h, 6, wet, true)
+
+    // extend the water level to every tile (nearest water tile, BFS) + distance in tiles
+    let dist: Vec<f32> = Vec.filled(n, 1000000000.0)
+    let lvle: Vec<f32> = Vec.filled(n, -10.0)
+    let q: Vec<u64> = []
+    for k in 0..n {
+        if wet[k] == 1 {
+            dist[k] = 0.0
+            lvle[k] = lvls[k]
+            q.push(k)
+        }
+    }
+    let head: u64 = 0
+    while head < q.len() {
+        let i = q[head]
+        head += 1
+        let x = i % w
+        let y = i / w
+        for dir in 0..4 {
+            let xx: i64 = if dir == 0 { x.to_i64() + 1 } else if dir == 1 { x.to_i64() - 1 } else { x.to_i64() }
+            let yy: i64 = if dir == 2 { y.to_i64() + 1 } else if dir == 3 { y.to_i64() - 1 } else { y.to_i64() }
+            if xx < 0 || yy < 0 || xx >= w.to_i64() || yy >= h.to_i64() { continue }
+            let j = yy.to_u64() * w + xx.to_u64()
+            if dist[j] > dist[i] + 1.0 {
+                dist[j] = dist[i] + 1.0
+                lvle[j] = lvle[i]
+                q.push(j)
+            }
+        }
+    }
+    let wmask: Vec<f32> = Vec.filled(n, 0.0)
+    let roadf: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 0..n {
+        if wet[k] == 1 { wmask[k] = 1.0 }
+        if terrain[k] == T_ROAD || terrain[k] == T_PLAZA { roadf[k] = 1.0 }
+    }
+
+    // vertex grid
+    let vw = w * R + 1
+    let vh = h * R + 1
+    let nv = vw * vh
+    let hv: Vec<f32> = Vec.filled(nv, 0.0)
+    let lv: Vec<f32> = Vec.filled(nv, 0.0)
+    let mv: Vec<f32> = Vec.filled(nv, 0.0)
+    let dv: Vec<f32> = Vec.filled(nv, 0.0)
+    let rf = R.to_f32()
+    for j in 0..vh {
+        for i in 0..vw {
+            let x = i.to_f32() / rf
+            let z = j.to_f32() / rf
+            let hh = sample_tile(hb, w, h, x, z)
+            let m = sample_tile(wmask, w, h, x, z)
+            let l = sample_tile(lvle, w, h, x, z)
+            let d = sample_tile(dist, w, h, x, z)
+            let road = sample_tile(roadf, w, h, x, z)
+            hh += (cityrender.fbm(x * 0.35, z * 0.35, 7, 3) - 0.5) * 0.35 * (1.0 - road * 0.7)
+            if d < 3.5 {
+                hh = cityrender.maxf(hh, l + 0.14 * (1.0 - cityrender.sstep(0.3, 0.7, m)) + 0.03 * cityrender.maxf(0.0, 3.5 - d))
+            }
+            let t = cityrender.sstep(0.28, 0.72, m)
+            let bed = l - 0.42 - (cityrender.fbm(x * 0.7, z * 0.7, 9, 2) - 0.5) * 0.15
+            let k = j * vw + i
+            hv[k] = hh * (1.0 - t) + bed * t
+            lv[k] = l
+            mv[k] = m
+            dv[k] = d
+        }
+    }
+
+    // flatten building footprints with soft edges
+    let flat_w: Vec<f32> = Vec.filled(nv, 0.0)
+    let flat_h: Vec<f32> = Vec.filled(nv, 0.0)
+    let nb = buildings.len() / BS
+    for bi in 0..nb {
+        let o = bi * BS
+        let bx = buildings[o + B_X]
+        let by = buildings[o + B_Y]
+        let bw = buildings[o + B_W]
+        let bh = buildings[o + B_H]
+        let s: f32 = 0.0
+        let cnt: f32 = 0.0
+        let i0 = (bx * rf).floor().to_i64()
+        let i1 = ((bx + bw) * rf).ceil().to_i64()
+        let j0 = (by * rf).floor().to_i64()
+        let j1 = ((by + bh) * rf).ceil().to_i64()
+        for jj in j0..(j1 + 1) {
+            for ii in i0..(i1 + 1) {
+                if ii < 0 || jj < 0 || ii >= vw.to_i64() || jj >= vh.to_i64() { continue }
+                s += hv[jj.to_u64() * vw + ii.to_u64()]
+                cnt += 1.0
+            }
+        }
+        if cnt == 0.0 { continue }
+        let target = s / cnt
+        let pad: f32 = 1.6
+        let x0 = bx - 0.25
+        let x1 = bx + bw + 0.25
+        let z0 = by - 0.25
+        let z1 = by + bh + 0.25
+        let pi0 = ((x0 - pad) * rf).floor().to_i64()
+        let pi1 = ((x1 + pad) * rf).ceil().to_i64()
+        let pj0 = ((z0 - pad) * rf).floor().to_i64()
+        let pj1 = ((z1 + pad) * rf).ceil().to_i64()
+        for jj in pj0..(pj1 + 1) {
+            for ii in pi0..(pi1 + 1) {
+                if ii < 0 || jj < 0 || ii >= vw.to_i64() || jj >= vh.to_i64() { continue }
+                let x = ii.to_f32() / rf
+                let z = jj.to_f32() / rf
+                let dx = cityrender.maxf(cityrender.maxf(x0 - x, 0.0), x - x1)
+                let dz = cityrender.maxf(cityrender.maxf(z0 - z, 0.0), z - z1)
+                let dd = std.f32.sqrt(dx * dx + dz * dz)
+                let wt = 1.0 - cityrender.sstep(0.0, pad, dd)
+                let k = jj.to_u64() * vw + ii.to_u64()
+                if wt > flat_w[k] {
+                    flat_w[k] = wt
+                    flat_h[k] = target
+                }
+            }
+        }
+    }
+    for k in 0..nv {
+        if flat_w[k] > 0.0 && mv[k] < 0.5 {
+            hv[k] = hv[k] * (1.0 - flat_w[k]) + flat_h[k] * flat_w[k]
+        }
+    }
+    // one smoothing pass on land
+    let tmp = hv.clone()
+    for j in 1..(vh - 1) {
+        for i in 1..(vw - 1) {
+            let k = j * vw + i
+            if flat_w[k] > 0.95 { continue }
+            tmp[k] = (hv[k] * 4.0 + hv[k - 1] + hv[k + 1] + hv[k - vw] + hv[k + vw]) / 8.0
+        }
+    }
+    Ground { w, h, vw, vh, hv: tmp, lv, mv, dist: dv, bridge }
+}
+
+/// Height at a world point from a raw vertex grid (same triangle split as the terrain mesh).
+pub fn grid_height(hv: [f32], vw: u64, vh: u64, x: f32, z: f32) -> f32 {
+    let rf = R.to_f32()
+    let fx = cityrender.clampf(x * rf, 0.0, vw.to_f32() - 1.0001)
+    let fz = cityrender.clampf(z * rf, 0.0, vh.to_f32() - 1.0001)
+    let i0 = fx.floor().to_u64()
+    let j0 = fz.floor().to_u64()
+    let tx = fx - i0.to_f32()
+    let tz = fz - j0.to_f32()
+    let a = hv[j0 * vw + i0]
+    let b = hv[j0 * vw + i0 + 1]
+    let c = hv[(j0 + 1) * vw + i0]
+    let d = hv[(j0 + 1) * vw + i0 + 1]
+    if tx + tz <= 1.0 {
+        a + (b - a) * tx + (c - a) * tz
+    } else {
+        d + (c - d) * (1.0 - tx) + (b - d) * (1.0 - tz)
+    }
+}
+
+pub fn Ground.height(g: Ground, x: f32, z: f32) -> f32 { grid_height(g.hv, g.vw, g.vh, x, z) }
+
+/// Height at a world point read from the world cache.
+pub fn cache_height(c: [f32], x: f32, z: f32) -> f32 {
+    let vw = c[C_VW].to_u64()
+    let vh = c[C_VH].to_u64()
+    if vw == 0 { return 0.0 }
+    let off = c[C_OFF_H].to_u64()
+    grid_height(c[off..(off + vw * vh)], vw, vh, x, z)
+}
+
+/// Rotation (three.js rotation.y sense) so the local front (+Z) faces the door tile.
+pub fn door_yaw(b: [f32], o: u64) -> f32 {
+    let x = b[o + B_X]
+    let y = b[o + B_Y]
+    let dx = b[o + B_DOORX]
+    let dy = b[o + B_DOORY]
+    if dy >= y + b[o + B_H] { 0.0 }
+    else if dy < y { cityrender.PI }
+    else if dx >= x + b[o + B_W] { cityrender.PI * 0.5 }
+    else if dx < x { -cityrender.PI * 0.5 }
+    else { 0.0 }
+}
+
+/// Write the ground + building boxes into the cache. Returns floats used.
+pub fn write_cache(g: Ground, terrain: [u8], buildings: [f32], mut c: [f32]) -> u64 {
+    let nv = g.vw * g.vh
+    let nb = buildings.len() / BS
+    let need = cache_size(g.w, g.h, nb)
+    if c.len() < need { return need }
+    c[C_W] = g.w.to_f32()
+    c[C_H] = g.h.to_f32()
+    c[C_R] = R.to_f32()
+    c[C_VW] = g.vw.to_f32()
+    c[C_VH] = g.vh.to_f32()
+    c[C_NB] = nb.to_f32()
+    let oh = C_HEADER
+    let ol = oh + nv
+    let om = ol + nv
+    let on = om + nv
+    let ob = on + NT_SIZE
+    c[C_OFF_N] = on.to_f32()
+    c[C_OFF_H] = oh.to_f32()
+    c[C_OFF_L] = ol.to_f32()
+    c[C_OFF_M] = om.to_f32()
+    c[C_OFF_B] = ob.to_f32()
+    for k in 0..nv {
+        c[oh + k] = g.hv[k]
+        c[ol + k] = g.lv[k]
+        c[om + k] = g.mv[k]
+    }
+    // plaza centre (mean of plaza tiles; map centre if none)
+    let sx: f32 = 0.0
+    let sz: f32 = 0.0
+    let cnt: f32 = 0.0
+    for y in 0..g.h {
+        for x in 0..g.w {
+            if terrain[y * g.w + x] == T_PLAZA {
+                sx += x.to_f32() + 0.5
+                sz += y.to_f32() + 0.5
+                cnt += 1.0
+            }
+        }
+    }
+    if cnt > 0.0 {
+        c[C_PLAZA_X] = sx / cnt
+        c[C_PLAZA_Z] = sz / cnt
+    } else {
+        c[C_PLAZA_X] = g.w.to_f32() * 0.5
+        c[C_PLAZA_Z] = g.h.to_f32() * 0.5
+    }
+    for bi in 0..nb {
+        let o = bi * BS
+        let x0 = buildings[o + B_X]
+        let z0 = buildings[o + B_Y]
+        let x1 = x0 + buildings[o + B_W]
+        let z1 = z0 + buildings[o + B_H]
+        let y0 = g.height((x0 + x1) * 0.5, (z0 + z1) * 0.5)
+        let kind = buildings[o + B_KIND]
+        let top = y0 + cityrender.houses.approx_height(buildings, o)
+        let co = ob + bi * CB
+        c[co] = x0
+        c[co + 1] = z0
+        c[co + 2] = x1
+        c[co + 3] = z1
+        c[co + 4] = y0
+        c[co + 5] = top
+        c[co + 6] = door_yaw(buildings, o)
+        c[co + 7] = kind
+    }
+    need
+}

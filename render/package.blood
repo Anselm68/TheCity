@@ -1,0 +1,5 @@
+Package {
+    name: "cityrender"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["cr_version", "cr_cache_size", "cr_cam_size", "cr_build", "cr_targets", "cr_program_max", "cr_program_src", "cr_cam_init", "cr_cam_input", "cr_cam_snap", "cr_frame", "cr_pick", "cr_view_quad", "cr_height", "cr_project", "cr_minimap"] }
+}

@@ -1,0 +1,52 @@
+namespace cityrender.fx.leisure
+
+test "skittles: the ball rolls along the alley and the pins fall and are set up again" {
+    let (b0, _, h0) = kegel_state(0.0, 0.0)
+    let (b1, _, h1) = kegel_state(3.0, 0.0)
+    let (b2, _, h2) = kegel_state(4.9, 0.0)
+    assert b0 < 0.0 && b1 > 0.8
+    assert h0 < 0.01 && h1 > 0.9 && h2 < 0.01
+    let _ = b2
+}
+
+test "fx sections are validated" {
+    let fx: Vec<f32> = []
+    for k in 0..256 { fx.push(0.0) }
+    let (o, c) = section(fx, 3)
+    assert o == 0 && c == 0
+    fx[6] = 100.0
+    fx[7] = 5.0
+    let (o2, c2) = section(fx, 3)
+    assert o2 == 100 && c2 == 5
+    fx[7] = 500.0
+    let (o3, _) = section(fx, 3)
+    assert o3 == 0
+}
+
+test "inauguration fades over a week" {
+    assert cityrender.fx.inauguration.fade_of(0.5) == 0.0
+    assert cityrender.fx.inauguration.fade_of(7.0) > 0.69
+    assert cityrender.fx.inauguration.keep_of(1.0) == 1.0
+    assert cityrender.fx.inauguration.keep_of(7.5) <= 0.0
+}
+
+test "knowledge mask is read from section 7" {
+    let fx: Vec<f32> = []
+    for k in 0..256 { fx.push(0.0) }
+    assert cityrender.fx.knowledge.known_mask(fx) == 0
+    fx[14] = 200.0
+    fx[15] = 1.0
+    fx[200] = 32769.0
+    assert cityrender.fx.knowledge.known_mask(fx) == 32769
+}
+
+test "leisure meshes build with prop aux codes" {
+    let out: Vec<f32> = []
+    let t: Vec<u8> = []
+    let g = cityrender.world.Ground { w: 0, h: 0, vw: 0, vh: 0, hv: [], lv: [], mv: [], dist: [], bridge: [] }
+    build(t, [], [], g, mut out)
+    assert out.len() > 10000
+    cityrender.fx.being.build(t, [], [], g, mut out)
+    cityrender.fx.inauguration.build(t, [], [], g, mut out)
+    assert out.len() > 20000
+}

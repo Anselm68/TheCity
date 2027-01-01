@@ -1,0 +1,114 @@
+// The complete wasm ABI. Every export is a thin wrapper; all logic lives in the modules.
+// Slices arrive as (ptr, len) pairs from JS; JS owns every persistent buffer (cache, camera,
+// agent state) and passes it back on each call. See docs/blood-renderer.md for layouts.
+namespace cityrender.abi
+
+/// ABI version, bump on any layout change.
+@export("cr_version") pub fn cr_version() -> u32 { 1 }
+
+@export("cr_cache_size") pub fn cr_cache_size(w: u32, h: u32, nb: u32) -> u32 {
+    cityrender.world.cache_size(w.to_u64(), h.to_u64(), nb.to_u64()).to_u32()
+}
+
+@export("cr_cam_size") pub fn cr_cam_size() -> u32 { cityrender.camera.CAM_SIZE.to_u32() }
+
+/// Scene build. Writes the world cache and resource records into `out`. mask bits 0..7 = registry.B_*,
+/// bits 8..: quality + 1 (0 = not given → high); the nature density and detail follow the quality.
+/// Returns the number of floats needed; if larger than out.len() nothing valid was written
+/// (call again with a bigger buffer). Cache too small → returns 0.
+@export("cr_build") pub fn cr_build(terrain: [u8], elev: [f32], props: [f32], buildings: [f32], w: u32, h: u32, mask: u32, mut cache: [f32], mut out: [f32]) -> u32 {
+    let ww = w.to_u64()
+    let hh = h.to_u64()
+    if terrain.len() < ww * hh || elev.len() < ww * hh { return 0 }
+    let g = cityrender.world.build_ground(terrain, elev, ww, hh, buildings)
+    let need = cityrender.world.write_cache(g, terrain, buildings, mut cache)
+    if need > cache.len() { return 0 }
+    let (mx, mz, mok) = cityrender.fx.development.maypole_spot(terrain, buildings, g)
+    cache[cityrender.world.C_MAYPOLE_X] = mx
+    cache[cityrender.world.C_MAYPOLE_Z] = mz
+    cache[cityrender.world.C_MAYPOLE_OK] = if mok { 1.0 } else { 0.0 }
+    let res: Vec<f32> = []
+    // nature chunk table (filled by a nature build) → cache, see world.NT_SIZE
+    let ntab: Vec<f32> = []
+    cityrender.registry.build(terrain, elev, props, buildings, ww, hh, mask, g, mut res, mut ntab)
+    let on = cache[cityrender.world.C_OFF_N].to_u64()
+    if ntab.len() > 0 && ntab.len() <= cityrender.world.NT_SIZE && on + ntab.len() <= cache.len() {
+        for i in 0..ntab.len() {
+            cache[on + i] = ntab[i]
+        }
+    }
+    res.push(0.0)
+    let n = res.len()
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = res[i]
+        }
+    }
+    n.to_u32()
+}
+
+@export("cr_targets") pub fn cr_targets(quality: u32, mut out: [f32]) -> u32 {
+    cityrender.registry.targets(quality, mut out).to_u32()
+}
+
+@export("cr_program_max") pub fn cr_program_max() -> u32 { cityrender.registry.P_MAX }
+
+/// GLSL source of program `id`, stage 0 vertex / 1 fragment. Returns the byte length
+/// (0 = no such program); copies only if it fits.
+@export("cr_program_src") pub fn cr_program_src(id: u32, stage: u32, mut out: [u8]) -> u32 {
+    let s = cityrender.registry.program_src(id, stage)
+    let n = s.len()
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = s.byte(i)
+        }
+    }
+    n.to_u32()
+}
+
+@export("cr_cam_init") pub fn cr_cam_init(mut cam: [f32], cache: [f32]) {
+    cityrender.camera.init(mut cam, cache)
+}
+
+@export("cr_cam_input") pub fn cr_cam_input(mut cam: [f32], op: u32, a: f32, b: f32, c: f32) {
+    cityrender.camera.input(mut cam, op, a, b, c)
+}
+
+@export("cr_cam_snap") pub fn cr_cam_snap(mut cam: [f32], cache: [f32]) {
+    cityrender.camera.snap(mut cam, cache)
+}
+
+/// One frame. Returns the number of command words written (0 = cmds buffer too small).
+@export("cr_frame") pub fn cr_frame(mut cam: [f32], input: [f32], agents: [f32], mut ast: [f32], cache: [f32], fx: [f32], mut uni: [f32], mut inst: [f32], mut cmds: [u32]) -> u32 {
+    if input.len() < cityrender.frame.INPUT_SIZE || cam.len() < cityrender.camera.CAM_SIZE { return 0 }
+    cityrender.frame.run(mut cam, input, agents, mut ast, cache, fx, mut uni, mut inst, mut cmds).to_u32()
+}
+
+@export("cr_pick") pub fn cr_pick(cam: [f32], cache: [f32], agents: [f32], ast: [f32], sx: f32, sy: f32, w: f32, h: f32) -> i32 {
+    cityrender.pick.pick(cam, cache, agents, ast, sx, sy, w, h)
+}
+
+@export("cr_view_quad") pub fn cr_view_quad(cam: [f32], mut out: [f32]) {
+    cityrender.pick.view_quad(cam, mut out)
+}
+
+@export("cr_height") pub fn cr_height(cache: [f32], x: f32, z: f32) -> f32 {
+    cityrender.world.cache_height(cache, x, z)
+}
+
+/// Project a world point to CSS pixels: out = (x, y, depth, visible).
+@export("cr_project") pub fn cr_project(cam: [f32], x: f32, y: f32, z: f32, w: f32, h: f32, mut out: [f32]) {
+    let vp = cityrender.camera.view_proj(cam)
+    let p = vp.project(cityrender.v3(x, y, z))
+    let view = cityrender.camera.view(cam).project(cityrender.v3(x, y, z))
+    if out.len() >= 4 {
+        out[0] = (p.x * 0.5 + 0.5) * w
+        out[1] = (0.5 - p.y * 0.5) * h
+        out[2] = p.z
+        out[3] = if view.z < 0.0 && p.x > -1.2 && p.x < 1.2 && p.y > -1.2 && p.y < 1.2 { 1.0 } else { 0.0 }
+    }
+}
+
+@export("cr_minimap") pub fn cr_minimap(terrain: [u8], elev: [f32], w: u32, h: u32, mut out: [u8]) -> u32 {
+    cityrender.terrain.minimap(terrain, elev, w.to_u64(), h.to_u64(), mut out).to_u32()
+}

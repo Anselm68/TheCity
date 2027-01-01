@@ -1,0 +1,193 @@
+// Time of day → sun/moon direction, light colours, sky gradient, fog; season tints and season
+// atmosphere (spring fresh, summer warm, autumn golden haze, winter crisp blue); weather
+// (overcast, rain, snow, morning mist) from fx.weather; snow cover ramps in over the first winter
+// days and melts in early spring.
+// Keyframes are indexed by the sun elevation (sine), like client/three/sky.ts, but tuned for
+// the painterly HDR pipeline (values are linear, intensities folded in).
+namespace cityrender.light
+
+pub const SPRING: u32 = 0
+pub const SUMMER: u32 = 1
+pub const AUTUMN: u32 = 2
+pub const WINTER: u32 = 3
+
+pub struct Light {
+    sun_dir: cityrender.V3
+    light_dir: cityrender.V3
+    moon_dir: cityrender.V3
+    sun_col: cityrender.V3
+    zenith: cityrender.V3
+    horizon: cityrender.V3
+    hemi_up: cityrender.V3
+    hemi_dn: cityrender.V3
+    fog_col: cityrender.V3
+    tint: cityrender.V3
+    night: f32
+    golden: f32
+    dayness: f32
+    snow: f32
+    elev: f32
+    /// fog density multiplier (season haze, mist, rain)
+    haze: f32 = 1.0
+    /// ground wetness 0..1, rainfall, snowfall, overcast, cloud cover, lightning flash
+    wet: f32 = 0.0
+    rain: f32 = 0.0
+    snowfall: f32 = 0.0
+    overcast: f32 = 0.0
+    cover: f32 = 0.4
+    flash: f32 = 0.0
+}
+
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+
+// [elev, zenith, horizon, sun colour, sun intensity, hemi sky, hemi ground, hemi intensity]
+const K_ELEV: [f32; 7] = [-0.5, -0.14, -0.05, 0.0, 0.1, 0.3, 1.0]
+const K_ZEN: [u32; 7] = [0x0b1430, 0x16244e, 0x2c3f78, 0x4a64a0, 0x6a92cc, 0x6aa2e0, 0x5c98dc]
+const K_HOR: [u32; 7] = [0x1c2a52, 0x34427a, 0x8a7aa8, 0xf0a07a, 0xf6c896, 0xcfe0ec, 0xd2e6f4]
+const K_SUN: [u32; 7] = [0x8ea6e0, 0x9aaee6, 0xb0a8d8, 0xff9050, 0xffb46e, 0xfff0d8, 0xfff6ea]
+const K_SUNI: [f32; 7] = [0.36, 0.3, 0.2, 1.1, 2.0, 2.25, 2.4]
+const K_HUP: [u32; 7] = [0x4a62a8, 0x5466a4, 0x7078b0, 0x9c94b8, 0xb8c0dc, 0xb4cef0, 0xbcd6f4]
+const K_HDN: [u32; 7] = [0x262c42, 0x2a2c40, 0x3a3440, 0x5a4632, 0x7a6448, 0x7a7058, 0x807660]
+const K_HI: [f32; 7] = [0.5, 0.46, 0.42, 0.48, 0.54, 0.58, 0.6]
+
+/// Day length (hours) and maximum sun elevation per season.
+priv fn day_len(season: u32) -> f32 {
+    if season == SPRING { 13.5 } else if season == SUMMER { 16.0 } else if season == AUTUMN { 11.5 } else { 9.0 }
+}
+priv fn max_elev(season: u32) -> f32 {
+    if season == SPRING { 0.78 } else if season == SUMMER { 0.92 } else if season == AUTUMN { 0.66 } else { 0.48 }
+}
+
+pub fn season_tint(season: u32) -> cityrender.V3 {
+    if season == SPRING { v(0.96, 1.05, 0.9) }
+    else if season == SUMMER { v(1.03, 1.0, 0.84) }
+    else if season == AUTUMN { v(1.14, 0.94, 0.7) }
+    else { v(0.84, 0.88, 0.9) }
+}
+
+priv fn lerpc(a: u32, b: u32, t: f32) -> cityrender.V3 { c(a).lerp(c(b), t) }
+
+priv fn core(minute: f32, season: u32, storm: f32) -> Light {
+    let len = day_len(season)
+    let sunrise = 12.6 - len * 0.5
+    let hour = minute / 60.0
+    let s = (hour - sunrise) / len
+    let elev = std.f32.sin(s * cityrender.PI) * max_elev(season)
+    let elev_n = if s < 0.0 || s > 1.0 { -cityrender.minf(0.5, cityrender.minf(cityrender.absf(s), cityrender.absf(s - 1.0)) * 3.0) } else { elev }
+    let az = cityrender.clampf(s, -0.15, 1.15) * cityrender.PI
+    let dayness = cityrender.clampf(elev_n / 0.3, 0.0, 1.0)
+    let golden = cityrender.maxf(0.0, 1.0 - cityrender.absf(elev_n - 0.07) / 0.14) * (if elev_n > -0.03 { 1.0 } else { 0.0 })
+    let k: u64 = 0
+    while k < 5 && elev_n > K_ELEV[k + 1] { k += 1 }
+    let t = cityrender.clampf((elev_n - K_ELEV[k]) / (K_ELEV[k + 1] - K_ELEV[k]), 0.0, 1.0)
+    let zenith = lerpc(K_ZEN[k], K_ZEN[k + 1], t)
+    let horizon = lerpc(K_HOR[k], K_HOR[k + 1], t)
+    let sun_c = lerpc(K_SUN[k], K_SUN[k + 1], t)
+    let sun_i = cityrender.mixf(K_SUNI[k], K_SUNI[k + 1], t)
+    let hup = lerpc(K_HUP[k], K_HUP[k + 1], t)
+    let hdn = lerpc(K_HDN[k], K_HDN[k + 1], t)
+    let hi = cityrender.mixf(K_HI[k], K_HI[k + 1], t)
+    let night = 1.0 - cityrender.clampf((elev_n + 0.1) / 0.2, 0.0, 1.0)
+    // true sun direction (for the sky disc) and a stylised light direction that never grazes
+    let sun_dir = v(std.f32.cos(az) * 0.9, elev_n * 1.1, std.f32.sin(az) * 0.75 + 0.4).norm()
+    let lit = v(std.f32.cos(az) * 0.9, cityrender.maxf(0.32, elev_n * 1.1), std.f32.sin(az) * 0.75 + 0.4).norm()
+    let moon = v(-0.35, 0.8, 0.45).norm()
+    let mix_d = cityrender.clampf((elev_n + 0.03) / 0.12, 0.0, 1.0)
+    let light_dir = moon.lerp(lit, mix_d).norm()
+    // storm: grey, darker
+    let grey = c(0x7a8290)
+    let sd = cityrender.clampf(storm, 0.0, 1.0)
+    let zen = zenith.lerp(c(0x5a6270), sd * 0.7)
+    let hor = horizon.lerp(grey, sd * 0.7)
+    let sun_col = sun_c.lerp(grey, sd * 0.5).scale(sun_i * (1.0 - sd * 0.7))
+    let fog = hor.lerp(zen, 0.25 + night * 0.35)
+    // golden hour: deeper, more saturated haze instead of a pale veil
+    let fog = fog.lerp(fog.mul(v(1.0, 0.78, 0.66)), golden * 0.45 * (1.0 - sd)).scale(1.0 - golden * 0.18)
+    let snow: f32 = if season == WINTER { 0.75 } else { 0.0 }
+    Light {
+        sun_dir, light_dir, moon_dir: moon, sun_col,
+        zenith: zen, horizon: hor,
+        hemi_up: hup.scale(hi * (1.0 - sd * 0.2)), hemi_dn: hdn.scale(hi),
+        fog_col: fog, tint: season_tint(season),
+        night, golden, dayness, snow, elev: elev_n,
+    }
+}
+
+/// Time of day + season + storm only (no calendar weather, fixed winter snow cover).
+pub fn compute(minute: f32, season: u32, storm: f32) -> Light {
+    let l = core(minute, season, storm)
+    atmosphere(mut l, season, 0.0)
+    l
+}
+
+/// Snow cover from the day of the year: builds up over the first winter days, melts in spring.
+pub fn snow_cover(season: u32, day: f32) -> f32 {
+    let dis = (day - 1.0) - ((day - 1.0) / 90.0).floor() * 90.0
+    if season == WINTER { cityrender.sstep(0.0, 6.0, dis) * 0.92 }
+    else if season == SPRING { (1.0 - cityrender.sstep(0.0, 10.0, dis)) * 0.92 }
+    else { 0.0 }
+}
+
+/// Full light for a frame: reads minute, season, day, storm, time from the frame input and the
+/// weather section from the fx buffer (see fx_weather.blood).
+pub fn compute_wx(input: [f32], fx: [f32]) -> Light {
+    let minute = input[cityrender.frame.I_MINUTE]
+    let season = input[cityrender.frame.I_SEASON].to_u32()
+    let day = input[cityrender.frame.I_DAY]
+    let wx = cityrender.fx.weather.state(minute, season, input[cityrender.frame.I_TIME], day, input[cityrender.frame.I_STORM], fx)
+    let l = core(minute, season, wx.overcast)
+    atmosphere(mut l, season, wx.mist)
+    l.snow = cityrender.minf(1.0, snow_cover(season, wx.day) + wx.snow * 0.12)
+    l.wet = wx.wet
+    l.rain = wx.rain
+    l.snowfall = wx.snow
+    l.overcast = wx.overcast
+    l.cover = wx.cover
+    l.flash = wx.flash
+    // lightning lights the whole valley for an instant (cold blue-white, from above)
+    let fl = cityrender.minf(wx.flash, 1.5)
+    l.hemi_up = l.hemi_up.add(v(0.75, 0.82, 1.0).scale(fl * 1.6))
+    l.hemi_dn = l.hemi_dn.add(v(0.35, 0.38, 0.5).scale(fl * 0.8))
+    l.haze = l.haze * (1.0 + wx.rain * 0.9 + wx.snow * 1.1 + wx.storm * 0.5)
+    // rain cools and greys the light a little more than plain overcast
+    let grey = c(0x8a94a4)
+    l.fog_col = l.fog_col.lerp(grey.scale(0.9 - l.night * 0.6), wx.rain * 0.25)
+    l
+}
+
+/// Season atmosphere: colour of the air. Strongest by day, fades out at night.
+priv fn atmosphere(mut l: Light, season: u32, mist: f32) {
+    let d = l.dayness * (1.0 - l.night)
+    let haze: f32 = if season == SPRING { 0.88 } else if season == SUMMER { 1.0 } else if season == AUTUMN { 1.3 } else { 0.78 }
+    if season == SPRING {
+        // fresh: clear cyan-blue sky, slightly green-cool horizon
+        l.zenith = l.zenith.lerp(c(0x5aa0e8), 0.25 * d)
+        l.horizon = l.horizon.lerp(c(0xd4ecec), 0.25 * d)
+        l.fog_col = l.fog_col.lerp(c(0xcfe6e4), 0.2 * d)
+    } else if season == SUMMER {
+        // warm, bright, a whisper of heat haze at the horizon
+        l.horizon = l.horizon.lerp(c(0xeee4cc), 0.18 * d)
+        l.fog_col = l.fog_col.lerp(c(0xe2dccb), 0.15 * d)
+    } else if season == AUTUMN {
+        // golden haze: warm air, amber horizon, mellow sun
+        l.horizon = l.horizon.lerp(c(0xeccc9c), 0.32 * d)
+        l.fog_col = l.fog_col.lerp(c(0xd8b88c), 0.38 * d)
+        l.zenith = l.zenith.lerp(c(0x6c90c0), 0.2 * d)
+        l.sun_col = l.sun_col.mul(v(1.12, 1.0, 0.84))
+        l.hemi_dn = l.hemi_dn.mul(v(1.08, 0.98, 0.86))
+    } else {
+        // winter: crisp, deep blue zenith, cold pale horizon, pale sun, blue shadows
+        l.zenith = l.zenith.lerp(c(0x3c78d0), 0.3 * d)
+        l.horizon = l.horizon.lerp(c(0xe2ecf6), 0.3 * d)
+        l.fog_col = l.fog_col.lerp(c(0xd8e4f0), 0.3 * d)
+        l.sun_col = l.sun_col.mul(v(0.97, 0.98, 1.04))
+        l.hemi_up = l.hemi_up.mul(v(0.94, 1.0, 1.1))
+    }
+    // morning mist: soft, bright, slightly warm milky air
+    if mist > 0.0 {
+        let mc = l.horizon.lerp(c(0xf2e8dc), 0.4).scale(0.95)
+        l.fog_col = l.fog_col.lerp(mc, mist * 0.45)
+    }
+    l.haze = haze * (1.0 + mist * 0.9)
+}

@@ -1,0 +1,1705 @@
+// Nature: trees (oak, beech, birch, willow, fruit, spruce, pine), bushes, rocks, stumps, logs, ferns,
+// mushrooms, reeds, grass tufts, wildflowers and field crops. Every kind is ONE small mesh (unit scale,
+// origin at the foot, +Y up) drawn instanced; all seasonal / wind / LOD behaviour runs in the vertex
+// shader (see `shader_lib`), so nothing is rebuilt when the season or the time changes.
+//
+// Vertex aux (material code, extra):
+//   a0 = code: 0 wood/bark, 1 foliage lump, 2 + 0.45 u leaf card, 3 crop, 4 petal, 5 grass blade,
+//        6 rock, 7 fruit, 8 reed, 9 + 0.45 u needle card, 10 plain, 11 + 0.45 u grain strip;
+//        20.. animals (fx_animals.blood)
+//   a1 = sway weight (0 at the foot, 1 at the top); cards: texture v (sway derived from height)
+// Vertex colour: albedo for wood / rock / petals / reeds, a grey ambient-occlusion factor for foliage,
+//   grass and crops (the shader multiplies the seasonal palette colour).
+// Instance (16 floats):
+//   i0 = (x, y, z, yaw)  i1 = (scale, phase, variation 0..1, species)
+//   i2 = (vertical stretch, dh/dx, dh/dz, extra)   extra: crown centre y (trees), field state (crops)
+//   i3 = (r, g, b, extra2)                          rgb: ground colour (grass), extra2: crop type
+namespace cityrender.nature
+
+// ---------------------------------------------------------------- ids (meshes = instance buffers)
+// 10..19 = registry.M_NATURE0 range, 260..279 = WP6 nature extras (animals use 280..299)
+pub const M_OAK: u32 = 10
+pub const M_BEECH: u32 = 11
+pub const M_BIRCH: u32 = 12
+pub const M_WILLOW: u32 = 13
+pub const M_FRUIT: u32 = 14
+pub const M_SPRUCE: u32 = 15
+pub const M_PINE: u32 = 16
+pub const M_BUSH: u32 = 17
+pub const M_ROCK: u32 = 18
+pub const M_STUMP: u32 = 19
+pub const M_LOG: u32 = 260
+pub const M_GRASS: u32 = 261
+pub const M_FLOWERS: u32 = 262
+pub const M_REEDS: u32 = 263
+pub const M_FERN: u32 = 264
+pub const M_MUSHROOM: u32 = 265
+pub const M_WHEAT: u32 = 266
+pub const M_VEG: u32 = 267
+pub const M_FALLOW: u32 = 268
+pub const M_HEDGE: u32 = 269
+
+// species index per mesh (instance i1.w, used by the shader palettes); same order as the ids
+pub const SP_OAK: u32 = 0
+pub const SP_BEECH: u32 = 1
+pub const SP_BIRCH: u32 = 2
+pub const SP_WILLOW: u32 = 3
+pub const SP_FRUIT: u32 = 4
+pub const SP_SPRUCE: u32 = 5
+pub const SP_PINE: u32 = 6
+pub const SP_BUSH: u32 = 7
+pub const SP_ROCK: u32 = 8
+pub const SP_STUMP: u32 = 9
+pub const SP_LOG: u32 = 10
+pub const SP_GRASS: u32 = 11
+pub const SP_FLOWERS: u32 = 12
+pub const SP_REEDS: u32 = 13
+pub const SP_FERN: u32 = 14
+pub const SP_MUSHROOM: u32 = 15
+pub const SP_WHEAT: u32 = 16
+pub const SP_VEG: u32 = 17
+pub const SP_FALLOW: u32 = 18
+pub const SP_HEDGE: u32 = 19
+pub const SPECIES: u32 = 20
+
+/// prop kinds from pack.ts PROPS (+ 20 = field state pseudo-prop from fx_animals.ts packFieldProps)
+pub const P_OAK: u32 = 0
+pub const P_PINE: u32 = 1
+pub const P_BUSH: u32 = 2
+pub const P_STONE: u32 = 3
+pub const P_FLOWERS: u32 = 4
+pub const P_WHEAT: u32 = 5
+pub const P_STUMP: u32 = 6
+pub const P_FIELD: u32 = 20
+
+// material codes (vertex aux.x)
+priv const C_WOOD: f32 = 0.0
+priv const C_LEAF: f32 = 1.0
+priv const C_CARD: f32 = 2.0
+priv const C_CROP: f32 = 3.0
+priv const C_PETAL: f32 = 4.0
+priv const C_GRASS: f32 = 5.0
+priv const C_ROCK: f32 = 6.0
+priv const C_FRUIT: f32 = 7.0
+priv const C_REED: f32 = 8.0
+priv const C_NEEDLE: f32 = 9.0
+priv const C_PLAIN: f32 = 10.0
+priv const C_STRIP: f32 = 11.0
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+priv fn grey(k: f32) -> cityrender.V3 { cityrender.v3(k, k, k) }
+
+/// far / shadow LOD meshes of the broadleaf species (drawn with the species' instance buffer)
+pub const M_FAR0: u32 = 320
+pub fn has_far(sp: u32) -> bool { sp <= SP_FRUIT }
+
+pub fn mesh_id(sp: u32) -> u32 { if sp < 10 { M_OAK + sp } else { M_LOG + (sp - 10) } }
+
+// ---------------------------------------------------------------- tiny deterministic RNG
+@derive(Copy)
+pub struct Rng {
+    s: u32
+}
+
+pub fn Rng.next(mut r: Rng) -> f32 {
+    r.s = r.s.wrapping_add(0x9e3779b9)
+    cityrender.hash1(r.s)
+}
+
+pub fn rng(seed: u32) -> Rng { Rng { s: cityrender.hash_u32(seed.wrapping_mul(747796405).wrapping_add(2891336453)) } }
+
+// ---------------------------------------------------------------- geometry helpers (object space)
+/// Orthonormal tangents of a direction.
+priv fn basis(d: cityrender.V3) -> (cityrender.V3, cityrender.V3) {
+    let up = if cityrender.absf(d.y) < 0.9 { v(0.0, 1.0, 0.0) } else { v(1.0, 0.0, 0.0) }
+    let t1 = up.cross(d).norm()
+    let t2 = d.cross(t1).norm()
+    (t1, t2)
+}
+
+/// Tapered limb (open cylinder) from a to b; colour darkens towards the ground (fake AO).
+pub fn limb(mut m: cityrender.mesh.Mesh, a: cityrender.V3, b: cityrender.V3, r0: f32, r1: f32, segs: u64, col: cityrender.V3) {
+    let d = b.sub(a).norm()
+    let (t1, t2) = basis(d)
+    let base = m.vcount().to_u32()
+    for s in 0..(segs + 1) {
+        let ang = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let dir = t1.scale(std.f32.cos(ang)).add(t2.scale(std.f32.sin(ang)))
+        let pa = a.add(dir.scale(r0))
+        let pb = b.add(dir.scale(r1))
+        let ka = 0.62 + 0.38 * cityrender.sstep(-0.05, 0.45, pa.y)
+        let kb = 0.62 + 0.38 * cityrender.sstep(-0.05, 0.45, pb.y)
+        m.raw(pa, dir, col.scale(ka))
+        m.raw(pb, dir, col.scale(kb))
+    }
+    for s in 0..segs {
+        let i = base + (s * 2).to_u32()
+        m.tri(i, i + 1, i + 3)
+        m.tri(i, i + 3, i + 2)
+    }
+}
+
+/// Lumpy ellipsoid for foliage / rocks. Normals blend between the lump's own normal and the
+/// direction from the crown centre `cc` (soft, cohesive canopy lighting). Colour = grey AO.
+pub fn lump(mut m: cityrender.mesh.Mesh, ctr: cityrender.V3, r: cityrender.V3, rings: u64, segs: u64, wob: f32, seed: u32, cc: cityrender.V3, y0: f32, y1: f32, tint: cityrender.V3) {
+    let base = m.vcount().to_u32()
+    for j in 0..(rings + 1) {
+        let t = j.to_f32() / rings.to_f32()
+        let phi = t * cityrender.PI
+        let sy = std.f32.cos(phi)
+        let sr = std.f32.sin(phi)
+        for s in 0..(segs + 1) {
+            let si = if s == segs { 0 } else { s }
+            let a = si.to_f32() / segs.to_f32() * cityrender.TAU + j.to_f32() * 0.37
+            let dx = std.f32.cos(a) * sr
+            let dz = std.f32.sin(a) * sr
+            let w = 1.0 + (cityrender.hash2(si.to_i32(), j.to_i32(), seed) - 0.5) * 2.0 * wob * sr
+            let p = v(ctr.x + dx * r.x * w, ctr.y + sy * r.y * w, ctr.z + dz * r.z * w)
+            let own = v(dx / r.x, sy / r.y, dz / r.z).norm()
+            let out = p.sub(cc).norm()
+            let n = own.lerp(out, 0.55).norm()
+            let h = cityrender.sstep(y0, y1, p.y)
+            let ao = (0.55 + 0.45 * h) * (0.78 + 0.22 * cityrender.maxf(0.0, n.y))
+            m.raw(p, n, tint.scale(ao))
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for j in 0..rings {
+        for s in 0..segs {
+            let a = base + j.to_u32() * row + s.to_u32()
+            let b = a + row
+            m.tri(a, b, a + 1)
+            m.tri(a + 1, b, b + 1)
+        }
+    }
+}
+
+/// Alpha-tested card (quad) centred at `ctr`, spanned by half axes ax / ay; aux.x = code + 0.45 u,
+/// aux.y = v. Normals point away from the crown centre (blended with `d`).
+pub fn card(mut m: cityrender.mesh.Mesh, ctr: cityrender.V3, ax: cityrender.V3, ay: cityrender.V3, code: f32, cc: cityrender.V3, d: cityrender.V3, ao: f32) {
+    let base = m.vcount().to_u32()
+    let us: [f32; 4] = [0.0, 1.0, 1.0, 0.0]
+    let vs: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    for k in 0..4 {
+        let u = us[k]
+        let vv = vs[k]
+        let p = ctr.add(ax.scale(u * 2.0 - 1.0)).add(ay.scale(vv * 2.0 - 1.0))
+        let n = p.sub(cc).norm().lerp(d, 0.35).norm()
+        let k2 = ao * (0.85 + 0.15 * vv)
+        m.aux(code + 0.45 * u, vv)
+        m.raw(p, n, grey(k2))
+    }
+    m.tri(base, base + 1, base + 2)
+    m.tri(base, base + 2, base + 3)
+}
+
+/// Sway weights of vertices [start..] from their height, skipping cards (their aux.y is a texture v).
+priv fn sway_fix(mut m: cityrender.mesh.Mesh, start: u64, y0: f32, y1: f32) {
+    let n = m.vcount()
+    for vi in start..n {
+        let b = vi * cityrender.mesh.STRIDE
+        let code = m.v[b + 9]
+        let is_card = (code > 1.9 && code < 2.5) || (code > 8.9 && code < 9.5) || (code > 10.9 && code < 11.5)
+        if is_card { continue }
+        let t = cityrender.clampf((m.v[b + 1] - y0) / (y1 - y0), 0.0, 1.0)
+        m.v[b + 10] = t * t
+    }
+}
+
+// ---------------------------------------------------------------- broadleaf trees
+priv struct Spec {
+    trunk_h: f32
+    trunk_r: f32
+    lean: f32
+    crown_y: f32
+    crown_r: f32
+    crown_sy: f32
+    branches: u64
+    branch_up: f32
+    sub: u64
+    lobe_r: f32
+    cards: u64
+    card: f32
+    bark: u32
+    hang: bool
+}
+
+priv fn spec(sp: u32) -> Spec {
+    if sp == SP_BEECH { Spec { trunk_h: 0.72, trunk_r: 0.07, lean: 0.03, crown_y: 1.22, crown_r: 0.46, crown_sy: 1.05, branches: 5, branch_up: 0.55, sub: 2, lobe_r: 0.23, cards: 80, card: 0.29, bark: 0x8e8a80, hang: false } }
+    else if sp == SP_BIRCH { Spec { trunk_h: 0.75, trunk_r: 0.04, lean: 0.06, crown_y: 1.3, crown_r: 0.3, crown_sy: 1.55, branches: 6, branch_up: 0.45, sub: 1, lobe_r: 0.17, cards: 64, card: 0.23, bark: 0xe8e4dc, hang: false } }
+    else if sp == SP_WILLOW { Spec { trunk_h: 0.45, trunk_r: 0.1, lean: 0.08, crown_y: 0.92, crown_r: 0.6, crown_sy: 0.62, branches: 6, branch_up: 1.0, sub: 1, lobe_r: 0.26, cards: 70, card: 0.38, bark: 0x6a5a48, hang: true } }
+    else if sp == SP_FRUIT { Spec { trunk_h: 0.3, trunk_r: 0.05, lean: 0.08, crown_y: 0.68, crown_r: 0.36, crown_sy: 0.78, branches: 4, branch_up: 0.95, sub: 2, lobe_r: 0.2, cards: 70, card: 0.23, bark: 0x6e5e4c, hang: false } }
+    else { Spec { trunk_h: 0.5, trunk_r: 0.085, lean: 0.05, crown_y: 1.0, crown_r: 0.52, crown_sy: 0.78, branches: 5, branch_up: 0.85, sub: 2, lobe_r: 0.25, cards: 90, card: 0.3, bark: 0x6e5e4e, hang: false } }
+}
+
+/// crown centre height (object space) per species, used by the shader for LOD shrinking
+pub fn crown_y(sp: u32) -> f32 {
+    if sp == SP_SPRUCE { 0.95 } else if sp == SP_PINE { 1.35 } else if sp == SP_BUSH { 0.1 } else if sp == SP_HEDGE { 0.2 } else if sp < 5 { spec(sp).crown_y } else { 0.0 }
+}
+
+pub fn broadleaf(sp: u32, seed: u32) -> cityrender.mesh.Mesh { broadleaf_k(sp, seed, 1.0) }
+
+/// Far / shadow LOD of a broadleaf tree: same silhouette (same seed), no root flare, side twigs or
+/// fine twigs, coarser trunk and crown lumps, 40 % of the leaf cards.
+pub fn broadleaf_far(sp: u32, seed: u32) -> cityrender.mesh.Mesh { broadleaf_lod(sp, seed, 0.4, true) }
+
+/// Broadleaf tree with `card_k` × the species' leaf cards (low quality: fewer alpha-tested cards).
+pub fn broadleaf_k(sp: u32, seed: u32, card_k: f32) -> cityrender.mesh.Mesh { broadleaf_lod(sp, seed, card_k, false) }
+
+pub fn broadleaf_lod(sp: u32, seed: u32, card_k: f32, lo: bool) -> cityrender.mesh.Mesh {
+    let s = spec(sp)
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let top = s.crown_y + s.crown_r * s.crown_sy
+    let bark = c(s.bark)
+    let lx = (r.next() - 0.5) * s.lean * 2.0
+    let lz = (r.next() - 0.5) * s.lean * 2.0
+    // trunk: 3 bent segments
+    let tp: Vec<cityrender.V3> = []
+    for i in 0..4 {
+        let t = i.to_f32() / 3.0
+        let jx = (r.next() - 0.5) * 0.015 * i.to_f32()
+        let jz = (r.next() - 0.5) * 0.015 * i.to_f32()
+        let y = if i == 0 { -0.06 } else { s.trunk_h * t }
+        tp.push(v(lx * t * t + jx, y, lz * t * t + jz))
+    }
+    m.aux(C_WOOD, 0.0)
+    for i in 0..3 {
+        let k = i.to_f32()
+        let ra = s.trunk_r * (1.25 - k * 0.12) * (if i == 0 { 1.2 } else { 1.0 })
+        let rb = s.trunk_r * (1.1 - k * 0.12)
+        limb(mut m, tp[i], tp[i + 1], ra, rb, if lo { 5 } else { 8 }, bark)
+    }
+    // root flare
+    for k in 0..4 {
+        let a = k.to_f32() * 1.57 + r.next() * 0.6
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        if lo { continue }
+        limb(mut m, v(ca * s.trunk_r * 2.1, -0.03, sa * s.trunk_r * 2.1), v(ca * s.trunk_r * 0.4, s.trunk_h * 0.22, sa * s.trunk_r * 0.4), s.trunk_r * 0.35, s.trunk_r * 0.55, 5, bark)
+    }
+    let fork = tp[3]
+    let cc = v(lx, s.crown_y, lz)
+    let lc: Vec<cityrender.V3> = []
+    let lr: Vec<f32> = []
+    for i in 0..s.branches {
+        let a = i.to_f32() / s.branches.to_f32() * cityrender.TAU + r.next() * 0.8
+        let tilt = s.branch_up * (0.75 + r.next() * 0.5)
+        let dir = v(std.f32.cos(a) * std.f32.sin(tilt), std.f32.cos(tilt), std.f32.sin(a) * std.f32.sin(tilt))
+        let end0 = cc.add(v(dir.x * s.crown_r * 0.72, (dir.y - 0.25) * s.crown_r * s.crown_sy * 0.9, dir.z * s.crown_r * 0.72))
+        let end = if s.hang { v(end0.x, cityrender.maxf(end0.y, s.crown_y + 0.05), end0.z) } else { end0 }
+        let mid = fork.lerp(end, 0.5).add(v((r.next() - 0.5) * 0.06, (r.next() - 0.3) * 0.06, (r.next() - 0.5) * 0.06))
+        let rb = s.trunk_r * 0.62
+        limb(mut m, fork, mid, rb, rb * 0.7, if lo { 4 } else { 6 }, bark)
+        limb(mut m, mid, end, rb * 0.7, rb * 0.32, if lo { 3 } else { 5 }, bark)
+        lc.push(end)
+        lr.push(s.lobe_r * (0.85 + r.next() * 0.35))
+        for j in 0..s.sub {
+            let from = fork.lerp(end, 0.45 + j.to_f32() * 0.25)
+            let sa = a + (if j == 1 { 1.0 } else { -1.0 }) * (0.6 + r.next() * 0.5)
+            let sd = v(std.f32.cos(sa) * 0.8, 0.55 + r.next() * 0.4, std.f32.sin(sa) * 0.8).norm()
+            let sl = s.crown_r * (0.35 + r.next() * 0.25)
+            let se = from.add(sd.scale(sl))
+            if !lo { limb(mut m, from, se, rb * 0.42, rb * 0.15, 4, bark) }
+            if lc.len() < 8 {
+                lc.push(se)
+                lr.push(s.lobe_r * (0.7 + r.next() * 0.3))
+            }
+        }
+    }
+    // twigs: fine winter silhouette
+    let nl = lc.len()
+    for i in 0..12 {
+        let k = i % nl
+        let d = v(r.next() - 0.5, r.next() * 0.8 + 0.2, r.next() - 0.5).norm()
+        let p0 = lc[k]
+        let tl = lr[k] * (0.7 + r.next() * 0.5)
+        if !lo { limb(mut m, p0, p0.add(d.scale(tl)), 0.009, 0.003, 3, bark) }
+    }
+    lc.push(cc.add(v(0.0, s.crown_r * s.crown_sy * 0.25, 0.0)))
+    lr.push(s.lobe_r * 1.15)
+    // ---- crown: core lumps + leaf cards
+    let cy0 = s.crown_y - s.crown_r * s.crown_sy
+    let n_lobes = lc.len()
+    m.aux(C_LEAF, 0.0)
+    for i in 0..n_lobes {
+        let rr = lr[i] * (if s.hang { 0.7 } else { 0.8 })
+        let sq: f32 = if s.hang { 0.75 } else { 0.9 }
+        lump(mut m, lc[i], v(rr, rr * sq, rr), if lo { 3 } else { 4 }, if lo { 5 } else { 7 }, 0.16, seed + i.to_u32() * 13, cc, cy0, top, grey(1.0))
+    }
+    let fruit_col = c(0xffffff)
+    let n_cards = (s.cards.to_f32() * card_k).to_u64()
+    for i in 0..n_cards {
+        let k = (r.next() * n_lobes.to_f32()).floor().to_u64() % n_lobes
+        let ctr0 = lc[k]
+        let rad = lr[k]
+        let d0 = v(r.next() * 2.0 - 1.0, r.next() * 2.0 - 1.0, r.next() * 2.0 - 1.0)
+        let d1 = if d0.length() < 0.1 { v(0.0, 1.0, 0.0) } else { d0.norm() }
+        let d = if s.hang { v(d1.x, cityrender.absf(d1.y) * 0.6 + 0.2, d1.z).norm() } else { d1 }
+        let ctr = ctr0.add(d.scale(rad * (0.55 + r.next() * 0.45)))
+        let sz = s.card * (0.8 + r.next() * 0.4)
+        let h = cityrender.sstep(cy0, top, ctr.y)
+        let ao = 0.6 + 0.4 * h
+        if s.hang {
+            // hanging willow curtain: vertical card hanging from the attachment point
+            let out = v(ctr.x - cc.x, 0.0, ctr.z - cc.z).norm()
+            let ax = v(-out.z, 0.0, out.x).scale(sz * 0.45)
+            let ay = v(out.x * 0.15, 1.0, out.z * 0.15).norm().scale(sz * 0.8)
+            let cpos = ctr.add(out.scale(0.04)).sub(v(0.0, sz * 0.6, 0.0))
+            card(mut m, cpos, ax, ay, C_CARD, cc, out, ao)
+        } else {
+            let nn = d.add(v(r.next() - 0.5, r.next() - 0.5 + 0.3, r.next() - 0.5)).norm()
+            let (t1, t2) = basis(nn)
+            let roll = r.next() * cityrender.TAU
+            let ax = t1.scale(std.f32.cos(roll)).add(t2.scale(std.f32.sin(roll))).scale(sz * 0.5)
+            let ay = nn.cross(ax).norm().scale(sz * 0.5)
+            card(mut m, ctr, ax, ay, C_CARD, cc, d, ao)
+        }
+        if sp == SP_FRUIT && i % 3 == 0 {
+            m.aux(C_FRUIT, 0.0)
+            lump(mut m, ctr.sub(v(0.0, 0.05, 0.0)), v(0.03, 0.03, 0.03), 3, 5, 0.05, i.to_u32(), ctr, ctr.y - 0.1, ctr.y + 0.03, fruit_col)
+        }
+    }
+    sway_fix(mut m, 0, 0.0, top)
+    m
+}
+
+// ---------------------------------------------------------------- conifers
+/// Spruce (Fichte): conical, whorls of drooping needle branch cards around cone cores.
+pub fn spruce(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let hh: f32 = 1.75
+    let bark = c(0x5e4a3a)
+    m.aux(C_WOOD, 0.0)
+    limb(mut m, v(0.0, -0.06, 0.0), v(0.0, hh * 0.95, 0.0), 0.06, 0.012, 7, bark)
+    let cc = v(0.0, 0.8, 0.0)
+    m.aux(C_LEAF, 0.0)
+    let tiers: u64 = 5
+    for i in 0..tiers {
+        let t = i.to_f32() / tiers.to_f32()
+        let y = 0.3 + t * (hh - 0.45)
+        let rad = 0.46 * (1.0 - t * 0.82) * 0.82
+        let h = (0.5 - t * 0.12) * 1.1
+        // lumpy cone core: a squashed lump stretched upwards
+        lump(mut m, v(0.0, y + h * 0.35, 0.0), v(rad, h * 0.55, rad), 3, 8, 0.12, seed + i.to_u32(), cc, 0.2, hh, grey(1.0))
+    }
+    lump(mut m, v(0.0, hh - 0.02, 0.0), v(0.05, 0.16, 0.05), 3, 5, 0.05, seed + 99, cc, 0.2, hh, grey(1.0))
+    let whorls: u64 = 11
+    for w in 0..whorls {
+        let t = w.to_f32() / whorls.to_f32()
+        let y = 0.32 + t * (hh - 0.4)
+        let len = 0.5 * (1.0 - t * 0.85) + 0.06
+        let n = (8.0 - t * 4.0).floor().to_u64()
+        for k in 0..n {
+            let a = k.to_f32() / n.to_f32() * cityrender.TAU + w.to_f32() * 0.9 + r.next() * 0.4
+            let out = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+            let side = v(-out.z, 0.0, out.x)
+            let droop = 0.35 + r.next() * 0.2
+            let dirv = out.scale(std.f32.cos(droop)).add(v(0.0, -std.f32.sin(droop), 0.0))
+            let wdt = len * 0.75
+            let tilt = (r.next() - 0.5) * 0.5
+            let side_t = side.scale(std.f32.cos(tilt)).add(v(0.0, std.f32.sin(tilt), 0.0))
+            let ctr = v(0.0, y, 0.0).add(out.scale(0.02)).add(dirv.scale(len * 0.5))
+            let sh = 0.62 + 0.38 * cityrender.sstep(0.2, hh, y)
+            card(mut m, ctr, side_t.scale(wdt * 0.5), dirv.scale(len * 0.5), C_NEEDLE, v(0.0, y - 0.35, 0.0), out, sh)
+        }
+    }
+    sway_fix(mut m, 0, 0.0, hh)
+    m
+}
+
+/// Pine (Kiefer): tall reddish trunk, a few flat needle clusters at the top.
+pub fn pine(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let hh: f32 = 1.25
+    let bark = c(0x9a6a50)
+    let lx = (r.next() - 0.5) * 0.16
+    let lz = (r.next() - 0.5) * 0.16
+    let mid = v(lx * 0.3, hh * 0.5, lz * 0.3)
+    let topp = v(lx, hh, lz)
+    m.aux(C_WOOD, 0.0)
+    limb(mut m, v(0.0, -0.06, 0.0), mid, 0.062, 0.048, 7, bark)
+    limb(mut m, mid, topp, 0.048, 0.03, 6, bark)
+    let lc: Vec<cityrender.V3> = [topp.add(v(0.0, 0.22, 0.0))]
+    let lr: Vec<f32> = [0.2]
+    for i in 0..5 {
+        let a = i.to_f32() * 1.3 + r.next() * 0.8
+        let from = mid.lerp(topp, 0.45 + i.to_f32() * 0.12)
+        let e = from.add(v(std.f32.cos(a) * (0.25 + r.next() * 0.1), 0.16 + r.next() * 0.12, std.f32.sin(a) * (0.25 + r.next() * 0.1)))
+        limb(mut m, from, e, 0.022, 0.01, 5, bark)
+        lc.push(e.add(v(0.0, 0.05, 0.0)))
+        lr.push(0.15 + r.next() * 0.05)
+    }
+    let cc = topp.add(v(0.0, 0.1, 0.0))
+    m.aux(C_LEAF, 0.0)
+    for i in 0..lc.len() {
+        let rr = lr[i] * 0.78
+        lump(mut m, lc[i], v(rr, rr * 0.55, rr), 3, 7, 0.15, seed + i.to_u32() * 7, cc, hh - 0.1, hh + 0.5, grey(1.0))
+    }
+    for i in 0..36 {
+        let k = i % lc.len()
+        let a = r.next() * cityrender.TAU
+        let out = v(std.f32.cos(a), 0.35 + r.next() * 0.5, std.f32.sin(a)).norm()
+        let len = lr[k] * 1.5
+        let wdt = len * 0.8
+        let side = v(-out.z, 0.0, out.x).norm()
+        let ctr = lc[k].add(out.scale(lr[k] * 0.2 + len * 0.5))
+        let sh = 0.55 + 0.45 * cityrender.sstep(hh - 0.1, hh + 0.5, ctr.y)
+        card(mut m, ctr, side.scale(wdt * 0.5), out.scale(len * 0.5), C_NEEDLE, topp, out, sh)
+    }
+    sway_fix(mut m, 0, 0.0, hh + 0.5)
+    m
+}
+
+// ---------------------------------------------------------------- shrubs, rocks, ground cover
+pub fn bush(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let lc: [f32; 12] = [0.0, 0.13, 0.0, 0.14, 0.09, 0.05, -0.12, 0.08, -0.06, 0.02, 0.08, 0.14]
+    let lr: [f32; 4] = [0.17, 0.13, 0.12, 0.11]
+    let cc = v(0.0, 0.08, 0.0)
+    // a few twigs visible in winter
+    m.aux(C_WOOD, 0.0)
+    for k in 0..5 {
+        let a = k.to_f32() * 1.3
+        limb(mut m, v(0.0, -0.02, 0.0), v(std.f32.cos(a) * 0.14, 0.2 + r.next() * 0.06, std.f32.sin(a) * 0.14), 0.014, 0.004, 3, c(0x5a4a3a))
+    }
+    m.aux(C_LEAF, 0.0)
+    for i in 0..4 {
+        let p = v(lc[i * 3], lc[i * 3 + 1], lc[i * 3 + 2])
+        let rr = lr[i] * 0.85
+        lump(mut m, p, v(rr, rr * 0.85, rr), 4, 7, 0.16, seed + i.to_u32(), cc, -0.02, 0.32, grey(1.0))
+    }
+    for i in 0..26 {
+        let k = i % 4
+        let p = v(lc[k * 3], lc[k * 3 + 1], lc[k * 3 + 2])
+        let d = v(r.next() * 2.0 - 1.0, r.next() * 1.4 - 0.3, r.next() * 2.0 - 1.0).norm()
+        let ctr = p.add(d.scale(lr[k] * (0.6 + r.next() * 0.4)))
+        let sz = 0.16 * (0.8 + r.next() * 0.4)
+        let nn = d.add(v(r.next() - 0.5, r.next() - 0.2, r.next() - 0.5)).norm()
+        let (t1, t2) = basis(nn)
+        let ao = 0.5 + 0.5 * cityrender.sstep(-0.02, 0.32, ctr.y)
+        card(mut m, v(ctr.x, cityrender.maxf(ctr.y, 0.06), ctr.z), t1.scale(sz * 0.5), t2.scale(sz * 0.5), C_CARD, cc, d, ao)
+    }
+    sway_fix(mut m, 0, 0.0, 0.4)
+    m
+}
+
+/// Hedge segment: 1 tile long box of foliage along +X, lumpy top, leaf cards on the faces.
+pub fn hedge(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let cc = v(0.0, 0.15, 0.0)
+    m.aux(C_LEAF, 0.0)
+    for i in 0..4 {
+        let x = -0.38 + i.to_f32() * 0.25
+        lump(mut m, v(x, 0.17, 0.0), v(0.17, 0.17, 0.12), 4, 7, 0.14, seed + i.to_u32(), v(x, 0.1, 0.0), -0.02, 0.34, grey(1.0))
+    }
+    for i in 0..30 {
+        let x = -0.5 + r.next()
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let up = r.next() < 0.3
+        let d = if up { v(0.0, 1.0, 0.0) } else { v((r.next() - 0.5) * 0.4, (r.next() - 0.3) * 0.6, side).norm() }
+        let ctr = if up { v(x, 0.32, (r.next() - 0.5) * 0.2) } else { v(x, 0.06 + r.next() * 0.26, side * 0.12) }
+        let (t1, t2) = basis(d)
+        let sz = 0.15 * (0.8 + r.next() * 0.4)
+        let roll = r.next() * cityrender.TAU
+        let ax = t1.scale(std.f32.cos(roll)).add(t2.scale(std.f32.sin(roll))).scale(sz * 0.5)
+        let ay = d.cross(ax).norm().scale(sz * 0.5)
+        card(mut m, ctr, ax, ay, C_CARD, cc, d, 0.55 + 0.45 * cityrender.sstep(0.0, 0.34, ctr.y))
+    }
+    sway_fix(mut m, 0, 0.0, 0.6)
+    m
+}
+
+/// Mossy rock: one big lump and a smaller one, vertex-coloured (moss on top).
+pub fn rock() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(C_ROCK, 0.0)
+    let start = m.vcount()
+    lump(mut m, v(0.0, 0.05, 0.0), v(0.22, 0.15, 0.19), 5, 8, 0.24, 9, v(0.0, -0.1, 0.0), -0.05, 0.2, grey(1.0))
+    lump(mut m, v(0.2, 0.01, 0.11), v(0.1, 0.07, 0.09), 3, 6, 0.24, 10, v(0.2, -0.05, 0.11), -0.05, 0.1, grey(1.0))
+    // re-colour: stone with moss on the up-facing parts
+    let n = m.vcount()
+    for vi in start..n {
+        let b = vi * cityrender.mesh.STRIDE
+        let ny = m.v[b + 4]
+        let x = m.v[b]
+        let z = m.v[b + 2]
+        let t = cityrender.sstep(0.45, 0.85, ny + std.f32.sin(x * 40.0 + z * 33.0) * 0.15)
+        let ao = m.v[b + 6]
+        let col = c(0xa8a296).lerp(c(0x5e7e34), t).scale(ao)
+        m.v[b + 6] = col.x
+        m.v[b + 7] = col.y
+        m.v[b + 8] = col.z
+    }
+    m
+}
+
+pub fn stump() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(C_WOOD, 0.0)
+    m.cylinder(v(0.0, -0.05, 0.0), 0.1, 0.075, 0.18, 10, c(0x5e4632))
+    m.aux(C_PLAIN, 0.0)
+    m.cylinder(v(0.0, 0.129, 0.0), 0.074, 0.074, 0.003, 10, c(0xc8a878))
+    m.aux(C_WOOD, 0.0)
+    for k in 0..4 {
+        let a = k.to_f32() * 1.6 + 0.3
+        limb(mut m, v(std.f32.cos(a) * 0.16, -0.02, std.f32.sin(a) * 0.16), v(std.f32.cos(a) * 0.05, 0.07, std.f32.sin(a) * 0.05), 0.02, 0.035, 5, c(0x544030))
+    }
+    m.aux(C_LEAF, 0.0)
+    lump(mut m, v(0.06, 0.1, 0.05), v(0.05, 0.02, 0.05), 2, 5, 0.2, 2, v(0.0, 0.0, 0.0), 0.0, 0.1, grey(0.9))
+    m
+}
+
+pub fn log() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    m.aux(C_WOOD, 0.0)
+    limb(mut m, v(-0.48, 0.07, 0.0), v(0.48, 0.07, 0.0), 0.085, 0.075, 9, c(0x6e5a44))
+    m.aux(C_PLAIN, 0.0)
+    // end grain discs
+    for e in 0..2 {
+        let x: f32 = if e == 0 { 0.48 } else { -0.48 }
+        let r0: f32 = if e == 0 { 0.075 } else { 0.085 }
+        let nx: f32 = if e == 0 { 1.0 } else { -1.0 }
+        let ctr = m.raw(v(x, 0.07, 0.0), v(nx, 0.0, 0.0), c(0xd0b080))
+        let ring = m.vcount().to_u32()
+        for s in 0..10 {
+            let a = s.to_f32() / 9.0 * cityrender.TAU
+            m.raw(v(x, 0.07 + std.f32.sin(a) * r0, std.f32.cos(a) * r0), v(nx, 0.0, 0.0), c(0xb89868))
+        }
+        for s in 0..9 {
+            let k = ring + s.to_u32()
+            if e == 0 { m.tri(ctr, k, k + 1) } else { m.tri(ctr, k + 1, k) }
+        }
+    }
+    m.aux(C_LEAF, 0.0)
+    lump(mut m, v(0.08, 0.14, 0.0), v(0.3, 0.025, 0.06), 3, 7, 0.2, 4, v(0.08, 0.0, 0.0), 0.0, 0.2, grey(0.85))
+    m.aux(C_PLAIN, 0.0)
+    for i in 0..3 {
+        m.cylinder(v(0.1 + i.to_f32() * 0.12, 0.13, -0.07 + i.to_f32() * 0.03), 0.02, 0.028, 0.025, 6, c(0xd8c0a0))
+    }
+    m
+}
+
+/// Fern: arching fronds made of needle-masked strips.
+pub fn fern(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let fronds: u64 = 7
+    for i in 0..fronds {
+        let a = i.to_f32() / fronds.to_f32() * cityrender.TAU + r.next() * 0.4
+        let out = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+        let side = v(-out.z, 0.0, out.x)
+        let ll = 0.26 + r.next() * 0.08
+        let ww: f32 = 0.12
+        let segs: u64 = 3
+        for s in 0..segs {
+            let t0 = s.to_f32() / segs.to_f32()
+            let t1 = (s + 1).to_f32() / segs.to_f32()
+            let p0 = out.scale(t0 * ll).add(v(0.0, std.f32.sin(t0 * cityrender.PI * 0.85) * 0.17 + 0.01, 0.0))
+            let p1 = out.scale(t1 * ll).add(v(0.0, std.f32.sin(t1 * cityrender.PI * 0.85) * 0.17 + 0.01, 0.0))
+            let w0 = ww * (1.0 - t0 * 0.7)
+            let w1 = ww * (1.0 - t1 * 0.7)
+            let base = m.vcount().to_u32()
+            let nrm = v(out.x * 0.3, 0.95, out.z * 0.3).norm()
+            let pts: [cityrender.V3; 4] = [p0.sub(side.scale(w0 * 0.5)), p0.add(side.scale(w0 * 0.5)), p1.add(side.scale(w1 * 0.5)), p1.sub(side.scale(w1 * 0.5))]
+            let us: [f32; 4] = [0.0, 1.0, 1.0, 0.0]
+            let vs: [f32; 4] = [t0, t0, t1, t1]
+            for k in 0..4 {
+                m.aux(C_NEEDLE + 0.45 * us[k], vs[k])
+                m.raw(pts[k], nrm, grey(0.6 + 0.4 * vs[k]))
+            }
+            m.tri(base, base + 1, base + 2)
+            m.tri(base, base + 2, base + 3)
+        }
+    }
+    m
+}
+
+pub fn mushroom(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    m.aux(C_PLAIN, 0.0)
+    for i in 0..5 {
+        let a = r.next() * cityrender.TAU
+        let d = r.next() * 0.09
+        let x = std.f32.cos(a) * d
+        let z = std.f32.sin(a) * d
+        let h = 0.03 + r.next() * 0.035
+        let red = i % 2 == 0
+        m.cylinder(v(x, 0.0, z), 0.009, 0.007, h, 5, c(0xf0e8d8))
+        let cr = 0.026 + r.next() * 0.012
+        lump(mut m, v(x, h, z), v(cr, cr * 0.6, cr), 3, 6, 0.04, i.to_u32(), v(x, 0.0, z), h - 0.02, h + 0.02, if red { c(0xc8302a) } else { c(0x9a6a3a) })
+        if red {
+            for k in 0..3 {
+                let ka = k.to_f32() * 2.1
+                lump(mut m, v(x + std.f32.cos(ka) * cr * 0.5, h + cr * 0.5, z + std.f32.sin(ka) * cr * 0.5), v(0.005, 0.004, 0.005), 2, 4, 0.0, 1, v(x, h, z), 0.0, 1.0, c(0xffffff))
+            }
+        }
+    }
+    m
+}
+
+/// Thin tapered blade from `base` towards `tip` with width w (one triangle, or two with a bend).
+priv fn blade(mut m: cityrender.mesh.Mesh, base: cityrender.V3, tip: cityrender.V3, w: f32, col: cityrender.V3, code: f32, bend: bool) {
+    let d = tip.sub(base)
+    let side = v(-d.z, 0.0, d.x)
+    let sl = side.length()
+    let s = if sl < 0.0001 { v(w * 0.5, 0.0, 0.0) } else { side.scale(w * 0.5 / sl) }
+    let nrm = v(0.0, 1.0, 0.0).lerp(d.cross(s).norm(), 0.3).norm()
+    let n = if nrm.y < 0.0 { nrm.scale(-1.0) } else { nrm }
+    let h = cityrender.maxf(0.001, tip.y - base.y)
+    if bend {
+        let mid = base.lerp(tip, 0.55).add(v(0.0, h * 0.06, 0.0))
+        let b0 = m.vcount().to_u32()
+        m.aux(code, 0.0)
+        m.raw(base.sub(s), n, col.scale(0.55))
+        m.raw(base.add(s), n, col.scale(0.55))
+        m.aux(code, 0.35)
+        m.raw(mid.sub(s.scale(0.6)), n, col.scale(0.82))
+        m.raw(mid.add(s.scale(0.6)), n, col.scale(0.82))
+        m.aux(code, 1.0)
+        m.raw(tip, n, col)
+        m.tri(b0, b0 + 1, b0 + 3)
+        m.tri(b0, b0 + 3, b0 + 2)
+        m.tri(b0 + 2, b0 + 3, b0 + 4)
+    } else {
+        let b0 = m.vcount().to_u32()
+        m.aux(code, 0.0)
+        m.raw(base.sub(s), n, col.scale(0.55))
+        m.raw(base.add(s), n, col.scale(0.55))
+        m.aux(code, 1.0)
+        m.raw(tip, n, col)
+        m.tri(b0, b0 + 1, b0 + 2)
+    }
+}
+
+/// Grass patch covering one tile: ~60 blades in small clumps (colour = per-blade brightness).
+pub fn grass(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    for k in 0..14 {
+        let cx = r.next() - 0.5
+        let cz = r.next() - 0.5
+        let nb = 3 + (r.next() * 4.0).floor().to_u64()
+        for i in 0..nb {
+            let bx = cx + (r.next() - 0.5) * 0.08
+            let bz = cz + (r.next() - 0.5) * 0.08
+            let h = 0.07 + r.next() * 0.09
+            let a = r.next() * cityrender.TAU
+            let lean = 0.02 + r.next() * 0.05
+            let tip = v(bx + std.f32.cos(a) * lean, h, bz + std.f32.sin(a) * lean)
+            let k2 = 0.85 + r.next() * 0.3
+            let col = v(k2 * (0.95 + r.next() * 0.1), k2, k2 * (0.9 + r.next() * 0.15))
+            blade(mut m, v(bx, -0.01, bz), tip, 0.022, col, C_GRASS, i % 2 == 0)
+        }
+        let _ = k
+    }
+    m
+}
+
+/// Wildflower clump: green tuft + blooms (petal colour from the mesh, shifted per instance).
+pub fn flowers(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let cols: [u32; 6] = [0xf5d04a, 0xffffff, 0xd8434f, 0xb88ae0, 0xf29ac0, 0x7aa2e8]
+    for i in 0..11 {
+        let a = r.next() * cityrender.TAU
+        let d = r.next() * 0.16
+        let x = std.f32.cos(a) * d
+        let z = std.f32.sin(a) * d
+        let h = 0.06 + r.next() * 0.08
+        blade(mut m, v(x - 0.01, -0.01, z), v(x, h, z + 0.005), 0.012, grey(0.9), C_GRASS, false)
+        blade(mut m, v(x + 0.02, -0.01, z), v(x + 0.05, h * 0.6, z + 0.02), 0.02, grey(1.0), C_GRASS, false)
+        m.aux(C_PETAL, 1.0)
+        let pc = c(cols[(r.next() * 6.0).floor().to_u64() % 6])
+        lump(mut m, v(x, h + 0.008, z), v(0.024, 0.012, 0.024), 2, 5, 0.25, i.to_u32(), v(x, h - 0.02, z), h - 0.02, h + 0.02, pc)
+    }
+    m
+}
+
+/// Reeds and cattails at the bank: a clump of tall blades and a few brown cigars.
+pub fn reeds(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    for i in 0..18 {
+        let a = r.next() * cityrender.TAU
+        let d = r.next() * 0.12
+        let x = std.f32.cos(a) * d
+        let z = std.f32.sin(a) * d
+        let h = 0.22 + r.next() * 0.22
+        let la = r.next() * cityrender.TAU
+        let lean = 0.03 + r.next() * 0.07
+        let col = c(0x7e9e50).scale(0.85 + r.next() * 0.3)
+        blade(mut m, v(x, -0.02, z), v(x + std.f32.cos(la) * lean, h, z + std.f32.sin(la) * lean), 0.03, col, C_REED, true)
+        let _ = i
+    }
+    for i in 0..4 {
+        let a = i.to_f32() * 1.7
+        let x = std.f32.cos(a) * 0.05
+        let z = std.f32.sin(a) * 0.05
+        let h = 0.38 + i.to_f32() * 0.03
+        m.aux(C_REED, 0.0)
+        limb(mut m, v(x, -0.02, z), v(x, h, z), 0.004, 0.003, 3, c(0x6a7a40))
+        sway_fix(mut m, m.vcount() - 8, 0.0, 0.45)
+        let start = m.vcount()
+        m.aux(C_PLAIN, 0.0)
+        limb(mut m, v(x, h - 0.06, z), v(x, h + 0.01, z), 0.014, 0.012, 5, c(0x5a3a22))
+        sway_fix(mut m, start, 0.0, 0.45)
+    }
+    m
+}
+
+// ---------------------------------------------------------------- field crops (one patch per tile)
+/// Grain: 6 rows of stalk tufts with ears; colour from the field state palette (shader).
+pub fn wheat(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let rows: u64 = 6
+    for row in 0..rows {
+        let z = -0.5 + (row.to_f32() + 0.5) / rows.to_f32()
+        for i in 0..16 {
+            let x = -0.5 + (i.to_f32() + r.next()) / 16.0
+            let zz = z + (r.next() - 0.5) * 0.06
+            for k in 0..2 {
+                let a = r.next() * cityrender.TAU
+                let bx = x + std.f32.cos(a) * 0.015
+                let bz = zz + std.f32.sin(a) * 0.015
+                let h = 0.2 + r.next() * 0.07
+                let lean = 0.015 + r.next() * 0.03
+                let tip = v(bx + std.f32.cos(a) * lean, h, bz + std.f32.sin(a) * lean)
+                blade(mut m, v(bx, -0.01, bz), tip, 0.018, grey(0.9 + r.next() * 0.2), C_CROP, false)
+                // ear: small diamond at the tip, brighter
+                m.aux(C_CROP, 1.0)
+                let b0 = m.vcount().to_u32()
+                let e = v(0.0, 0.07, 0.0)
+                let s = v(0.016, 0.0, 0.006)
+                let n = v(0.0, 0.3, 1.0).norm()
+                let ec = v(1.15, 1.05, 0.8)
+                m.raw(tip.sub(e.scale(0.2)), n, ec.scale(0.8))
+                m.raw(tip.add(e.scale(0.4)).add(s), n, ec)
+                m.raw(tip.add(e), n, ec.scale(1.1))
+                m.raw(tip.add(e.scale(0.4)).sub(s), n, ec)
+                m.tri(b0, b0 + 1, b0 + 2)
+                m.tri(b0, b0 + 2, b0 + 3)
+                let _ = k
+            }
+        }
+        // two alpha-tested strips per row: dense stalks and ears seen from any angle
+        for k in 0..2 {
+            let dz: f32 = if k == 0 { -0.018 } else { 0.018 }
+            let base = m.vcount().to_u32()
+            let n = v(0.0, 0.35, if k == 0 { -1.0 } else { 1.0 }).norm()
+            let us: [f32; 4] = [0.0, 1.0, 1.0, 0.0]
+            let vs: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+            for q in 0..4 {
+                let u = if k == 0 { us[q] } else { 1.0 - us[q] }
+                m.aux(C_STRIP + 0.45 * u, vs[q])
+                m.raw(v(us[q] - 0.5, vs[q] * 0.29 - 0.01, z + dz), n, grey(0.75 + 0.35 * vs[q]))
+            }
+            m.tri(base, base + 1, base + 2)
+            m.tri(base, base + 2, base + 3)
+        }
+    }
+    m
+}
+
+/// Vegetables: 4 rows of cabbage-like heads and leafy tufts.
+pub fn veg(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    let rows: u64 = 4
+    for row in 0..rows {
+        let z = -0.5 + (row.to_f32() + 0.5) / rows.to_f32()
+        for i in 0..5 {
+            let x = -0.5 + (i.to_f32() + 0.5 + (r.next() - 0.5) * 0.3) / 5.0
+            let hs = 0.05 + r.next() * 0.025
+            m.aux(C_CROP, 0.3)
+            lump(mut m, v(x, hs * 0.7, z), v(hs, hs * 0.8, hs), 3, 6, 0.2, (row * 5 + i).to_u32() + seed, v(x, 0.0, z), 0.0, hs * 1.6, grey(1.0))
+            for k in 0..7 {
+                let a = k.to_f32() * 0.898 + r.next() * 0.5
+                let tip = v(x + std.f32.cos(a) * 0.07, 0.09 + r.next() * 0.05, z + std.f32.sin(a) * 0.07)
+                blade(mut m, v(x + std.f32.cos(a) * 0.015, 0.0, z + std.f32.sin(a) * 0.015), tip, 0.06, grey(0.95 + r.next() * 0.25), C_CROP, true)
+            }
+        }
+    }
+    m
+}
+
+/// Fallow: weedy grass, clover and a few small flowers.
+pub fn fallow(seed: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let r = rng(seed)
+    for i in 0..40 {
+        let x = r.next() - 0.5
+        let z = r.next() - 0.5
+        let h = 0.05 + r.next() * 0.1
+        let a = r.next() * cityrender.TAU
+        blade(mut m, v(x, -0.01, z), v(x + std.f32.cos(a) * 0.04, h, z + std.f32.sin(a) * 0.04), 0.03, grey(0.8 + r.next() * 0.3), C_CROP, i % 3 == 0)
+    }
+    m.aux(C_PETAL, 1.0)
+    for i in 0..6 {
+        let x = r.next() - 0.5
+        let z = r.next() - 0.5
+        let col = if i % 2 == 0 { c(0xf4f0e0) } else { c(0xe8c040) }
+        lump(mut m, v(x, 0.09, z), v(0.018, 0.01, 0.018), 2, 4, 0.2, i.to_u32(), v(x, 0.0, z), 0.0, 0.1, col)
+    }
+    m
+}
+
+/// The mesh of one species.
+pub fn mesh_for(sp: u32) -> cityrender.mesh.Mesh {
+    if sp <= SP_FRUIT { broadleaf(sp, 101 + sp * 37) }
+    else if sp == SP_SPRUCE { spruce(7) }
+    else if sp == SP_PINE { pine(11) }
+    else if sp == SP_BUSH { bush(5) }
+    else if sp == SP_ROCK { rock() }
+    else if sp == SP_STUMP { stump() }
+    else if sp == SP_LOG { log() }
+    else if sp == SP_GRASS { grass(17) }
+    else if sp == SP_FLOWERS { flowers(23) }
+    else if sp == SP_REEDS { reeds(29) }
+    else if sp == SP_FERN { fern(31) }
+    else if sp == SP_MUSHROOM { mushroom(37) }
+    else if sp == SP_WHEAT { wheat(41) }
+    else if sp == SP_VEG { veg(43) }
+    else if sp == SP_FALLOW { fallow(47) }
+    else { hedge(53) }
+}
+
+// ---------------------------------------------------------------- placement
+/// Append one instance (16 floats). y from the ground; dh/dx, dh/dz for ground-hugging patches.
+priv fn put(mut o: Vec<f32>, g: cityrender.world.Ground, x: f32, z: f32, yaw: f32, sc: f32, sy: f32, var: f32, sp: u32, extra: f32, col: cityrender.V3, extra2: f32, sink: f32) {
+    let y = g.height(x, z)
+    let e: f32 = 0.35
+    let dx = (g.height(x + e, z) - g.height(x - e, z)) / (2.0 * e)
+    let dz = (g.height(x, z + e) - g.height(x, z - e)) / (2.0 * e)
+    o.push(x)
+    o.push(y - sink)
+    o.push(z)
+    o.push(yaw)
+    o.push(sc)
+    o.push(cityrender.hash1((x * 131.0 + z * 977.0).to_u32()) * cityrender.TAU)
+    o.push(var)
+    o.push(sp.to_f32())
+    o.push(sy)
+    o.push(dx)
+    o.push(dz)
+    o.push(extra)
+    o.push(col.x)
+    o.push(col.y)
+    o.push(col.z)
+    o.push(extra2)
+}
+
+priv fn tat(terrain: [u8], w: u64, h: u64, x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { return 255 }
+    terrain[y.to_u64() * w + x.to_u64()]
+}
+
+priv fn near_type(terrain: [u8], w: u64, h: u64, x: i64, y: i64, t: u8, d: i64) -> bool {
+    for yy in (y - d)..(y + d + 1) {
+        for xx in (x - d)..(x + d + 1) {
+            if tat(terrain, w, h, xx, yy) == t { return true }
+        }
+    }
+    false
+}
+
+priv fn is_green(t: u8) -> bool { t == cityrender.world.T_GRASS || t == cityrender.world.T_MEADOW }
+
+/// Tree species for a map prop (oak props become oak / beech / birch / willow, pines spruce / pine).
+priv fn tree_species(kind: u32, hsel: f32, wet: bool) -> u32 {
+    if kind == P_OAK {
+        if wet && hsel < 0.6 { SP_WILLOW } else if hsel < 0.5 { SP_OAK } else if hsel < 0.8 { SP_BEECH } else { SP_BIRCH }
+    } else {
+        if hsel < 0.62 { SP_SPRUCE } else { SP_PINE }
+    }
+}
+
+priv fn tree_scale(sp: u32, pv: f32) -> f32 {
+    if sp == SP_OAK { 0.85 + pv * 0.45 }
+    else if sp == SP_BEECH { 0.85 + pv * 0.4 }
+    else if sp == SP_BIRCH { 0.8 + pv * 0.35 }
+    else if sp == SP_WILLOW { 0.9 + pv * 0.35 }
+    else if sp == SP_FRUIT { 0.85 + pv * 0.3 }
+    else if sp == SP_SPRUCE { 0.75 + pv * 0.55 }
+    else { 0.85 + pv * 0.45 }
+}
+
+/// All nature instances, one list per species.
+pub fn place(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground) -> Vec<Vec<f32>> {
+    let w = g.w
+    let h = g.h
+    let lists: Vec<Vec<f32>> = []
+    for k in 0..SPECIES {
+        let e: Vec<f32> = []
+        lists.push(e)
+        let _ = k
+    }
+    let none = v(0.0, 0.0, 0.0)
+    // occupancy: 1 = building / door, 2 = tree or rock, 3 = building margin
+    let occ: Vec<u8> = Vec.filled(w * h, 0)
+    let nb = buildings.len() / cityrender.world.BS
+    for i in 0..nb {
+        let o = i * cityrender.world.BS
+        let bx = buildings[o].to_i64()
+        let by = buildings[o + 1].to_i64()
+        let bw = buildings[o + 2].to_i64()
+        let bh = buildings[o + 3].to_i64()
+        for y in (by - 1)..(by + bh + 1) {
+            for x in (bx - 1)..(bx + bw + 1) {
+                if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { continue }
+                let inside = x >= bx && y >= by && x < bx + bw && y < by + bh
+                let k = y.to_u64() * w + x.to_u64()
+                if inside { occ[k] = 1 } else if occ[k] == 0 { occ[k] = 3 }
+            }
+        }
+        let dx = buildings[o + cityrender.world.B_DOORX].to_i64()
+        let dy = buildings[o + cityrender.world.B_DOORY].to_i64()
+        if dx >= 0 && dy >= 0 && dx < w.to_i64() && dy < h.to_i64() { occ[dy.to_u64() * w + dx.to_u64()] = 1 }
+    }
+    // field states (pseudo-props, kind 20)
+    let fstate: Vec<f32> = Vec.filled(w * h, 0.0)
+    let n = props.len() / cityrender.world.PS
+    for i in 0..n {
+        let o = i * cityrender.world.PS
+        if props[o].to_u32() != P_FIELD { continue }
+        let x = props[o + 1].to_i64()
+        let y = props[o + 2].to_i64()
+        if x >= 0 && y >= 0 && x < w.to_i64() && y < h.to_i64() { fstate[y.to_u64() * w + x.to_u64()] = props[o + 3] }
+    }
+    // ---- map props
+    for i in 0..n {
+        let o = i * cityrender.world.PS
+        let kind = props[o].to_u32()
+        // synthetic prop kinds (>= 20: field states, 97 fog of war) are not map props
+        if kind >= P_FIELD { continue }
+        let x = props[o + 1]
+        let z = props[o + 2]
+        let pv = props[o + 3]
+        let hs = cityrender.hash1(i.to_u32() * 7 + 3)
+        let hr = cityrender.hash1(i.to_u32() * 7 + 4)
+        let yaw = cityrender.hash1(i.to_u32() * 7 + 5) * cityrender.TAU
+        let tx = x.floor().to_i64()
+        let ty = z.floor().to_i64()
+        if tx >= 0 && ty >= 0 && tx < w.to_i64() && ty < h.to_i64() && kind != P_FLOWERS && kind != P_WHEAT && kind < P_FIELD {
+            let k = ty.to_u64() * w + tx.to_u64()
+            if occ[k] == 0 { occ[k] = 2 }
+        }
+        if kind == P_OAK || kind == P_PINE {
+            let wet = near_type(terrain, w, h, tx, ty, cityrender.world.T_WATER, 1)
+            let sp = tree_species(kind, hs, wet)
+            let sc = tree_scale(sp, pv)
+            put(mut lists[sp], g, x, z, yaw, sc, 0.92 + hr * 0.16, pv * 0.6 + hr * 0.4, sp, crown_y(sp), none, 0.0, 0.03)
+        } else if kind == P_BUSH {
+            put(mut lists[SP_BUSH], g, x, z, yaw, 0.85 + pv * 0.7, 0.9 + hr * 0.2, hr, SP_BUSH, crown_y(SP_BUSH), none, 0.0, 0.02)
+        } else if kind == P_STONE {
+            put(mut lists[SP_ROCK], g, x, z, yaw, 0.6 + pv * 1.1, 0.7 + hr * 0.6, hr, SP_ROCK, 0.0, none, 0.0, 0.03)
+        } else if kind == P_FLOWERS {
+            put(mut lists[SP_FLOWERS], g, x, z, yaw, 0.8 + pv * 0.6, 1.0, hr, SP_FLOWERS, 0.0, none, 0.0, 0.0)
+        } else if kind == P_STUMP {
+            put(mut lists[SP_STUMP], g, x, z, yaw, 0.9 + pv * 0.5, 1.0, hr, SP_STUMP, 0.0, none, 0.0, 0.02)
+        }
+    }
+    // ---- fruit trees in gardens / small orchards
+    for i in 0..nb {
+        let o = i * cityrender.world.BS
+        let kind = buildings[o + cityrender.world.B_KIND].to_u32()
+        if !(kind == 0 || kind == 2 || kind == 4 || kind == 5) { continue }
+        let bx = buildings[o].to_i64()
+        let by = buildings[o + 1].to_i64()
+        let bw = buildings[o + 2].to_i64()
+        let bh = buildings[o + 3].to_i64()
+        let r = rng(buildings[o + cityrender.world.B_SEED].to_u32() + 17)
+        let want: u64 = if kind == 4 { 4 + (r.next() * 3.0).floor().to_u64() } else if kind == 0 { if r.next() < 0.75 { 1 + (r.next() * 2.4).floor().to_u64() } else { 0 } } else { 1 }
+        let got: u64 = 0
+        for du in 1..4 {
+            let d = du.to_i64()
+            for y in (by - d)..(by + bh + d) {
+                for x in (bx - d)..(bx + bw + d) {
+                    if got >= want { continue }
+                    let ring = x == bx - d || x == bx + bw + d - 1 || y == by - d || y == by + bh + d - 1
+                    if !ring { continue }
+                    if !is_green(tat(terrain, w, h, x, y)) { continue }
+                    let k = y.to_u64() * w + x.to_u64()
+                    if occ[k] == 1 || occ[k] == 2 { continue }
+                    if near_type(terrain, w, h, x, y, cityrender.world.T_ROAD, 1) || near_type(terrain, w, h, x, y, cityrender.world.T_PLAZA, 1) { continue }
+                    if r.next() < 0.45 { continue }
+                    occ[k] = 2
+                    let px = x.to_f32() + 0.5 + (r.next() - 0.5) * 0.3
+                    let pz = y.to_f32() + 0.5 + (r.next() - 0.5) * 0.3
+                    let pv = r.next()
+                    put(mut lists[SP_FRUIT], g, px, pz, r.next() * cityrender.TAU, tree_scale(SP_FRUIT, pv), 0.92 + r.next() * 0.16, pv, SP_FRUIT, crown_y(SP_FRUIT), none, 0.0, 0.03)
+                    got += 1
+                }
+            }
+        }
+        // a garden hedge behind some houses (side opposite the door)
+        if kind == 0 && r.next() < 0.4 {
+            let dy = buildings[o + cityrender.world.B_DOORY].to_i64()
+            let dx = buildings[o + cityrender.world.B_DOORX].to_i64()
+            let south = dy >= by + bh
+            let north = dy < by
+            let west = dx < bx
+            let horiz = south || north
+            let len = if horiz { bw + 2 } else { bh + 2 }
+            for s in 0..len.to_u64() {
+                let si = s.to_i64() - 1
+                let x = if horiz { bx + si } else { if west { bx + bw + 1 } else { bx - 2 } }
+                let y = if horiz { if south { by - 2 } else { by + bh + 1 } } else { by + si }
+                let t = tat(terrain, w, h, x, y)
+                if !is_green(t) { continue }
+                let k = y.to_u64() * w + x.to_u64()
+                if occ[k] == 1 || occ[k] == 2 { continue }
+                let yaw: f32 = if horiz { 0.0 } else { cityrender.PI * 0.5 }
+                put(mut lists[SP_HEDGE], g, x.to_f32() + 0.5, y.to_f32() + 0.5, yaw, 1.0, 0.85 + r.next() * 0.3, r.next(), SP_HEDGE, crown_y(SP_HEDGE), none, 0.0, 0.02)
+            }
+        }
+    }
+    // ---- per-tile nature: crops, reeds, willows, undergrowth, rocks, flowers, grass
+    for y in 0..h {
+        for x in 0..w {
+            let k = y * w + x
+            let t = terrain[k]
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let r = rng(k.to_u32() * 31 + 7)
+            let o = occ[k]
+            let fx = x.to_f32()
+            let fz = y.to_f32()
+            if t == cityrender.world.T_FIELD {
+                // crop patch: type by field block (rows of the same crop), state from the economy
+                let code = fstate[k]
+                let block = cityrender.hash1(((x / 4) * 977 + (y / 3) * 131 + 5).to_u32())
+                let ci = code.to_u32()
+                // veg rows only while growing / ripe vegetables; sown, ripe grain and stubble use the grain patch
+                let veg_ok = ci == 0 || ci == 4 || ci == 5 || ci == 8
+                let sp = if ci == 1 || ci == 10 { SP_FALLOW } else if ci == 7 { SP_VEG } else if veg_ok && block < 0.3 { SP_VEG } else { SP_WHEAT }
+                if ci == 2 { continue }
+                let yaw: f32 = if cityrender.hash1(((x / 4) * 13 + (y / 3) * 71).to_u32()) < 0.5 { 0.0 } else { cityrender.PI * 0.5 }
+                put(mut lists[sp], g, fx + 0.5, fz + 0.5, yaw, 1.02, 1.0, r.next(), sp, code, none, 0.0, 0.0)
+                continue
+            }
+            if t == cityrender.world.T_WATER || t == cityrender.world.T_ROAD || t == cityrender.world.T_PLAZA { continue }
+            if o == 1 { continue }
+            let shore = t != cityrender.world.T_ROCK && near_type(terrain, w, h, xi, yi, cityrender.world.T_WATER, 1)
+            if shore {
+                // reeds on the water side of the tile
+                let wx: f32 = if tat(terrain, w, h, xi + 1, yi) == cityrender.world.T_WATER { 1.0 } else if tat(terrain, w, h, xi - 1, yi) == cityrender.world.T_WATER { -1.0 } else { 0.0 }
+                let wz: f32 = if wx != 0.0 { 0.0 } else if tat(terrain, w, h, xi, yi + 1) == cityrender.world.T_WATER { 1.0 } else if tat(terrain, w, h, xi, yi - 1) == cityrender.world.T_WATER { -1.0 } else { 0.0 }
+                let nr = 1 + (r.next() * 3.0).floor().to_u64()
+                if wx != 0.0 || wz != 0.0 {
+                    for i in 0..nr {
+                        let along = r.next() - 0.5
+                        let off = 0.3 + r.next() * 0.25
+                        let px = fx + 0.5 + wx * off + (if wx != 0.0 { 0.0 } else { along })
+                        let pz = fz + 0.5 + wz * off + (if wz != 0.0 { 0.0 } else { along })
+                        put(mut lists[SP_REEDS], g, px, pz, r.next() * cityrender.TAU, 0.8 + r.next() * 0.5, 1.0, r.next(), SP_REEDS, 0.0, none, 0.0, 0.0)
+                        let _ = i
+                    }
+                }
+                if o == 0 && (is_green(t) || t == cityrender.world.T_SAND) && r.next() < 0.14 {
+                    occ[k] = 2
+                    let pv = r.next()
+                    put(mut lists[SP_WILLOW], g, fx + 0.5 + (r.next() - 0.5) * 0.3, fz + 0.5 + (r.next() - 0.5) * 0.3, r.next() * cityrender.TAU, tree_scale(SP_WILLOW, pv), 0.92 + r.next() * 0.16, pv, SP_WILLOW, crown_y(SP_WILLOW), none, 0.0, 0.03)
+                }
+            }
+            if t == cityrender.world.T_FOREST {
+                let edge = near_type(terrain, w, h, xi, yi, cityrender.world.T_GRASS, 1) || near_type(terrain, w, h, xi, yi, cityrender.world.T_MEADOW, 1)
+                if edge && r.next() < 0.6 {
+                    put(mut lists[SP_BUSH], g, fx + 0.2 + r.next() * 0.6, fz + 0.2 + r.next() * 0.6, r.next() * cityrender.TAU, 0.75 + r.next() * 0.6, 0.9 + r.next() * 0.2, r.next(), SP_BUSH, crown_y(SP_BUSH), none, 0.0, 0.02)
+                }
+                if r.next() < 0.6 { put(mut lists[SP_FERN], g, fx + 0.15 + r.next() * 0.7, fz + 0.15 + r.next() * 0.7, r.next() * cityrender.TAU, 0.8 + r.next() * 0.7, 1.0, r.next(), SP_FERN, 0.0, none, 0.0, 0.0) }
+                if r.next() < 0.35 { put(mut lists[SP_FERN], g, fx + 0.15 + r.next() * 0.7, fz + 0.15 + r.next() * 0.7, r.next() * cityrender.TAU, 0.8 + r.next() * 0.7, 1.0, r.next(), SP_FERN, 0.0, none, 0.0, 0.0) }
+                if r.next() < 0.08 { put(mut lists[SP_MUSHROOM], g, fx + 0.2 + r.next() * 0.6, fz + 0.2 + r.next() * 0.6, r.next() * cityrender.TAU, 0.9 + r.next() * 0.6, 1.0, r.next(), SP_MUSHROOM, 0.0, none, 0.0, 0.0) }
+                if r.next() < 0.04 { put(mut lists[SP_LOG], g, fx + 0.5, fz + 0.5, r.next() * cityrender.TAU, 0.8 + r.next() * 0.5, 1.0, r.next(), SP_LOG, 0.0, none, 0.0, 0.03) }
+                if r.next() < 0.03 { put(mut lists[SP_ROCK], g, fx + 0.3 + r.next() * 0.4, fz + 0.3 + r.next() * 0.4, r.next() * cityrender.TAU, 1.6 + r.next() * 1.4, 0.8 + r.next() * 0.4, r.next(), SP_ROCK, 0.0, none, 0.0, 0.05) }
+                if r.next() < 0.45 {
+                    let col = cityrender.terrain.ground_colour(terrain, g, fx + 0.5, fz + 0.5)
+                    put(mut lists[SP_GRASS], g, fx + 0.5, fz + 0.5, r.next() * cityrender.TAU, 0.9 + r.next() * 0.3, 0.8, r.next(), SP_GRASS, 0.0, col, 0.0, 0.0)
+                }
+            } else if t == cityrender.world.T_ROCK {
+                if r.next() < 0.14 { put(mut lists[SP_ROCK], g, fx + 0.3 + r.next() * 0.4, fz + 0.3 + r.next() * 0.4, r.next() * cityrender.TAU, 1.5 + r.next() * 1.5, 0.8 + r.next() * 0.4, r.next(), SP_ROCK, 0.0, none, 0.0, 0.06) }
+                if r.next() < 0.2 { put(mut lists[SP_ROCK], g, fx + r.next(), fz + r.next(), r.next() * cityrender.TAU, 0.5 + r.next() * 0.6, 0.7 + r.next() * 0.5, r.next(), SP_ROCK, 0.0, none, 0.0, 0.02) }
+                if r.next() < 0.3 {
+                    let col = cityrender.terrain.ground_colour(terrain, g, fx + 0.5, fz + 0.5)
+                    put(mut lists[SP_GRASS], g, fx + 0.5, fz + 0.5, r.next() * cityrender.TAU, 0.8 + r.next() * 0.3, 0.7, r.next(), SP_GRASS, 0.0, col, 0.0, 0.0)
+                }
+            } else if is_green(t) || t == cityrender.world.T_SAND {
+                if o == 0 && is_green(t) {
+                    let nf = near_type(terrain, w, h, xi, yi, cityrender.world.T_FOREST, 1)
+                    if nf && r.next() < 0.3 { put(mut lists[SP_BUSH], g, fx + 0.2 + r.next() * 0.6, fz + 0.2 + r.next() * 0.6, r.next() * cityrender.TAU, 0.75 + r.next() * 0.6, 0.9 + r.next() * 0.2, r.next(), SP_BUSH, crown_y(SP_BUSH), none, 0.0, 0.02) }
+                    let pf: f32 = if t == cityrender.world.T_MEADOW { 0.3 } else { 0.05 }
+                    if r.next() < pf { put(mut lists[SP_FLOWERS], g, fx + r.next(), fz + r.next(), r.next() * cityrender.TAU, 0.8 + r.next() * 0.6, 1.0, r.next(), SP_FLOWERS, 0.0, none, 0.0, 0.0) }
+                    if r.next() < 0.015 { put(mut lists[SP_ROCK], g, fx + r.next(), fz + r.next(), r.next() * cityrender.TAU, 0.6 + r.next() * 0.8, 0.7 + r.next() * 0.5, r.next(), SP_ROCK, 0.0, none, 0.0, 0.03) }
+                }
+                let pg: f32 = if t == cityrender.world.T_SAND { 0.25 } else { 1.0 }
+                if r.next() < pg {
+                    let col = cityrender.terrain.ground_colour(terrain, g, fx + 0.5, fz + 0.5)
+                    let tall: f32 = if t == cityrender.world.T_MEADOW { 1.25 } else { 1.0 }
+                    put(mut lists[SP_GRASS], g, fx + 0.5, fz + 0.5, r.next() * cityrender.TAU, 1.0 + r.next() * 0.2, tall * (0.85 + r.next() * 0.3), r.next(), SP_GRASS, 0.0, col, 0.0, 0.0)
+                }
+            }
+        }
+    }
+    lists
+}
+
+// ---------------------------------------------------------------- build + draw
+/// Scene build (B_NATURE): one mesh + one static instance buffer per species. Instances are sorted
+/// into chunks of world.NT_CHUNK tiles (row-major) and the (first, count) table per species and chunk
+/// goes to `ntab` (→ world cache, world.C_OFF_N) so draw() can skip chunks outside the view.
+/// quality 0: no grass tufts / ferns / mushrooms, half the wildflowers, lighter tree crowns.
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, quality: u32, mut out: Vec<f32>, mut ntab: Vec<f32>) {
+    let lists = place(terrain, props, buildings, g)
+    let cs = cityrender.world.NT_CHUNK
+    let ncx = (g.w + cs - 1) / cs
+    let ncz = (g.h + cs - 1) / cs
+    let nch = ncx * ncz
+    let chunked = nch <= cityrender.world.NT_MAXCH
+    ntab.clear()
+    ntab.push(if chunked { ncx.to_f32() } else { 0.0 })
+    ntab.push(if chunked { ncz.to_f32() } else { 0.0 })
+    for sp in 0..SPECIES {
+        let m = mesh_q(sp, quality)
+        let id = mesh_id(sp)
+        cityrender.mesh.emit_mesh(mut out, id, m)
+        if has_far(sp) { cityrender.mesh.emit_mesh(mut out, M_FAR0 + sp, broadleaf_far(sp, 101 + sp * 37)) }
+        let src = std.mem.replace(mut lists[sp.to_u64()], [])
+        let keep = density(sp, quality)
+        let n = src.len() / 16
+        // counting sort by chunk (thinning first: every k-th instance is dropped on low quality)
+        let cnt: Vec<u64> = Vec.filled(cityrender.world.NT_MAXCH, 0)
+        let chk: Vec<u64> = Vec.filled(n, 0)
+        let kept: u64 = 0
+        for i in 0..n {
+            let ok = keep >= 1.0 || cityrender.hash1(i.to_u32() * 31 + sp * 7) < keep
+            if !ok { chk[i] = cityrender.world.NT_MAXCH; continue }
+            let ch = if chunked { chunk_of(src[i * 16], src[i * 16 + 2], cs, ncx, ncz) } else { 0 }
+            chk[i] = ch
+            cnt[ch] = cnt[ch] + 1
+            kept += 1
+        }
+        let first: Vec<u64> = Vec.filled(cityrender.world.NT_MAXCH, 0)
+        let acc: u64 = 0
+        for ch in 0..cityrender.world.NT_MAXCH {
+            first[ch] = acc
+            acc += cnt[ch]
+        }
+        let sorted: Vec<f32> = Vec.filled(kept * 16, 0.0)
+        let fill: Vec<u64> = first.clone()
+        for i in 0..n {
+            let ch = chk[i]
+            if ch >= cityrender.world.NT_MAXCH { continue }
+            let o = fill[ch] * 16
+            for k in 0..16 { sorted[o + k] = src[i * 16 + k] }
+            fill[ch] = fill[ch] + 1
+        }
+        for ch in 0..cityrender.world.NT_MAXCH {
+            ntab.push(first[ch].to_f32())
+            ntab.push(cnt[ch].to_f32())
+        }
+        cityrender.mesh.emit_instances(mut out, id, sorted)
+    }
+}
+
+priv fn chunk_of(x: f32, z: f32, cs: u64, ncx: u64, ncz: u64) -> u64 {
+    let cx = std.num.min(cityrender.maxf(0.0, x).to_u64() / cs, ncx - 1)
+    let cz = std.num.min(cityrender.maxf(0.0, z).to_u64() / cs, ncz - 1)
+    cz * ncx + cx
+}
+
+/// Share of the instances kept per quality (1 = all).
+priv fn density(sp: u32, quality: u32) -> f32 {
+    if quality == 0 {
+        if sp == SP_GRASS || sp == SP_FERN || sp == SP_MUSHROOM { 0.0 }
+        else if sp == SP_FLOWERS || sp == SP_REEDS { 0.5 }
+        else { 1.0 }
+    } else if quality == 1 {
+        if sp == SP_GRASS { 0.75 } else { 1.0 }
+    } else { 1.0 }
+}
+
+/// Mesh of one species at a quality level (low: fewer leaf cards in the broadleaf crowns).
+pub fn mesh_q(sp: u32, quality: u32) -> cityrender.mesh.Mesh {
+    if quality == 0 && sp <= SP_FRUIT { broadleaf_k(sp, 101 + sp * 37, 0.5) } else { mesh_for(sp) }
+}
+
+/// species that cast shadows
+priv fn casts(sp: u32) -> bool {
+    sp <= SP_LOG || sp == SP_HEDGE
+}
+
+/// small ground cover: only drawn near the camera
+priv fn small(sp: u32) -> bool {
+    sp == SP_GRASS || sp == SP_FLOWERS || sp == SP_REEDS || sp == SP_FERN || sp == SP_MUSHROOM
+}
+
+/// Per-frame nature draws. uP = (season, lod factor, shadow pass, 0). Per species, only the chunks in
+/// the camera frustum (light frustum in the shadow pass) are drawn, merged into runs of consecutive
+/// chunks; small ground cover also stops at a distance that depends on the quality.
+pub fn draw(f: cityrender.frame.Frame, pass: u32, mut c: cityrender.cmd.Cmds) {
+    let season = f.season.to_f32()
+    let shadow = pass == cityrender.frame.PASS_SHADOW
+    if !shadow && pass != cityrender.frame.PASS_OPAQUE { return }
+    if shadow {
+        c.prog(cityrender.registry.P_SH_NATURE)
+        c.param(season, 1.0, 1.0, 0.0)
+    } else {
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        c.prog(cityrender.registry.P_NATURE)
+        c.param(season, 1.0, 0.0, 0.0)
+    }
+    // chunk visibility (same for every species): 0 hidden, 1 visible, 2 visible and near
+    let on = f.cache[cityrender.world.C_OFF_N].to_u64()
+    let ok = on > 0 && on + cityrender.world.NT_SIZE <= f.cache.len()
+    // the table must match the world size (the cache is not zeroed: a world built without the
+    // nature mask, e.g. the portrait renderer, has garbage here)
+    let cs0 = cityrender.world.NT_CHUNK.to_f32()
+    let wcx = (f.cache[cityrender.world.C_W] / cs0).ceil()
+    let wcz = (f.cache[cityrender.world.C_H] / cs0).ceil()
+    let valid = ok && f.cache[on] == wcx && f.cache[on + 1] == wcz && wcx >= 1.0 && wcz >= 1.0 && wcx * wcz <= cityrender.world.NT_MAXCH.to_f32()
+    let ncx: u64 = if valid { wcx.to_u64() } else { 0 }
+    let ncz: u64 = if valid { wcz.to_u64() } else { 0 }
+    let nch = ncx * ncz
+    if !ok || nch == 0 || nch > cityrender.world.NT_MAXCH {
+        // no table: everything
+        for sp in 0..SPECIES {
+            if shadow && !casts(sp) { continue }
+            let id = mesh_id(sp)
+            c.draw(id, id, 0, cityrender.cmd.NONE)
+        }
+        return
+    }
+    let cs = cityrender.world.NT_CHUNK.to_f32()
+    let near_d: f32 = if f.quality == 0 { 18.0 } else if f.quality == 1 { 30.0 } else { 55.0 }
+    // broadleaf trees: full mesh nearer than this, the far LOD beyond (and always in the shadow pass)
+    let tree_d: f32 = if f.quality == 0 { 16.0 } else if f.quality == 1 { 26.0 } else { 40.0 }
+    let vis: Vec<u32> = Vec.filled(nch, 0)
+    let dist: Vec<f32> = Vec.filled(nch, 0.0)
+    for ch in 0..nch {
+        let cx = (ch % ncx).to_f32() * cs + cs * 0.5
+        let cz = (ch / ncx).to_f32() * cs + cs * 0.5
+        let cy = cityrender.world.cache_height(f.cache, cx, cz) + 1.5
+        let ctr = cityrender.v3(cx, cy, cz)
+        let seen = if shadow { cityrender.frame.sphere_visible(f.lvp, ctr, cs * 0.75 + 4.0) } else { f.visible(ctr, cs * 0.75 + 4.0) }
+        if !seen { continue }
+        // distance from the eye to the chunk square (horizontal) and height
+        let dx = cityrender.maxf(0.0, cityrender.absf(f.eye.x - cx) - cs * 0.5)
+        let dz = cityrender.maxf(0.0, cityrender.absf(f.eye.z - cz) - cs * 0.5)
+        let dy = f.eye.y - cy
+        let d = std.f32.sqrt(dx * dx + dz * dz + dy * dy * 0.25)
+        vis[ch] = if d < near_d { 2 } else { 1 }
+        dist[ch] = d
+    }
+    for sp in 0..SPECIES {
+        if shadow && !casts(sp) { continue }
+        let id = mesh_id(sp)
+        let need: u32 = if small(sp) { 2 } else { 1 }
+        let tb = on + 2 + sp.to_u64() * cityrender.world.NT_MAXCH * 2
+        let lod = has_far(sp)
+        // mode 0: full mesh (near chunks), mode 1: far LOD mesh (far chunks, or all in the shadow pass)
+        for mode in 0..2 {
+            if mode == 1 && !lod { continue }
+            let mesh = if mode == 1 { M_FAR0 + sp } else { id }
+            let run_first: u64 = 0
+            let run_n: u64 = 0
+            for ch in 0..nch {
+                let cnt = f.cache[tb + ch * 2 + 1].to_u64()
+                let far = lod && (shadow || dist[ch] >= tree_d)
+                let want = if mode == 1 { far } else { !far }
+                if want && vis[ch] >= need && cnt > 0 {
+                    let first = f.cache[tb + ch * 2].to_u64()
+                    if run_n > 0 && run_first + run_n == first {
+                        run_n += cnt
+                    } else {
+                        if run_n > 0 { c.draw(mesh, id, run_first.to_u32(), run_n.to_u32()) }
+                        run_first = first
+                        run_n = cnt
+                    }
+                }
+            }
+            if run_n > 0 { c.draw(mesh, id, run_first.to_u32(), run_n.to_u32()) }
+        }
+    }
+}
+
+/// GLSL library for the scene programs: nature vertex / surface functions and the terrain surface.
+/// Inserted after COMMON (registry.program_src); everything is guarded by the MODE_* defines.
+pub fn shader_lib(stage: u32) -> str {
+    let out = NAT_COMMON.clone()
+    if stage == 0 {
+        out.push(NAT_VS)
+        out.push(cityrender.fx.animals.ANIMAL_VS)
+    } else {
+        out.push(NAT_FS)
+        out.push(cityrender.terrain.TERRAIN_FS)
+    }
+    out
+}
+
+pub const NAT_COMMON: str = r#"
+#if defined(MODE_NATURE) || defined(MODE_TERRAIN)
+vec3 hx(int c) { return pow(vec3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0, vec3(2.2)); }
+// large-scale tone of the ground, shared by the terrain and the grass tufts so they match
+float groundTone(vec2 q) {
+  float n1 = fbm2(q * 0.8);
+  float streak = vnoise(vec2(q.x * 6.0 + q.y * 2.5, q.y * 1.4 - q.x * 0.5));
+  return (0.9 + 0.2 * n1) * (0.94 + 0.12 * streak);
+}
+// winter snow cover on flat ground (patchy), shared by terrain and ground cover
+float snowCover(vec2 q, float ny) {
+  if (U_SNOW <= 0.001) return 0.0;
+  float pt = fbm2(q * 0.35) * 0.8 + vnoise(q * 2.1) * 0.25 + 0.12;
+  return clamp(U_SNOW * 1.34, 0.0, 1.0) * smoothstep(0.3, 0.46, pt) * smoothstep(0.55, 0.85, ny);
+}
+// season index for the ground (uP is not set for the terrain): crop amount encodes it (frame.crop)
+float groundSeason() { return U_CROPAMT > 0.9 ? 1.0 : U_CROPAMT > 0.6 ? 0.0 : U_CROPAMT > 0.3 ? 2.0 : 3.0; }
+#endif
+"#
+
+pub const NAT_VS: str = r#"
+#if defined(MODE_NATURE)
+vec3 nYaw(vec3 p, float a) { float c = cos(a), s = sin(a); return vec3(p.x * c + p.z * s, p.y, -p.x * s + p.z * c); }
+vec3 pick4(vec3 a, vec3 b, vec3 c, vec3 d, float v) { return v < 0.25 ? a : v < 0.5 ? b : v < 0.75 ? c : d; }
+// seasonal foliage palettes per species (linear colours)
+vec3 folCol(int sp, int si, float v) {
+  if (sp == 0) { // oak
+    if (si == 0) return mix(hx(0x9cc862), hx(0x86b852), v);
+    if (si == 1) return mix(hx(0x5a8a36), hx(0x6a9a42), v);
+    if (si == 2) return pick4(hx(0xc47a2a), hx(0xb88a30), hx(0xd09034), hx(0x8a8a34), v);
+    return hx(0x8a7a5a);
+  }
+  if (sp == 1) { // beech
+    if (si == 0) return mix(hx(0xb2d868), hx(0xa6d060), v);
+    if (si == 1) return mix(hx(0x64963c), hx(0x5a8a38), v);
+    if (si == 2) return pick4(hx(0xc8642a), hx(0xd8822a), hx(0xb8502a), hx(0xe0a030), v);
+    return hx(0x9a6a3a);
+  }
+  if (sp == 2) { // birch
+    if (si == 0) return mix(hx(0xc0e078), hx(0xb4d870), v);
+    if (si == 1) return mix(hx(0x86ae4e), hx(0x98bc58), v);
+    if (si == 2) return mix(hx(0xf0c840), hx(0xe8b030), v);
+    return hx(0xc8a860);
+  }
+  if (sp == 3) { // willow
+    if (si == 0) return hx(0xb8d478);
+    if (si == 1) return mix(hx(0x88a858), hx(0x7a9c4e), v);
+    if (si == 2) return mix(hx(0xc8c060), hx(0xb0a84c), v);
+    return hx(0xa8a070);
+  }
+  if (sp == 4) { // fruit: blossom in spring
+    if (si == 0) return pick4(hx(0xffe6ee), hx(0xffc4d8), hx(0xfff2f4), hx(0xffb8d0), v);
+    if (si == 1) return mix(hx(0x669844), hx(0x5c8e40), v);
+    if (si == 2) return mix(hx(0xb89038), hx(0xc07a34), v);
+    return hx(0x888060);
+  }
+  if (sp == 5) { // spruce
+    if (si == 3) return hx(0x3e6442);
+    return mix(hx(0x3f6e42), hx(0x4a7a48), v) * (si == 0 ? 1.1 : 1.0);
+  }
+  if (sp == 6) { // pine
+    if (si == 3) return hx(0x4e7046);
+    return mix(hx(0x587e46), hx(0x64884c), v);
+  }
+  if (sp == 7 || sp == 19) { // bush, hedge
+    if (si == 0) return mix(hx(0xa0cc68), hx(0x90c060), v);
+    if (si == 1) return mix(hx(0x5e8c3c), hx(0x6c9846), v);
+    if (si == 2) return sp == 19 ? mix(hx(0x8a8a3c), hx(0x6c7c38), v) : pick4(hx(0xc77a35), hx(0xa8913f), hx(0xb05a30), hx(0x8a8a3a), v);
+    return sp == 19 ? hx(0x5a6a3c) : hx(0x8f8064);
+  }
+  if (sp == 14) { // fern
+    if (si == 0) return hx(0x8cc464);
+    if (si == 1) return mix(hx(0x5a9440), hx(0x6aa048), v);
+    if (si == 2) return mix(hx(0xb8883a), hx(0xa87a34), v);
+    return hx(0x8a7a5a);
+  }
+  return hx(0x6a9040);
+}
+// field state palette (index = state code; 0 = by season)
+vec3 cropCol(int c) {
+  if (c == 1) return hx(0x9a9468);
+  if (c == 2) return hx(0x5a4028);
+  if (c == 3) return hx(0xa6d870);
+  if (c == 4) return hx(0x7cb848);
+  if (c == 5) return hx(0xb4c456);
+  if (c == 6) return hx(0xf0cf6a);
+  if (c == 7) return hx(0x4f8a3a);
+  if (c == 8) return hx(0x8a7448);
+  if (c == 9) return hx(0xd8c890);
+  return hx(0x8aaa5a);
+}
+float cropH(int c) {
+  if (c == 1) return 0.25;
+  if (c == 2) return 0.0;
+  if (c == 3) return 0.18;
+  if (c == 4) return 0.45;
+  if (c == 5) return 0.85;
+  if (c == 6) return 1.05;
+  if (c == 7) return 0.9;
+  if (c == 8) return 0.7;
+  if (c == 9) return 0.16;
+  return 0.6;
+}
+void animalVertex(inout vec3 p, inout vec3 n, inout vec3 col, vec2 ax, inout vec4 vi, vec4 iA, vec4 iB, vec4 iC, vec4 iD);
+void natureVertex(inout vec3 p, inout vec3 n, inout vec3 col, inout vec2 ax, inout vec4 vi, vec4 iA, vec4 iB, vec4 iC, vec4 iD) {
+  float code = floor(ax.x + 0.5);
+  if (code > 19.5) { animalVertex(p, n, col, ax, vi, iA, iB, iC, iD); return; }
+  float t = U_TIME;
+  int si = int(uP.x + 0.5);
+  int sp = int(iB.w + 0.5);
+  float var = iB.z;
+  vec3 lp = p;
+  bool strip = code == 11.0;
+  bool card = code == 2.0 || code == 9.0;
+  float sway = card ? clamp(lp.y / 1.7, 0.0, 1.0) : strip ? clamp(lp.y / 0.28, 0.0, 1.0) : ax.y;
+  float dcam = length(U_CAM - iA.xyz);
+  float lod = max(uP.y, 0.3);
+  bool shadow = uP.z > 0.5;
+  bool decid = sp <= 4 || sp == 7;
+  float show = 1.0;
+  vec3 c = col;
+  float sy = iC.x;
+  // ---- seasons
+  if (decid && (code == 1.0 || code == 2.0)) {
+    if (si == 3 || (si == 2 && var > 0.9)) show = 0.0;
+  }
+  if (code == 7.0 && !(si == 2 || (si == 1 && var > 0.45))) show = 0.0;
+  if (sp == 14 && si == 3) show = 0.0;
+  if (sp == 15 && (si == 0 || si == 3)) show = 0.0;
+  if (sp == 12) {
+    if (code == 4.0 && (si == 3 || (si == 2 && var < 0.6))) show = 0.0;
+    if (si == 3) show = 0.0;
+  }
+  // ---- colours
+  if (code == 1.0 || code == 2.0 || code == 9.0) {
+    vec3 fc = folCol(sp, si, var);
+    if (decid && si == 2) {
+      // autumn turns patchy: some of the crown still green
+      float mott = vnoise(lp.xz * 3.0 + vec2(lp.y * 2.5) + var * 17.0) + (var - 0.5) * 0.6;
+      fc = mix(folCol(sp, 1, var), fc, smoothstep(0.3, 0.7, mott));
+    }
+    c = fc * col * (0.9 + 0.2 * var);
+  } else if (code == 0.0) {
+    c = col * (0.85 + 0.3 * var);
+  } else if (code == 7.0) {
+    c = pick4(hx(0xc8302a), hx(0xd84a2a), hx(0xe0c040), hx(0xa82838), fract(var * 7.3)) * col;
+  } else if (code == 4.0) {
+    vec3 bloom = pick4(hx(0xf5d04a), hx(0xffffff), hx(0xd8434f), hx(0xb88ae0), fract(var * 3.7));
+    c = mix(col, bloom, 0.45);
+  } else if (code == 8.0) {
+    vec3 tint = si == 2 ? vec3(1.45, 1.1, 0.55) : si == 3 ? vec3(1.5, 1.25, 0.8) : si == 0 ? vec3(1.1, 1.2, 0.9) : vec3(1.0);
+    c = col * tint;
+  }
+  // grass tufts: colour of the ground below, lighter tips; shorter in winter, gone under snow, fade far
+  if (code == 5.0 && (sp == 11 || sp == 12)) {
+    vec3 base = sp == 11 ? iD.rgb : hx(0x5a8a3a);
+    float tone = groundTone(iA.xz);
+    vec3 g = base * tone;
+    float veg = clamp((g.g - g.r) * 8.0, 0.0, 1.0);
+    g = mix(g, g * U_TINT, veg);
+    c = g * col * mix(0.8, 1.3, ax.y);
+    if (si == 3) c = mix(c, vec3(dot(c, vec3(0.33))) * vec3(1.15, 1.0, 0.75), 0.6);
+    float hgt = si == 3 ? 0.55 : si == 0 ? 0.8 : 1.0;
+    hgt *= 1.0 - snowCover(iA.xz, 1.0);
+    float fade = 1.0 - smoothstep(26.0 * lod, 40.0 * lod, dcam);
+    sy *= hgt * fade;
+    if (sy < 0.03) show = 0.0;
+  }
+  // field crops: height + colour by state (0 = by season); nothing grows in winter (no wheat on snow)
+  int cropState = 0;
+  if (code == 3.0 || strip || (code == 4.0 && sp == 18)) {
+    int st = int(iC.w + 0.5);
+    if (st == 0) st = si == 0 ? 4 : si == 1 ? 6 : si == 2 ? 9 : 2;
+    if (sp == 17 && st == 6) st = 7;
+    if (sp == 18) st = 10;
+    cropState = st;
+    if (si == 3) show = 0.0;
+    vec3 cc = cropCol(st);
+    if (sp == 17) cc = st == 9 || st == 8 ? cc : mix(cc, hx(0x4f8a3a), 0.6);
+    if (sp == 18) cc = si == 2 ? hx(0x9a9468) : hx(0x8aaa5a);
+    if (code == 4.0) cc = vec3(1.0);
+    c = cc * col * (0.92 + 0.16 * var);
+    float hh = sp == 18 ? (si == 2 ? 0.7 : 1.0) : cropH(st);
+    sy *= hh;
+    if (hh < 0.02) show = 0.0;
+  }
+  // ---- LOD: cards shrink into the crown core in the distance, then vanish; lumps grow a little
+  float cy = iC.w;
+  float far = smoothstep(42.0 * lod, 62.0 * lod, dcam);
+  if (shadow) far = max(far, smoothstep(30.0, 40.0, dcam));
+  if (card) {
+    if (far > 0.98) show = 0.0;
+    lp = vec3(0.0, cy, 0.0) + (lp - vec3(0.0, cy, 0.0)) * (1.0 - far * 0.3);
+  } else if (code == 1.0) {
+    lp = vec3(0.0, cy, 0.0) + (lp - vec3(0.0, cy, 0.0)) * (1.0 + far * 0.12);
+  }
+  // ---- transform
+  vec3 q = lp * vec3(iB.x, iB.x * sy, iB.x) * show;
+  q = nYaw(q, iA.w);
+  n = nYaw(n, iA.w);
+  // wind: slow sway of the whole plant, gusts rolling over the land, leaf flutter on cards
+  vec2 wdir = normalize(vec2(1.0, 0.45));
+  float gust = 0.5 + 0.5 * sin(dot(iA.xz, wdir) * 0.35 - t * 0.9) * (0.6 + 0.4 * vnoise(iA.xz * 0.05 + t * 0.05));
+  float sw = sway * iB.x;
+  float amp = (0.025 + 0.025 * gust + 0.03 * U_WIND) * sw;
+  vec2 wind = (vec2(sin(t * 1.3 + iB.y + iA.x * 0.31), cos(t * 1.07 + iB.y * 1.3 + iA.z * 0.27)) * 0.6 + wdir * gust) * amp;
+  if (code == 3.0 || code == 5.0 || code == 8.0 || strip) {
+    // ground cover / crops: rolling waves across fields and meadows
+    vec3 wp = q + iA.xyz;
+    float wave = 0.5 + 0.5 * sin(dot(wp.xz, wdir) * 1.4 - t * 2.1 + vnoise(wp.xz * 0.4) * 2.0);
+    float bend = sway * sway * (0.03 + 0.05 * wave + 0.04 * U_WIND) * (code == 3.0 || strip ? 1.4 : 1.0) * iB.x * sy;
+    q.xz += wdir * bend;
+    q.y -= bend * 0.25;
+    if (code == 3.0 || strip) c *= 1.0 + 0.14 * wave * sway;
+    wind *= 0.3;
+  }
+  if (card) {
+    float fl = sin(t * 7.0 + dot(lp, vec3(17.0, 13.0, 11.0)) + iB.y) * 0.012 * (0.4 + gust);
+    q += n * fl * iB.x;
+  }
+  q.xz += wind;
+  q.y += q.x * iC.y + q.z * iC.z;
+  p = q + iA.xyz;
+  col = c;
+  vi = vec4(lp, float(sp) + var * 0.9);
+  if (strip) vi.x = float(cropState);
+}
+#endif
+"#
+
+pub const NAT_FS: str = r#"
+#if defined(MODE_NATURE)
+// procedural leaves on a card: a 4x4 grid of jittered, randomly turned pointed leaves inside a round
+// silhouette. x > 0 inside, y = per-leaf shade
+vec2 leafMask(vec2 uv) {
+  vec2 g = uv * 4.0;
+  vec2 cell = floor(g);
+  float best = -1.0, sh = 1.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      vec2 cc = cell + vec2(float(dx), float(dy));
+      float h = hash12(cc + 17.0);
+      vec2 ctr = cc + 0.5 + (vec2(hash12(cc + 3.1), hash12(cc + 7.7)) - 0.5) * 0.6;
+      float a = h * 6.2831;
+      vec2 dir = vec2(cos(a), sin(a));
+      vec2 d = g - ctr;
+      float al = dot(d, dir) / 0.68;
+      float ac = dot(d, vec2(-dir.y, dir.x)) / 0.68;
+      float m = (1.0 - al * al) * 0.42 - abs(ac);
+      if (m > best) { best = m; sh = (0.72 + 0.36 * h) * (0.9 + 0.1 * smoothstep(0.0, 0.06, abs(ac))) * (0.92 + 0.12 * al); }
+    }
+  }
+  vec2 q = uv * 2.0 - 1.0;
+  best = min(best, (0.98 - length(q)) * 2.0);
+  return vec2(best, sh);
+}
+// needle branch / fern frond: tapering outline with oblique needles. u across, v from stem to tip
+vec2 needleMask(vec2 uv) {
+  float x = abs(uv.x - 0.5) * 2.0;
+  float outline = (1.0 - uv.y * 0.75) - x;
+  float needles = fract(uv.y * 24.0 - x * 2.6);
+  float rib = 0.08 - x;
+  float m = min(outline, max(rib, 0.62 - needles - 0.0));
+  return vec2(m, 0.8 + 0.25 * needles * (1.0 - x));
+}
+// grain strip: dense stalks with ears, u along the row, v up
+vec2 grainMask(vec2 uv, float st) {
+  bool ears = st > 4.5 && st < 8.5;
+  float s = uv.x * 34.0;
+  float id = floor(s);
+  float h = hash12(vec2(id, 3.7));
+  float top = 0.7 + 0.3 * h;
+  float x = fract(s) - 0.5 - (h - 0.5) * 0.35 - uv.y * (h - 0.5) * 0.5;
+  float stalk = 0.1 - abs(x);
+  float ey = (uv.y - (top - 0.13)) / 0.13;
+  float ear = ears ? 0.3 * (1.0 - ey * ey) - abs(x) : -1.0;
+  float m = uv.y > top ? -1.0 : max(stalk, ear);
+  return vec2(m, ear > stalk ? 1.2 : 0.8);
+}
+void natureClip(vec2 ax) {
+  float code = floor(ax.x + 0.5);
+  if (code == 2.0) { if (leafMask(vec2((ax.x - 2.0) / 0.45, ax.y)).x < 0.0) discard; }
+  else if (code == 9.0) { if (needleMask(vec2((ax.x - 9.0) / 0.45, ax.y)).x < 0.0) discard; }
+}
+void natureSurface(inout vec3 alb, inout vec3 n, inout float trans, inout float ao, inout vec3 emit, vec3 w, vec2 ax, vec4 vi, vec3 V) {
+  float code = floor(ax.x + 0.5);
+  vec3 lp = vi.xyz;
+  float sp = floor(vi.w);
+  vec3 snowC = vec3(0.86, 0.9, 0.97);
+  if (code > 19.5) {
+    // animals: soft fur variation + rim
+    alb *= 0.9 + 0.14 * vnoise(lp.xy * 60.0 + lp.z * 30.0);
+    float rim = pow(1.0 - clamp(dot(n, V), 0.0, 1.0), 2.5);
+    emit += alb * rim * 0.25 * (1.0 - U_NIGHT);
+    ao = 0.95;
+    return;
+  }
+  // thin double-sided parts keep their modelled normal on both faces (no dark backs)
+  bool thin = code == 2.0 || code == 9.0 || code == 3.0 || code == 5.0 || code == 8.0 || code == 11.0;
+  if (thin && !gl_FrontFacing) n = -n;
+  if (code == 3.0 || code == 5.0 || code == 8.0 || code == 11.0) n = normalize(vec3(n.x, abs(n.y), n.z) + vec3(0.0, 0.8, 0.0));
+  if (code == 11.0) {
+    vec2 gm = grainMask(vec2((ax.x - 11.0) / 0.45, ax.y), vi.x);
+    if (gm.x < 0.0) discard;
+    alb *= gm.y;
+    trans = 0.4;
+    ao = 0.6 + 0.4 * ax.y;
+    return;
+  }
+  if (code == 2.0 || code == 9.0) {
+    vec2 uv = vec2((ax.x - code) / 0.45, ax.y);
+    vec2 lm = code == 2.0 ? leafMask(uv) : needleMask(uv);
+    if (lm.x < 0.0) discard;
+    alb *= lm.y * 0.82;
+    trans = 0.5;
+    float snow = U_SNOW * smoothstep(0.35, 0.8, n.y);
+    alb = mix(alb, snowC, snow * 0.85);
+    ao = 0.8;
+  } else if (code == 1.0) {
+    // dense leaf clumps: speckled light / dark leaves and a jittered normal
+    float c1 = vnoise(lp.xz * 11.0 + lp.y * 7.0);
+    float c2 = vnoise(lp.xy * 15.0 - lp.z * 5.0 + 3.0);
+    float cl = smoothstep(0.2, 0.8, c1 * 0.6 + c2 * 0.4);
+    alb *= 0.78 + 0.45 * cl;
+    vec3 j = vec3(vnoise(lp.xy * 9.0), vnoise(lp.yz * 9.0 + 3.0), vnoise(lp.zx * 9.0 + 7.0)) - 0.5;
+    n = normalize(n + j * 0.9);
+    trans = 0.45;
+    float snow = U_SNOW * smoothstep(0.4, 0.85, n.y) * (sp == 5.0 || sp == 6.0 ? 1.0 : 0.6);
+    alb = mix(alb, snowC, snow * 0.85);
+    ao = 0.78;
+  } else if (code == 0.0) {
+    // bark: vertical furrows; birch: white with dark dashes; snow on top of branches
+    float ang = atan(lp.z, lp.x);
+    float fur = vnoise(vec2(ang * 3.0 + lp.y * 2.0, lp.y * 26.0));
+    alb *= 0.78 + 0.34 * fur;
+    if (sp == 2.0 && lp.y > 0.08) {
+      float dash = step(0.72, vnoise(vec2(ang * 2.5, lp.y * 22.0))) * step(lp.y, 1.1);
+      alb = mix(alb, vec3(0.04, 0.035, 0.03), dash * 0.85);
+    }
+    float snow = U_SNOW * smoothstep(0.5, 0.9, n.y);
+    alb = mix(alb, snowC, snow);
+  } else if (code == 6.0) {
+    float sp1 = vnoise(lp.xz * 30.0 + lp.y * 20.0);
+    float lich = step(0.82, vnoise(lp.xz * 14.0 + 4.0));
+    alb *= 0.82 + 0.3 * sp1;
+    alb = mix(alb, vec3(0.42, 0.42, 0.2), lich * 0.35);
+    float snow = U_SNOW * smoothstep(0.45, 0.85, n.y);
+    alb = mix(alb, snowC, snow);
+    vec3 j = vec3(vnoise(lp.xy * 22.0), 0.5, vnoise(lp.zy * 22.0)) - 0.5;
+    n = normalize(n + j * 0.6);
+  } else if (code == 3.0 || code == 5.0 || code == 8.0) {
+    trans = 0.4;
+    ao = 0.65 + 0.35 * ax.y;
+  } else if (code == 4.0) {
+    trans = 0.3;
+    emit += alb * 0.04;
+  }
+}
+#endif
+"#

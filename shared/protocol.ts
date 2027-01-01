@@ -205,6 +205,10 @@ export interface WorldTime {
   fast?: number;
 }
 
+/** [Romance] one living pair with name and age of both */
+export type RomancePair = [{ id: string; name: string; age: number }, { id: string; name: string; age: number }];
+export interface RomancePairs { married: RomancePair[]; dating: RomancePair[]; affairs: RomancePair[] }
+
 export interface Stats {
   population: number;
   avgMood: number;        // -1..1
@@ -215,6 +219,8 @@ export interface Stats {
   diversity: number;
   births: number;
   deaths: number;
+  /** [Romance] living couples: marriages, dating pairs, affairs (server/naehe.ts) */
+  romance?: { married: number; dating: number; affairs: number; pairs?: RomancePairs };
   knowledge: number;      // count of true natural laws some living villager is convinced of
   /** distinct ideas currently only suspected (0.2 < conf, nobody convinced yet) */
   hypotheses?: number;
@@ -435,6 +441,7 @@ export interface VillageView {
   burning?: string[];      // building ids on fire right now
   charred?: string[];      // burned-down houses awaiting rebuild
   wolves?: { x: number; y: number }[];
+  comet?: boolean;         // [Komet] a comet stands in the night sky
 }
 
 export interface ChronicleEntry {
@@ -443,7 +450,10 @@ export interface ChronicleEntry {
   text: string;           // German
   agentIds: string[];
   kind: "birth" | "death" | "event" | "discovery" | "conflict" | "festival" | "arrival" | "misc"
-    | "wesen"; // [Wesen] the higher being: sensing, altar, miracles, oracle words
+    | "wesen" // [Wesen] the higher being: sensing, altar, miracles, oracle words
+    | "love"; // [Romance] courtship, break-ups, secret affairs and the gossip about them (server/naehe.ts)
+  /** [Romance] big village news (a divorce): everybody knows it */
+  big?: boolean;
 }
 
 export interface AgentDetail {
@@ -451,6 +461,8 @@ export interface AgentDetail {
   age: number;
   memories: string[];     // most recent first, German, short
   relationships: { id: string; name: string; affinity: number /* -1..1 */; label: string }[];
+  /** [Romance] the romance in one line: courting / secret affair / on the way to a date / plan */
+  romance?: string;
   beliefs: { topic: string; value: number /* -1..1 */ }[];
   /** knowledge as a process: hypotheses this agent holds */
   ideas?: IdeaView[];
@@ -522,7 +534,7 @@ export type ServerMsg =
   | { type: "houseLook"; id: string; look: HouseLook }
   // [Transport] a cart sets off (client animates it along the path); a soft heart above a house (server/naehe.ts)
   | { type: "cart"; cart: CartTrip }
-  | { type: "heart"; building: string }
+  | { type: "heart"; building: string; /** [Romance] an affair: violet heart */ secret?: boolean }
   // [Monatsbericht] a monthly report was written or updated (server/monatsbericht.ts); the client fetches GET /reports/<id>
   | { type: "bericht"; id: string; title: string }
   // [Wohnen] one building changed (stufe, capacity, construction progress) or was added: the client replaces/rebuilds only it
@@ -590,7 +602,7 @@ export interface ZeitungIssue {
   ai?: boolean;
 }
 
-export type GodEvent = "harvest_fail" | "stranger" | "storm" | "festival" | "plague" | "new_priest" | "found_purse"
+export type GodEvent = "harvest_fail" | "stranger" | "storm" | "festival" | "plague" | "new_priest" | "found_purse" | "comet"
   // drama (server/drama.ts)
   | "fire" | "wolves" | "flood" | "traders" | "tax_collector" | "preacher" | "inheritance" | "missing_child" | "theft" | "council"
   // [Figuren] send a special figure now (server/figures.ts)

@@ -8,6 +8,9 @@ import { createPerson } from "./people.ts";
 let R: THREE.WebGLRenderer | null = null;
 /** main3d registers the scene renderer once */
 export function setPortraitRenderer(r: THREE.WebGLRenderer) { R = r; }
+/** [Blood] alternative portrait source (client/blood/portrait.ts); takes precedence when set */
+let provider: ((info: AgentInfo, season: Season, year: number) => string | null) | null = null;
+export function setPortraitProvider(p: typeof provider) { provider = p; }
 
 const SIZE = 128;
 const cache = new Map<string, string>();
@@ -33,6 +36,7 @@ const toSrgb = (v: number) => {
 
 /** data-URL portrait of this villager (cached per look / age decade / season), or null */
 export function portrait(info: AgentInfo, season: Season, year: number): string | null {
+  if (provider) return provider(info, season, year);
   if (!R || failed) return null;
   const key = `${info.id}|${JSON.stringify(info.look)}|${info.job}|${Math.floor((year - info.birthYear) / 8)}|${season}`;
   const hit = cache.get(key);

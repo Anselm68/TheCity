@@ -4,10 +4,10 @@
 import {
   DAYS_PER_YEAR, MINUTES_PER_DAY, REAL_SECONDS_PER_VILLAGE_MINUTE,
   type Activity, type AgentDetail, type AgentInfo, type AgentState, type Building, type BuildingKind,
-  type ChronicleEntry, type Emotion, type GodEvent, type Job, type Needs, type Season, type ServerMsg,
+  type ChronicleEntry, type Emotion, type GodEvent, type Job, type Needs, type RomancePair, type Season, type ServerMsg,
   type Stats, type Temperament, type WorldMap, type WorldTime,
 } from "../shared/protocol.ts";
-import { Rng, clamp, r2, r3 } from "./rng.ts";
+import { Rng, clamp, r2, r3, REAKTION } from "./rng.ts";
 import { astar } from "./astar.ts";
 import { generateWorld, PLAZA, SURNAMES } from "./world.ts";
 import { conscienceCurve, DIALOGUE_WAIT_MS, type AIBrain, type Script } from "./ai/brain.ts";
@@ -23,12 +23,15 @@ import { Figures, type FiguresSave } from "./figures.ts"; // [Figuren] special f
 import { Houses, type HousesSave } from "./houses.ts"; // [Häuser] individual houses, renovations by the inhabitants
 import { Seelen, type SeelenSave } from "./seelen.ts"; // [Engel/Dämon] Raffael & Bartimäus, Seelenwaage
 import { Transport } from "./transport.ts"; // [Transport] work sites as buildings, carts
-import { Naehe } from "./naehe.ts"; // [Transport] quiet moments of married couples (hearts)
+import { Naehe, type NaeheSave } from "./naehe.ts"; // [Transport] [Romance] couples, courtship, affairs, hearts and the gossip about them
 import { Wohnen, type WohnenSave } from "./wohnen.ts"; // [Wohnen] housing tiers, households, construction sites, population
 import { Freizeit, type FreizeitAgent } from "./freizeit.ts"; // [Freizeit] Langeweile + leisure activities
 import { Wesen, type WesenSave } from "./wesen.ts"; // [Wesen] the higher being, its altar, wishes, miracles, oracle
 import { Gilden, type GildenSave } from "./gilden.ts"; // [Gilden] guilds + Kollegium im Nebel
 import { Entwicklung, type EntwSave } from "./entwicklung.ts"; // [Entwicklung] Wissensbaum, Großprojekte, Lehrlinge, Fremde, Stadtrecht
+import { Orphans } from "./orphans.ts"; // [Orphans] children without an adult
+import { IMP, insertMemory, loadMemories, nightlyExpiry, type Memory } from "./memory.ts"; // [Memory] importance, insert rule, nightly expiry
+import { SEED_BY_ID, seedNote, type Heat, type SeedId } from "./romance-seeds.ts"; // [Romance] talk seeds
 import { Geld, type GeldSave } from "./geld.ts"; // [Geld] Unterhalt, Lehnsherr, Feste & Stiftungen, Verbrauchsgüter
 import { EMO_DE, FEMALE, JOB_DE, MALE, STRANGER_SURNAMES, SEASON_DE, speak, toneOf, type Topic } from "./speech.ts";
 
@@ -74,9 +77,12 @@ export interface Agent {
   beliefs: Record<string, number>;
   /** identity core: beliefs drift back towards it; only drastic experiences move it */
   core: Record<string, number>;
-  memories: string[];
+  /** [Memory] newest first, at most 30 (server/memory.ts) */
+  memories: Memory[];
   rel: Record<string, number>;
   spouse?: string;
+  /** [Romance] after a divorce: the former spouse and the absolute day (never the same pair again; remarriage is likelier for a year) */
+  exSpouse?: string; divorcedAt?: number;
   knows: number[];             // chronicle entry ids (news)
   /** hypotheses / knowledge: hypothesis id → idea (see knowledge.ts) */
   ideas: Record<string, Idea>;
@@ -103,6 +109,8 @@ export interface Agent {
 interface Conv {
   id: number; a: string; b: string; turn: 0 | 1; nextAt: number; nextReal: number;
   lines: number; topic: Topic; news?: number;
+  /** [Romance] talk seed of a romance talk and its heat */
+  seed?: SeedId; heat?: Heat;
   /** mutual affinity when the conversation started (for friendship / falling-out stories) */
   aff0?: number;
   /** LLM-written dialogue (if any) and its playback position */
@@ -116,6 +124,7 @@ interface Conv {
 
 const BELIEF_DE: Record<string, string> = {
   Glaube: "den Glauben", Teilen: "das Teilen", Fremde: "die Fremden", Neues: "Neuerungen", Obrigkeit: "die Obrigkeit",
+  Sitte: "Sitte und Anstand", // [Romance]
 };
 /** max. everyday stories per village day (big events are not limited) */
 const STORIES_PER_DAY = 6;
@@ -132,7 +141,7 @@ const LAWS: Law[] = [
   { id: "quellwasser", text: "Wasser aus der Bergquelle macht Kinder kräftiger.", short: "Bergquellwasser stärkt Kinder", effect: "health" },
 ];
 
-const BELIEFS = ["Glaube", "Teilen", "Fremde", "Neues", "Obrigkeit"] as const;
+const BELIEFS = ["Glaube", "Teilen", "Fremde", "Neues", "Obrigkeit", "Sitte"] as const; // [Romance] Sitte: free in love ↔ strict about morals
 type Belief = (typeof BELIEFS)[number];
 
 const NEG: Emotion[] = ["sadness", "anger", "fear", "grief", "shame"];
@@ -172,6 +181,7 @@ export interface SaveState {
   gilden?: GildenSave; // [Gilden]
   entw?: EntwSave; // [Entwicklung]
   geld?: GeldSave; // [Geld]
+  naehe?: NaeheSave; // [Romance]
   stormUntil: number; festivalUntil: number; plagueUntil: number;
   funerals: { at: number; deadId: string }[];
   nextAgentId: number;
@@ -223,6 +233,7 @@ export class Sim {
   gilden = new Gilden(this); // [Gilden] guilds and the Kollegium im Nebel (server/gilden.ts)
   entw = new Entwicklung(this); // [Entwicklung] server/entwicklung.ts
   geld = new Geld(this); // [Geld] server/geld.ts
+  orphans = new Orphans(this); // [Orphans] children without an adult: back to a parent, or a guardian by council vote
   nextConv = 1;
   lastDay = -1;
   // derived map data
@@ -341,6 +352,7 @@ export class Sim {
       Fremde: c(t.curiosity * 1.0 - t.anxiety * 1.0 + n()),
       Neues: c(t.curiosity * 1.2 - t.stubbornness * 0.8 - 0.1 + n()),
       Obrigkeit: c(t.stubbornness * 0.4 + t.anxiety * 0.6 - t.curiosity * 0.5 - 0.1 + n()),
+      Sitte: c(t.stubbornness * 0.5 + t.anxiety * 0.4 + conscience * 0.4 - t.curiosity * 0.6 - 0.35 + n()), // [Romance] strict about morals ↔ free in love
     };
   }
 
@@ -531,6 +543,30 @@ export class Sim {
       this.setEmotion(m, "love", 0.9); this.setEmotion(f, "love", 0.9);
       this.life.onMarry(m, f); // [Leben] wedding feast, dowry
       this.houses.onMarry(m, f); // [Häuser] Hochzeitskranz
+      this.takeName(m, f); // [Romance] the bride takes the husband's surname
+    }
+    this.naehe.onMarry(m, f); // [Romance] courtships end, jilted sweethearts
+  }
+
+  /** [Romance] the bride takes the husband's surname; skipped for special figures, equal surnames and name collisions */
+  private takeName(m: Agent, f: Agent) {
+    const sur = this.surnameOf(m);
+    if (!sur || this.surnameOf(f) === sur || this.figures.kindOf(m) || this.figures.kindOf(f)) return;
+    const name = `${this.first(f)} ${sur}`;
+    if (this.living().some((x) => x !== f && x.info.name === name)) return;
+    f.info.name = name;
+    this.outbox.push({ type: "agentAdded", agent: f.info });
+    this.remember(f, `Ich trage jetzt den Namen ${sur}.`, IMP.important);
+  }
+  surnameOf(a: Agent) { return a.info.name.split(" ").slice(1).join(" "); }
+
+  /** [Romance] end a marriage: no spouse any more, the bond collapses, both remember it for the remarriage roll */
+  divorce(a: Agent, b: Agent) {
+    const d = this.dayAbs();
+    for (const [x, y] of [[a, b], [b, a]] as const) {
+      if (x.spouse === y.info.id) x.spouse = undefined;
+      x.exSpouse = y.info.id; x.divorcedAt = d;
+      this.setRel(x, y, Math.min(x.rel[y.info.id] ?? 0, -0.2));
     }
   }
 
@@ -610,24 +646,25 @@ export class Sim {
 
   /** effects of an LLM dialogue's outcome (tagged by the LLM, strength from JEV "persuade") */
   dialogueOutcome(a: Agent, b: Agent, s: Script) {
-    const bk = ({ faith: "Glaube", food: "Teilen", stranger: "Fremde", discovery: "Neues", work: "Obrigkeit" } as Partial<Record<Topic, string>>)[s.topic];
-    const about = bk ? BELIEF_DE[bk] : s.topic === "grief" ? "einen Verlust" : "dies und das";
+    const bk = ({ faith: "Glaube", food: "Teilen", stranger: "Fremde", discovery: "Neues", work: "Obrigkeit", customs: "Sitte" } as Partial<Record<Topic, string>>)[s.topic];
+    const romantic = s.topic === "love" || s.topic === "courtship" || s.topic === "jealousy" || s.topic === "romance"; // [Romance]
+    const about = bk ? BELIEF_DE[bk] : s.topic === "grief" ? "einen Verlust" : romantic ? (s.topic === "jealousy" ? "Eifersucht" : "die Liebe") : "dies und das";
     const k = s.persuade ?? 0.4;
     if (s.outcome === "einigung") {
-      this.setRel(a, b, (a.rel[b.info.id] ?? 0) + 0.05); this.setRel(b, a, (b.rel[a.info.id] ?? 0) + 0.05);
+      this.setRel(a, b, (a.rel[b.info.id] ?? 0) + 0.05); this.setRel(b, a, (b.rel[a.info.id] ?? 0) + 0.05); // [Reaktion] positive effects unscaled
       if (bk) { // B moves towards A, damped by stubbornness (JEV: openness)
-        const d = (a.beliefs[bk]! - b.beliefs[bk]!) * 0.08 * k * (1 - b.info.temperament.stubbornness * 0.5);
+        const d = (a.beliefs[bk]! - b.beliefs[bk]!) * 0.08 * REAKTION * k * (1 - b.info.temperament.stubbornness * 0.5);
         b.beliefs[bk] = clamp(b.beliefs[bk]! + d, -1, 1);
         this.drama.onAmity(a, b); // drama: grudges melt
         this.story(`einig:${this.pair(a, b)}:${bk}`, 15, "misc", `${a.info.name} und ${b.info.name} sind sich ${this.placeOf(a)} über ${about} einig geworden.`, [a.info.id, b.info.id]);
       }
     } else if (s.outcome === "streit") {
-      this.setRel(a, b, (a.rel[b.info.id] ?? 0) - 0.08); this.setRel(b, a, (b.rel[a.info.id] ?? 0) - 0.08);
+      this.setRel(a, b, (a.rel[b.info.id] ?? 0) - 0.08 * REAKTION); this.setRel(b, a, (b.rel[a.info.id] ?? 0) - 0.08 * REAKTION);
       if (bk) { // arguments polarise a little
-        const d = Math.sign(b.beliefs[bk]! - a.beliefs[bk]!) * 0.02;
+        const d = Math.sign(b.beliefs[bk]! - a.beliefs[bk]!) * 0.02 * REAKTION;
         b.beliefs[bk] = clamp(b.beliefs[bk]! + d, -1, 1);
       }
-      this.setEmotion(a, "anger", 0.4); this.setEmotion(b, "anger", 0.4);
+      this.setEmotion(a, "anger", 0.4 * REAKTION); this.setEmotion(b, "anger", 0.4 * REAKTION);
       this.drama.onDispute(a, b, 1, bk ? ` über ${BELIEF_DE[bk]}` : undefined); // drama: grudge / feud
       this.story(`disput:${this.pair(a, b)}:${bk ?? s.topic}`, 12, "conflict", `${a.info.name} und ${b.info.name} geraten ${this.placeOf(a)} über ${about} in Streit.`, [a.info.id, b.info.id]);
     } else if (s.outcome === "trost") {
@@ -639,8 +676,9 @@ export class Sim {
     }
     const first = s.lines.find((l) => l.who === "a")?.text;
     const label = ({ einigung: "wir waren uns einig", streit: "es gab Streit", trost: "ein tröstendes Gespräch", neutral: "ein Gespräch" } as const)[s.outcome];
-    this.remember(a, `Mit ${b.info.name} über ${about} geredet – ${label}${first ? `. Ich sagte: „${first}“` : ""}`);
-    this.remember(b, `Mit ${a.info.name} über ${about} geredet – ${label}.`);
+    const talkImp = romantic && s.outcome !== "neutral" ? IMP.love : romantic ? IMP.medium : s.outcome === "streit" || s.outcome === "trost" ? IMP.medium : IMP.minor; // [Memory]
+    this.remember(a, `Mit ${b.info.name} über ${about} geredet – ${label}${first ? `. Ich sagte: „${first}“` : ""}`, talkImp);
+    this.remember(b, `Mit ${a.info.name} über ${about} geredet – ${label}.`, talkImp);
   }
   /** short German place phrase for where an agent is ("auf dem Markt", "im Gasthaus Zum Krug", …) */
   placeOf(a: Agent): string {
@@ -706,12 +744,14 @@ export class Sim {
   }
 
   // ------------------------------------------------------------ chronicle / memory
-  addChron(kind: ChronicleEntry["kind"], text: string, agentIds: string[], witnessRadius = 6) {
+  /** `only` [Romance]: just these agents learn of it (secrets, rumours); otherwise the involved, their households and nearby witnesses */
+  addChron(kind: ChronicleEntry["kind"], text: string, agentIds: string[], witnessRadius = 6, only?: string[]) {
     const t = this.time();
-    const e = { id: this.nextChron++, year: t.year, day: t.day, text, agentIds, kind };
+    const e: ChronicleEntry & { id: number } = { id: this.nextChron++, year: t.year, day: t.day, text, agentIds, kind };
     this.chronicle.push(e);
     if (this.chronicle.length > 600) this.chronicle.shift();
     this.outbox.push({ type: "chronicle", entry: { year: e.year, day: e.day, text, agentIds, kind } });
+    if (only) { for (const id of only) { const a = this.agents.get(id); if (a?.alive) this.learn(a, e.id); } return e; }
     // who knows about it? the involved, their households, and nearby witnesses
     const involved = agentIds.map((id) => this.agents.get(id)).filter(Boolean) as Agent[];
     for (const a of this.living()) {
@@ -728,11 +768,13 @@ export class Sim {
     if (a.knows.length > 40) a.knows.shift();
     return true;
   }
-  remember(a: Agent, text: string) {
+  /** [Memory] write a memory: `importance` 0–100 (IMP in memory.ts), a strong feeling at the time adds up to 10, a little jitter keeps scores apart */
+  remember(a: Agent, text: string, importance: number = IMP.medium) {
     const t = this.time();
-    if (a.memories[0]?.endsWith(text)) return; // no repetition
-    a.memories.unshift(`J${t.year} T${t.day}: ${text}`);
-    if (a.memories.length > 30) a.memories.pop();
+    if (a.memories[0]?.text.endsWith(text)) return; // no repetition
+    const feeling = a.emotion !== "calm" ? 10 * a.intensity : 0;
+    const imp = Math.max(0, Math.min(100, importance + feeling)) + this.rng.next() * 0.9;
+    insertMemory(a.memories, { text: `J${t.year} T${t.day}: ${text}`, importance: Math.min(100, imp), createdAt: this.T }, this.T);
   }
 
   setEmotion(a: Agent, e: Emotion, intensity: number) {
@@ -859,6 +901,7 @@ export class Sim {
     if (this.smithy.preDecide(a)) return; // [Schmiede] night watch at the burning Kohlenmeiler
     if (this.seelen.preDecide(a)) return; // [Engel/Dämon] the peddler avoids the Sunday service
     if (this.gilden.preDecide(a)) return; // [Gilden] cellar meeting, Kollegium session, Zunftabend
+    if (this.naehe.preDecide(a)) return; // [Romance] off to a date with the sweetheart / secret lover
 
     // sleep
     const night = h >= sleepAt || h < wake;
@@ -1099,7 +1142,7 @@ export class Sim {
   holdConv(id: number, realMs: number) {
     const c = this.convs.get(id);
     if (!c) return;
-    const until = this.T + clamp((realMs / 1000) * Math.max(1, this.speed) / REAL_SECONDS_PER_VILLAGE_MINUTE, 2, 95); // [Dorfdialog] cap was 60
+    const until = this.T + clamp((realMs / 1000) * Math.max(1, this.speed) / REAL_SECONDS_PER_VILLAGE_MINUTE, 2, 300); // [Dorfdialog] cap was 60; [Sparen] 200 at high speed (≈ 9 s real at 25×)
     for (const pid of [c.a, c.b]) {
       const p = this.agents.get(pid);
       if (p?.task?.kind === "talk" && p.convId === id) p.task.until = Math.max(p.task.until ?? 0, until);
@@ -1298,6 +1341,8 @@ export class Sim {
         const working = (a.phase === "do" && a.task!.activity === "working") || (b.phase === "do" && b.task!.activity === "working");
         let p = 0.12 * ((ta.sociability + tb.sociability) / 2 + 0.2) * (0.5 + (a.needs.social + b.needs.social) / 2) * (1 + aff) * festival;
         if (working) p *= 0.3;
+        if (this.naehe.partnered(a, b)) p *= 2.5; // [Romance] partners talk more
+        else p *= this.naehe.encounterBoost(a, b); // [Romance] so do two people who could fall in love
         if (aff < -0.4) p *= 0.3; // enemies avoid each other
         if (this.rng.chance(Math.min(0.9, p * dtMin))) { this.startConv(a, b); break; }
       }
@@ -1328,7 +1373,9 @@ export class Sim {
       const plan = this.pickTopic(a, b, { ...conv, lines: 1 });
       const entry = plan.news !== undefined ? this.chronicle.find((e) => e.id === plan.news) : undefined;
       if (plan.idea) conv.idea = plan.idea;
-      this.ai.dialogue(conv, plan.topic, entry ? { id: entry.id, text: entry.text } : undefined, plan.third, plan.idea ? this.know.describeForDialogue(a, plan.idea) : undefined);
+      conv.seed = plan.seed; conv.heat = plan.heat; // [Romance]
+      const seed = plan.seed !== undefined ? SEED_BY_ID.get(plan.seed) : undefined;
+      this.ai.dialogue(conv, plan.topic, entry ? { id: entry.id, text: entry.text } : undefined, plan.third, plan.idea ? this.know.describeForDialogue(a, plan.idea) : undefined, seed ? seedNote(seed) : undefined);
     }
   }
 
@@ -1345,6 +1392,8 @@ export class Sim {
       else if (aff <= -0.3 && c.aff0 > -0.3 && (this.drama.onDispute(ca, cb, 0.7), true)) // drama: grudge
         this.story(`zwist:${this.pair(ca, cb)}`, 15, "conflict", `${ca.info.name} und ${cb.info.name} sind im Streit auseinandergegangen.`, [ca.info.id, cb.info.id]);
     }
+    if (ca?.alive && cb?.alive && c.lines >= 2) this.naehe.onTalk(ca, cb); // [Romance] two people who like each other may fall in love
+    if (c.seed !== undefined && ca?.alive && cb?.alive && c.lines >= 2) this.naehe.seedMemory(ca, cb, c.seed); // [Romance] a talk of love or body matters stays in memory
     for (const pid of [c.a, c.b]) {
       const p = this.agents.get(pid);
       if (!p) continue;
@@ -1353,17 +1402,22 @@ export class Sim {
     }
   }
 
-  pickTopic(sp: Agent, li: Agent, c: Conv): { topic: Topic; news?: number; third?: string; idea?: string } {
+  pickTopic(sp: Agent, li: Agent, c: Conv): { topic: Topic; news?: number; third?: string; idea?: string; romance?: boolean; seed?: SeedId; heat?: Heat } {
     const r = this.rng;
     if (c.lines === 0) return { topic: "greeting" };
     if (this.festivalUntil > this.T) return { topic: "festival" };
+    // [Romance] jealousy and courtship sparks first; then the romance and body talks (seeds), whose chance follows closeness and recent events (not in mourning)
+    const love = sp.mournUntil > this.T ? undefined : this.naehe.topicFor(sp, li);
+    if (love) return { topic: love, romance: true };
+    const seed = sp.mournUntil > this.T ? undefined : this.naehe.romanceTalk(sp, li);
+    if (seed) return { topic: "romance", romance: true, seed: seed.seed, heat: seed.heat, third: seed.third };
     // a hunch or a conviction the listener doesn't share yet
     // (the planned idea belongs to A — only the one who holds it can bring it up)
     const planned = c.idea && sp.ideas[c.idea] ? c.idea : undefined;
     const idea = planned ?? this.know.shareable(sp, li);
     if (idea && (planned || r.chance(0.1 + 0.2 * sp.info.temperament.curiosity))) return { topic: "discovery", idea };
     // gossip: something the listener does not know yet
-    const fresh = sp.knows.filter((n) => !li.knows.includes(n) && this.chronicle.some((e) => e.id === n));
+    const fresh = sp.knows.filter((n) => !li.knows.includes(n) && this.chronicle.some((e) => e.id === n) && this.naehe.mayTell(sp, li, n)); // [Romance] secrets and rumours
     if (fresh.length && r.chance(0.55 + sp.info.temperament.sociability * 0.3)) {
       const n = fresh[fresh.length - 1]!;
       const e = this.chronicle.find((x) => x.id === n)!;
@@ -1375,9 +1429,11 @@ export class Sim {
     if (sp.needs.hunger > 0.5 || this.food < this.living().length * 3) return { topic: "food" };
     const options: [Topic, number][] = [
       ["weather", 1], ["work", 1], ["feelings", sp.intensity * 2], ["faith", Math.abs(sp.beliefs.Glaube!) + sp.needs.faith],
-      ["stranger", this.recentStranger() ? 1.2 : 0],
+      ["stranger", this.recentStranger() ? 1.2 : 0], ["customs", 0.2 + Math.abs(sp.beliefs.Sitte ?? 0) * 0.5], // [Romance] love, marriage and propriety
     ];
-    return { topic: r.weighted(options, (o) => o[1])[0] };
+    const pick = r.weighted(options, (o) => o[1])[0];
+    if (pick === "feelings") { const p = this.naehe.partnerOf(sp); if (p && r.chance(0.5)) return { topic: "feelings", third: this.first(p), romance: true }; } // [Romance]
+    return { topic: pick };
   }
 
   recentStranger() { return this.chronicle.some((e) => e.kind === "arrival" && this.dayAbs() - ((e.year - 1) * DAYS_PER_YEAR + e.day - 1) < 20); }
@@ -1411,12 +1467,14 @@ export class Sim {
         continue;
       }
       const sp = c.turn === 0 ? a : b, li = c.turn === 0 ? b : a;
-      const { topic, news, third, idea } = this.pickTopic(sp, li, c);
+      const { topic, news, third, idea, romance, seed, heat } = this.pickTopic(sp, li, c);
+      if (seed !== undefined) { c.seed = seed; c.heat = heat; } // [Romance]
+      this.naehe.countTopic(topic); // [Romance] weekly log: lines by topic
       const entry = news !== undefined ? this.chronicle.find((e) => e.id === news) : undefined;
       if (idea) this.shareIdea(c, li, sp, idea);
       const text = speak(this.rng, topic, sp.shown, {
         listener: this.first(li), third, news: idea ? this.know.sayIdea(sp, idea) : entry ? entry.text : undefined,
-        season: this.season(), job: JOB_DE[sp.info.job],
+        season: this.season(), job: JOB_DE[sp.info.job], romance, seed, // [Romance]
       });
       if (nowReal >= c.nextReal) {
         sp.say = { text, to: li.info.id, untilReal: nowReal + 7200 };
@@ -1446,36 +1504,38 @@ export class Sim {
     const acc = 0.5 + 0.3 * lt.sociability + 0.15 * Math.max(0, aff) - 0.15 * lt.anxiety;
     const perceived = r.chance(acc) ? sp.shown : r.pick(CONFUSE[sp.shown]);
     // contagion: empathic listeners adopt feelings of people they like
-    const contagion = (0.15 + 0.4 * lt.sociability) * (0.5 + Math.max(0, aff)) * (1 - lt.stubbornness * 0.5);
+    const contagion = Math.min(0.95, (0.15 + 0.4 * lt.sociability) * (0.5 + Math.max(0, aff)) * (1 - lt.stubbornness * 0.5) * (NEG.includes(perceived) ? REAKTION : 1)); // [Reaktion] only negative feelings spread more easily
     if (perceived !== "calm" && r.chance(contagion)) this.setEmotion(li, perceived, sp.intensity * 0.6);
     // relationship drift
     const val = VALENCE[perceived];
-    this.setRel(li, sp, aff + 0.03 * val + (topic === "greeting" ? 0.01 : 0));
+    this.setRel(li, sp, aff + 0.03 * (val < 0 ? REAKTION : 1) * val + (topic === "greeting" ? 0.01 : 0));
     li.needs.social = clamp(li.needs.social - 0.08);
     sp.needs.social = clamp(sp.needs.social - 0.08);
     // news
     if (entry && r.chance(0.85)) {
       if (this.learn(li, entry.id)) {
         li.needs.curiosity = clamp(li.needs.curiosity - 0.15);
-        this.remember(li, `Von ${sp.info.name} gehört: ${entry.text}`);
+        const ce = this.chronicle.find((e) => e.id === entry.id);
+        this.remember(li, `Von ${sp.info.name} gehört: ${entry.text}`, ce && (ce.big || ce.kind === "death" || ce.kind === "love" || ce.kind === "conflict") ? IMP.medium : IMP.minor); // [Memory] hearsay is cheap unless it is big news
+        this.naehe.onNews(li, sp, entry.id); // [Romance] a betrayed spouse hears the rumour
       }
     }
     // beliefs: inertia via stubbornness and age; trust via affinity
     const ageF = (() => { const g = this.age(li); return g < 20 ? 1.5 : g < 40 ? 1 : g < 60 ? 0.6 : 0.35; })();
-    const topicBelief: Partial<Record<Topic, Belief>> = { faith: "Glaube", food: "Teilen", stranger: "Fremde", discovery: "Neues", work: "Obrigkeit" };
+    const topicBelief: Partial<Record<Topic, Belief>> = { faith: "Glaube", food: "Teilen", stranger: "Fremde", discovery: "Neues", work: "Obrigkeit", customs: "Sitte" };
     const bk = topicBelief[topic];
-    if (bk && Math.abs(sp.beliefs[bk]! - li.beliefs[bk]!) > 0.9 && (sp.emotion === "anger" || perceived === "anger" || r.chance(0.12)) && (this.drama.onDispute(sp, li, 0.5, ` über ${BELIEF_DE[bk]}`), true)) // drama
+    if (bk && Math.abs(sp.beliefs[bk]! - li.beliefs[bk]!) > 0.9 / REAKTION && (sp.emotion === "anger" || perceived === "anger" || r.chance(0.12 * REAKTION)) && (this.drama.onDispute(sp, li, 0.5, ` über ${BELIEF_DE[bk]}`), true)) // drama
       this.story(`disput:${this.pair(sp, li)}:${bk}`, 12, "conflict", `${sp.info.name} und ${li.info.name} streiten ${this.placeOf(sp)} über ${BELIEF_DE[bk]}.`, [sp.info.id, li.info.id]);
     if (topic === "grief" && sp.mournFor && lt.sociability > 0.5 && aff > -0.1)
       this.story(`trost:${li.info.id}:${sp.info.id}`, 20, "misc", `${li.info.name} tröstet ${sp.info.name}, ${sp.info.sex === "f" ? "die" : "der"} um ${this.firstById(sp.mournFor)} trauert.`, [li.info.id, sp.info.id]);
     if (bk && aff > -0.2) {
-      const delta = (sp.beliefs[bk]! - li.beliefs[bk]!) * 0.012 * (1 - lt.stubbornness) * ageF * (0.5 + Math.max(0, aff));
+      const delta = (sp.beliefs[bk]! - li.beliefs[bk]!) * 0.012 * REAKTION * (1 - lt.stubbornness) * ageF * (0.5 + Math.max(0, aff));
       li.beliefs[bk] = clamp(li.beliefs[bk]! + delta, -1, 1);
     }
     this.figures.onHear(li, sp, topic); // [Figuren] Philosoph loosens beliefs, the Chaot rubs off
     this.seelen.onHear(li, sp, topic); // [Engel/Dämon] light / shadow, rumours
     this.wesen.onHear(li, sp); // [Wesen] belief in the being spreads by gossip
-    if ((perceived !== "calm" || topic !== "greeting") && r.chance(0.12)) this.remember(li, `Sprach mit ${sp.info.name}${topic !== "greeting" ? ` über ${({ weather: "das Wetter", work: "die Arbeit", food: "das Essen", faith: "den Glauben", gossip: "Neuigkeiten", discovery: "eine Entdeckung", grief: "einen Verlust", feelings: "Gefühle", stranger: "den Fremden", festival: "das Fest", purse: "eine Geldbörse", fear: "die Seuche", greeting: "" } as Record<Topic, string>)[topic]}` : ""} – wirkte ${EMO_DE[perceived]}.`);
+    if ((perceived !== "calm" || topic !== "greeting") && r.chance(0.12)) this.remember(li, `Sprach mit ${sp.info.name}${topic !== "greeting" ? ` über ${({ weather: "das Wetter", work: "die Arbeit", food: "das Essen", faith: "den Glauben", gossip: "Neuigkeiten", discovery: "eine Entdeckung", grief: "einen Verlust", feelings: "Gefühle", stranger: "den Fremden", festival: "das Fest", purse: "eine Geldbörse", fear: "die Seuche", greeting: "", courtship: "das Werben", love: "die Liebe", jealousy: "Eifersucht", customs: "Sitte und Anstand", romance: "Herzensdinge" } as Record<Topic, string>)[topic]}` : ""} – wirkte ${EMO_DE[perceived]}.`, topic === "love" || topic === "courtship" || topic === "jealousy" || topic === "romance" ? IMP.medium + 10 : IMP.minor); // [Memory] [Romance]
   }
 
   // ------------------------------------------------------------ main step
@@ -1569,7 +1629,7 @@ export class Sim {
     if (act === "praying" && a.inside && a.info.job !== "priest") {
       const priest = this.priests.find((p) => p.inside === a.inside);
       if (priest) {
-        const k = dt * 0.0006 * (1 - t.stubbornness);
+        const k = dt * 0.0006 * REAKTION * (1 - t.stubbornness);
         for (const b of ["Glaube", "Teilen"] as Belief[]) a.beliefs[b] = clamp(a.beliefs[b]! + (priest.beliefs[b]! - a.beliefs[b]!) * k, -1, 1);
       }
     }
@@ -1580,7 +1640,7 @@ export class Sim {
       a.beliefs[b] = clamp(a.beliefs[b]! + (a.core[b]! - a.beliefs[b]!) * dt * 0.0003 * (0.4 + t.stubbornness), -1, 1);
       if (ageNow < 20) a.core[b] = a.core[b]! + (a.beliefs[b]! - a.core[b]!) * dt * 0.0002;
     }
-    if (act === "drinking") a.beliefs.Obrigkeit = clamp(a.beliefs.Obrigkeit! - dt * 0.0005, -1, 1);
+    if (act === "drinking") a.beliefs.Obrigkeit = clamp(a.beliefs.Obrigkeit! - dt * 0.0005 * REAKTION, -1, 1);
     // work produces food and money
     if (act === "working" && a.phase === "do") {
       this.entw.work(a, dt); // [Entwicklung] Gerberei
@@ -1595,7 +1655,7 @@ export class Sim {
     // mood
     this.freizeit.tick(a, dt, act); // [Freizeit] Langeweile
     const target = clamp(this.life.moodBonus(a) /* [Leben] joy & contentment */ - this.wohnen.moodMalus(a) - this.freizeit.moodMalus(a) /* [Wohnen] crowding, [Freizeit] boredom */ + 0.6 - n.hunger * 0.8 + (n.energy - 0.5) * 0.3 - n.social * 0.25 - n.faith * 0.4 + VALENCE[a.emotion] * a.intensity * 0.8 + this.entw.moodAdd() /* [Entwicklung] Badehaus, Bienen, Talglicht */ + this.geld.mood(a) /* [Geld] Feste, Stiftungen, Waren, Verlangen, Einquartierung */ - (this.plagueUntil > this.T ? 0.2 : 0), -1, 1);
-    a.mood += (target - a.mood) * Math.min(1, dt * 0.02);
+    a.mood += (target - a.mood) * Math.min(1, dt * 0.02 * (target < a.mood ? REAKTION : 1)); // [Reaktion] mood sours faster than it recovers
   }
 
   knownLaws(effect: Law["effect"]) { return this.know.countEffect(effect); }
@@ -1623,6 +1683,8 @@ export class Sim {
     this.entw.daily(); // [Entwicklung] projects, caravans, Stadtrecht, apprentices
     this.geld.daily(); // [Geld] upkeep, liege lord, festivals, endowments, consumer goods
     this.bericht.daily(); // [Monatsbericht] at month boundaries: snapshot, diff, report files
+    this.orphans.daily(); // [Orphans] children without an adult: back to a parent, or a guardian by council vote
+    nightlyExpiry(this); // [Memory] what has outlived its time is forgotten
     for (const a of living) {
       const age = this.age(a);
       // death hazard per day (Gompertz-like), plague and starvation raise it
@@ -1656,11 +1718,11 @@ export class Sim {
     const cands = this.living().filter((a) => single(a) && this.age(a) >= 18 && this.age(a) < 50 && a.info.job !== "priest");
     for (const a of cands) {
       if (a.info.sex !== "m" || !single(a)) continue;
-      const partner = cands.filter((b) => b.info.sex === "f" && single(b) && !this.related(a, b))
+      const partner = cands.filter((b) => b.info.sex === "f" && single(b) && (!this.related(a, b) || this.naehe.partnered(a, b) /* [Romance] a couple living together */) && this.naehe.marryMult(a, b) > 0)
         .sort((p, q) => (a.rel[q.info.id] ?? 0) - (a.rel[p.info.id] ?? 0))[0];
       if (!partner) continue;
       const aff = ((a.rel[partner.info.id] ?? 0) + (partner.rel[a.info.id] ?? 0)) / 2;
-      if (aff > 0.45 && r.chance(0.04)) {
+      if (aff > (this.naehe.recentlyDivorced(a) || this.naehe.recentlyDivorced(partner) ? 0.35 : 0.45) && r.chance(0.04 * this.naehe.marryMult(a, partner) /* [Romance] courtship first, remarriage after a divorce */)) {
         this.marry(a, partner);
         const empty = this.buildings.find((b) => b.kind === "house" && !(b.residents ?? []).some((id) => this.agents.get(id)?.alive));
         for (const p of [a, partner]) this.moveHome(p, empty ? empty.id : a.info.homeId);
@@ -1691,8 +1753,19 @@ export class Sim {
     if (old) old.residents = (old.residents ?? []).filter((id) => id !== a.info.id);
     const nb = this.bById.get(homeId)!;
     nb.residents = [...(nb.residents ?? []).filter((id) => id !== a.info.id), a.info.id];
+    const oldId = a.info.homeId;
     a.info.homeId = homeId;
     this.outbox.push({ type: "agentAdded", agent: a.info });
+    if (oldId !== homeId) this.minorsFollow(a, oldId);
+  }
+
+  /** [Orphans] a parent who leaves takes the minors along when no adult stays in the old house */
+  private minorsFollow(a: Agent, oldId: string) {
+    if (this.age(a) < 16) return;
+    const kids = this.living().filter((k) => k.info.homeId === oldId && this.age(k) < 16 && k.info.parents.includes(a.info.id));
+    if (!kids.length) return;
+    if (this.living().some((x) => x.info.homeId === oldId && this.age(x) >= 16)) return;
+    for (const k of kids) this.moveHome(k, a.info.homeId);
   }
 
   comeOfAge(a: Agent) {
@@ -1736,6 +1809,8 @@ export class Sim {
     this.life.onBirth(baby, m, f); // [Leben]
     this.houses.onBirth(baby); // [Häuser] Taufkranz
     this.addChron("birth", `${f.info.name} und ${m.info.name} haben ein Kind bekommen: ${baby.info.name}.`, [baby.info.id, f.info.id, m.info.id]);
+    this.remember(m, `Unser Kind ${this.first(baby)} ist geboren.`, IMP.crucial); this.remember(f, `Unser Kind ${this.first(baby)} ist geboren.`, IMP.crucial); // [Memory]
+    this.naehe.onBirth(m, f); // [Romance] an early birth is village gossip
   }
 
   die(a: Agent, cause: string) {
@@ -1751,6 +1826,7 @@ export class Sim {
     this.addChron("death", `${a.info.name} ist im Alter von ${age} Jahren gestorben (${cause}).`, [a.info.id], 0);
     this.know.onDeath(a);
     this.drama.onDeath(a); // drama: inheritance / Erbstreit, feuds end
+    this.naehe.onDeath(a); // [Romance] a sweetheart or secret lover mourns
     // grief for those who cared
     for (const o of this.living()) {
       const aff = o.rel[a.info.id] ?? 0;
@@ -1762,7 +1838,7 @@ export class Sim {
         o.mournFor = a.info.id;
         o.needs.faith = clamp(o.needs.faith + 0.2 * strength);
         this.learn(o, this.chronicle[this.chronicle.length - 1]!.id);
-        this.remember(o, `${a.info.name} ist gestorben.`);
+        this.remember(o, `${a.info.name} ist gestorben.`, family || aff > 0.6 ? IMP.crucial : IMP.important); // [Memory]
       }
     }
     const home = this.bById.get(a.info.homeId);
@@ -1910,6 +1986,14 @@ export class Sim {
       div += Math.sqrt(vals.reduce((s, v) => s + (v - m) ** 2, 0) / (vals.length || 1));
     }
     div = clamp(div / BELIEFS.length / 0.6);
+    // [Romance] living couples by kind, with names for the pairs panel
+    const pair = (x: Agent, y: Agent): RomancePair => [{ id: x.info.id, name: x.info.name, age: Math.floor(this.age(x)) }, { id: y.info.id, name: y.info.name, age: Math.floor(this.age(y)) }];
+    const pairsOf = (kind: "dating" | "affair") => this.naehe.couples.filter((c) => c.kind === kind).flatMap((c) => {
+      const x = this.agents.get(c.a), y = this.agents.get(c.b);
+      return x?.alive && y?.alive ? [pair(x, y)] : [];
+    });
+    const marriedPairs = living.filter((a) => a.spouse && a.info.id < a.spouse && this.agents.get(a.spouse)?.alive).map((a) => pair(a, this.agents.get(a.spouse!)!));
+    const datingPairs = pairsOf("dating"), affairPairs = pairsOf("affair");
     return {
       population: living.length,
       avgMood: r2(living.reduce((s, a) => s + a.mood, 0) / n),
@@ -1918,6 +2002,7 @@ export class Sim {
       wealth: Math.round(living.reduce((s, a) => s + a.coins, 0)),
       diversity: r2(div),
       births: this.births, deaths: this.deaths,
+      romance: { married: marriedPairs.length, dating: datingPairs.length, affairs: affairPairs.length, pairs: { married: marriedPairs, dating: datingPairs, affairs: affairPairs } }, // [Romance]
       ...this.know.stats(),
       village: this.drama.view(), // drama
       land: this.land.view(), // [Land]
@@ -1973,6 +2058,8 @@ export class Sim {
     const label = (o: Agent, v: number) => {
       const f = o.info.sex === "f";
       if (a.spouse === o.info.id) return f ? "Ehefrau" : "Ehemann";
+      const ro = this.naehe.relKind(a, o); // [Romance]
+      if (ro) return ro === "sweetheart" ? (f ? "Liebste" : "Liebster") : f ? "Geliebte" : "Geliebter";
       if (a.info.parents.includes(o.info.id)) return f ? "Mutter" : "Vater";
       if (o.info.parents.includes(a.info.id)) return f ? "Tochter" : "Sohn";
       if (a.info.parents.some((p) => o.info.parents.includes(p))) return f ? "Schwester" : "Bruder";
@@ -1982,18 +2069,20 @@ export class Sim {
       if (v < -0.1) return f ? "Rivalin" : "Rivale";
       return f ? "Nachbarin" : "Nachbar";
     };
+    const partner = this.naehe.partnerOf(a); // [Romance] the sweetheart / secret lover is always listed, first
     const rels = Object.entries(a.rel)
       .map(([oid, v]) => ({ o: this.agents.get(oid), v }))
       .filter((x): x is { o: Agent; v: number } => !!x.o)
-      .sort((p, q) => Math.abs(q.v) - Math.abs(p.v))
+      .sort((p, q) => (q.o === partner ? 1 : 0) - (p.o === partner ? 1 : 0) || Math.abs(q.v) - Math.abs(p.v))
       .slice(0, 10)
       .map(({ o, v }) => ({ id: o.info.id, name: o.info.name + (o.alive ? "" : gone(o.cause) ? " →" : " †"), affinity: r2(v), label: label(o, v) }));
     const extra: string[] = [];
     if (!a.alive) extra.push(gone(a.cause) ? `→ Hat das Dorf verlassen (${a.cause}).` : `† Gestorben (${a.cause}).`);
     return {
       id, age: Math.floor(this.age(a)),
-      memories: [...extra, ...a.memories],
+      memories: [...extra, ...a.memories.map((m) => m.text)], // [Memory] the panel shows the texts, newest first
       relationships: rels,
+      romance: this.naehe.romanceText(a), // [Romance]
       beliefs: BELIEFS.map((b) => ({ topic: b, value: r2(a.beliefs[b]!) })),
       ideas: this.know.detail(a),
       ...(() => { const l = this.life.detail(a); return { goals: l.goals, lifeNotes: l.notes }; })(), // [Leben]
@@ -2030,6 +2119,7 @@ export class Sim {
       gilden: this.gilden.save(), // [Gilden]
       entw: this.entw.save(), // [Entwicklung]
       geld: this.geld.save(), // [Geld]
+      naehe: this.naehe.save(), // [Romance]
       stormUntil: this.stormUntil, festivalUntil: this.festivalUntil, plagueUntil: this.plagueUntil,
       funerals: this.funerals, nextAgentId: this.nextAgentId,
       life: this.life.save(), // [Leben]
@@ -2042,7 +2132,12 @@ export class Sim {
     this.map = s.map; this.buildings = s.buildings;
     for (const b of this.buildings) if (b.name?.includes("Rennofen")) b.name = b.name.replace("Rennofen", "Schmelzofen"); // renamed 2026-12-20
     this.land.load(s.land); // [Land] old 64×48 boards grow to the full world (old coordinates unchanged)
-    this.agents = new Map(s.agents.map((a) => [a.info.id, { ...a, core: a.core ?? { ...a.beliefs }, phase: "do" as const, path: [], pathIdx: 0 } as Agent]));
+    // [Memory] old saves: memories were plain strings ("J21 T281: …") → {text, importance, createdAt}
+    this.agents = new Map(s.agents.map((a) => [a.info.id, { ...a, memories: loadMemories(a.memories as unknown, s.T), core: a.core ?? { ...a.beliefs }, phase: "do" as const, path: [], pathIdx: 0 } as Agent]));
+    for (const a of this.agents.values()) { // [Romance] old saves: the morals axis is new
+      if (a.beliefs.Sitte === undefined) a.beliefs.Sitte = this.initBeliefs(a.info.temperament, a.info.conscience).Sitte!;
+      if (a.core.Sitte === undefined) a.core.Sitte = a.beliefs.Sitte;
+    }
     this.chronicle = s.chronicle as (ChronicleEntry & { id: number })[]; this.nextChron = s.nextChron;
     this.food = s.food; this.births = s.births; this.deaths = s.deaths; this.discovered = s.discovered;
     this.stormUntil = s.stormUntil; this.festivalUntil = s.festivalUntil; this.plagueUntil = s.plagueUntil;
@@ -2066,5 +2161,6 @@ export class Sim {
     this.entw.load(s.entw); // [Entwicklung] old saves: past discoveries count as announced, era derived
     this.geld.load(s.geld); // [Geld] old saves: works in good repair, a new liege lord, empty larders
     this.gilden.load(s.gilden); // [Gilden] old saves: no guilds yet (they emerge over the next months)
+    this.naehe.load(s.naehe); // [Romance] old saves: no couples yet (they form over the next weeks)
   }
 }

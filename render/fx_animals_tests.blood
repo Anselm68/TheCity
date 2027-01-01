@@ -1,0 +1,57 @@
+namespace cityrender.fx.animals
+
+// A farm boxed in by crop fields with only a small 2 x 2 meadow nearby (the situation of the real
+// saves, where no 3 x 3 pasture exists): the farm must still get a paddock with a grazing herd.
+
+priv fn a_count(out: [f32], id: u32) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < out.len() {
+        let tag = out[i]
+        if tag == 1.0 {
+            let vc = out[i + 2].to_u64()
+            let ic = out[i + 3].to_u64()
+            i = i + 4 + vc * cityrender.mesh.STRIDE + ic
+        } else if tag == 2.0 {
+            let c = out[i + 2].to_u64()
+            if out[i + 1].to_u32() == id { n += c }
+            i = i + 4 + c * out[i + 3].to_u64()
+        } else {
+            i = out.len()
+        }
+    }
+    n
+}
+
+test "a farm boxed in by fields still gets a paddock with a herd and yard animals" {
+    let w: u64 = 40
+    let h: u64 = 32
+    let t: Vec<u8> = Vec.filled(w * h, cityrender.world.T_FIELD)
+    // plaza far away, a 2 x 2 meadow four tiles east of the farm, grass yard tile next to it
+    for y in 2..4 {
+        for x in 2..4 {
+            t[y * w + x] = cityrender.world.T_PLAZA
+        }
+    }
+    for y in 20..22 {
+        for x in 30..32 {
+            t[y * w + x] = cityrender.world.T_MEADOW
+        }
+    }
+    t[21 * w + 23] = cityrender.world.T_GRASS
+    let b: Vec<f32> = Vec.filled(cityrender.world.BS, 0.0)
+    b[cityrender.world.B_X] = 24.0
+    b[cityrender.world.B_Y] = 20.0
+    b[cityrender.world.B_W] = 3.0
+    b[cityrender.world.B_H] = 3.0
+    b[cityrender.world.B_DOORX] = 25.0
+    b[cityrender.world.B_DOORY] = 23.0
+    b[cityrender.world.B_KIND] = 4.0
+    let elev: Vec<f32> = Vec.filled(w * h, 0.3)
+    let g = cityrender.world.build_ground(t, elev, w, h, b)
+    let out: Vec<f32> = []
+    build(t, [], b, g, mut out)
+    assert a_count(out, M_ANIMAL0 + A_SHEEP) == 3
+    assert a_count(out, M_ANIMAL0 + A_CHICKEN) == 7
+    assert a_count(out, M_ANIMAL0 + A_PIG) == 3
+}

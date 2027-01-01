@@ -1,0 +1,2593 @@
+// Villagers: ONE skinned figure mesh with every look variant (hair styles, beards, hats, clothing
+// layers, aprons, tools and carried goods) as parts; the vertex shader (VS below) poses
+// the bones per instance (walk / run / idle cycles, ~50 activity gestures, facial expressions) and
+// collapses the parts an agent does not wear. The look of a person is derived here, on the Blood
+// side, deterministically from the agent's seed, job, age, wealth tier and season.
+//
+// Vertex aux: a0 = bone + 32 * part (B_* / PT_*), a1 = colour slot (S_*). Vertex colour = shading
+// factor for slot colours, or the final linear colour for S_FIXED.
+//
+// Agent input record (AG floats, packed by client/blood/pack.ts + client/blood/fx_people.ts):
+//   0 fx 1 fy 2 tx 3 ty (tile coords of the last two snapshots)  4 t0 (seconds, snapshot arrival)
+//   5 flags (1 visible, 2 moving, 4 female, 8 child, 16 elder, 32 hat, 64 portrait)  6 facing (rad)
+//   7 seed (0..1)  8 skin 9 hair 10 shirt 11 pants 12 hat (0xRRGGBB as float)  13 activity
+//   14 ex1 = job+1 (6 bits) | age (7) << 6 | tier+1 (3) << 13 | carry (4) << 16 | speaking << 20 | season (2) << 21
+//   15 ex2 = gesture (6) | emotion (4) << 6 | intensity 0..7 (3) << 10
+// Agent state record (AS floats, persistent, owned by JS, written only here):
+//   0 x 1 z 2 heading 3 walk phase 4 speed (smoothed) 5 y 6 initialised 7 gesture blend state
+//   (current gesture + 64 * previous gesture + 4096 * blend 0..63)
+//   8 separation offset x 9 separation offset z (smoothed; keeps figures from walking through each other)
+// Person instance (16 floats):
+//   iA = (x, y, z, heading)
+//   iB = (scale, walk phase, walk amount + 2 * run + 4 * emotion intensity 0..7, look word A)
+//   iC = (skin, hair, shirt, pants)            colours 0xRRGGBB
+//   iD = (hat colour, look word B, pose word, previous gesture + 64 * blend + 4096 * seed12)
+// Look word A: female 1 | child 2 | elder 4 | hat 8 | hair style (5) << 4 | beard (3) << 9 |
+//   hat style (3) << 12 | outfit (3) << 15 | neckerchief << 18 | apron << 19 | shawl << 20 |
+//   scarf << 21 | glasses << 22 | suspenders << 23
+// Look word B: accent (3) | accent B (3) << 3 | eye (3) << 6 | nose (2) << 9 | apron colour (3) << 11 |
+//   skirt colour (3) << 14 | rolled sleeves << 17 | gold buckle << 18 | girth (2) << 19 |
+//   potbelly << 21 | winter cloak << 22 | job apron << 23
+// Pose word: gesture (6) | item right (6) << 6 | item left (6) << 12 | emotion (4) << 18 | highlight (2) << 22
+//
+// After the person instances, update() appends a header instance (H_MAGIC) followed by overlay
+// badge instances (emotion tokens, speech bubbles, love hearts) that draw() renders as camera
+// facing sprites from the same instance buffer.
+namespace cityrender.people
+
+pub const AG: u64 = 16
+pub const AS: u64 = 10
+
+pub const F_VISIBLE: u32 = 1
+pub const F_MOVING: u32 = 2
+pub const F_FEMALE: u32 = 4
+pub const F_CHILD: u32 = 8
+pub const F_ELDER: u32 = 16
+pub const F_HAT: u32 = 32
+pub const F_PORTRAIT: u32 = 64
+
+pub const PEOPLE_SCALE: f32 = 1.42
+
+// ---- bones (a0 = bone + 32 * part)
+pub const B_ROOT: f32 = 0.0
+pub const B_BODY: f32 = 1.0
+pub const B_TORSO: f32 = 2.0
+pub const B_HEAD: f32 = 3.0
+pub const B_ARM_L: f32 = 4.0
+pub const B_FORE_L: f32 = 5.0
+pub const B_ARM_R: f32 = 6.0
+pub const B_FORE_R: f32 = 7.0
+pub const B_LEG_L: f32 = 8.0
+pub const B_SHIN_L: f32 = 9.0
+pub const B_LEG_R: f32 = 10.0
+pub const B_SHIN_R: f32 = 11.0
+pub const B_EYES: f32 = 12.0
+pub const B_MOUTH: f32 = 13.0
+pub const B_MOUTH_O: f32 = 14.0
+pub const B_BROW_L: f32 = 15.0
+pub const B_BROW_R: f32 = 16.0
+pub const B_LOAD: f32 = 17.0
+pub const B_ITEM_R: f32 = 18.0
+pub const B_ITEM_L: f32 = 19.0
+
+// ---- parts (visibility conditions, see the vertex shader)
+pub const PT_ALL: u32 = 0
+pub const PT_SKIRT: u32 = 1
+pub const PT_ROBE: u32 = 2
+pub const PT_APRON: u32 = 3
+pub const PT_JOBAPRON: u32 = 4
+pub const PT_VEST: u32 = 5
+pub const PT_COAT: u32 = 6
+pub const PT_BODICE: u32 = 7
+pub const PT_SHAWL: u32 = 8
+pub const PT_SCARF: u32 = 9
+pub const PT_SUSP: u32 = 10
+pub const PT_KERCH: u32 = 11
+pub const PT_BELT: u32 = 12
+pub const PT_BELLY: u32 = 13
+pub const PT_CLOAK: u32 = 14
+pub const PT_GLASSES: u32 = 15
+pub const PT_LASH: u32 = 16
+pub const PT_SEAT: u32 = 17
+pub const PT_TROUSERS: u32 = 18
+pub const PT_STOCKING: u32 = 19
+pub const PT_NOSE0: u32 = 20
+pub const PT_SHIRT: u32 = 24
+pub const PT_DRESSTOP: u32 = 25
+pub const PT_BUCKLE: u32 = 26
+pub const PT_HAIR0: u32 = 32
+pub const PT_BEARD0: u32 = 55
+pub const PT_HAT0: u32 = 64
+
+// ---- colour slots
+pub const S_SKIN: f32 = 0.0
+pub const S_HAIR: f32 = 1.0
+pub const S_SHIRT: f32 = 2.0
+pub const S_PANTS: f32 = 3.0
+pub const S_HAT: f32 = 4.0
+pub const S_FIXED: f32 = 5.0
+pub const S_ACCENT: f32 = 6.0
+pub const S_ACCENT_B: f32 = 7.0
+pub const S_EYE: f32 = 8.0
+pub const S_LIPS: f32 = 9.0
+pub const S_BLUSH: f32 = 10.0
+pub const S_SHOES: f32 = 11.0
+pub const S_SKIRT: f32 = 12.0
+pub const S_HAIR_D: f32 = 13.0
+pub const S_SLEEVE: f32 = 14.0
+pub const S_APRON: f32 = 15.0
+pub const S_FORE: f32 = 16.0
+pub const S_STOCK: f32 = 17.0
+pub const S_NOSE: f32 = 18.0
+pub const S_BONNET: f32 = 19.0
+
+// ---- rest-pose skeleton (figure space: soles at y = 0, facing +Z, character's left at -X)
+pub const HIP: f32 = 0.155
+pub const LEG_X: f32 = 0.03
+pub const KNEE: f32 = 0.08
+pub const SH_Y: f32 = 0.28
+pub const SH_X: f32 = 0.07
+pub const ELBOW: f32 = 0.222
+pub const NECK: f32 = 0.325
+pub const HR: f32 = 0.072
+
+// ---- hair styles, beards, hats, outfits
+pub const H_SHORT: u32 = 0
+pub const H_SIDE: u32 = 1
+pub const H_TOUSLED: u32 = 2
+pub const H_CURLY: u32 = 3
+pub const H_LONG: u32 = 4
+pub const H_PONY: u32 = 5
+pub const H_BOWL: u32 = 6
+pub const H_RECEDING: u32 = 7
+pub const H_BALD: u32 = 8
+pub const H_BUN: u32 = 9
+pub const H_BRAID: u32 = 10
+pub const H_TWOBRAIDS: u32 = 11
+pub const H_CROWN: u32 = 12
+pub const H_LOOSE: u32 = 13
+pub const H_BONNET: u32 = 14
+pub const H_KERCHIEF: u32 = 15
+pub const H_TUFT: u32 = 16
+pub const H_SPIKY: u32 = 17
+pub const H_BOB: u32 = 18
+pub const H_PUFFS: u32 = 19
+pub const H_WAVY: u32 = 20
+pub const H_TOPKNOT: u32 = 21
+pub const H_FRINGE: u32 = 22
+pub const HAIR_STYLES: u32 = 23
+
+pub const HAT_FELT: u32 = 0
+pub const HAT_STRAW: u32 = 1
+pub const HAT_BAKER: u32 = 2
+pub const HAT_CAP: u32 = 3
+pub const HAT_HUNTER: u32 = 4
+pub const HAT_WIDE: u32 = 5
+pub const HAT_HOOD: u32 = 6
+pub const HAT_BERET: u32 = 7
+
+pub const O_TUNIC: u32 = 0
+pub const O_VEST: u32 = 1
+pub const O_COAT: u32 = 2
+pub const O_ROBE: u32 = 3
+pub const O_DRESS: u32 = 4
+pub const O_BODICE: u32 = 5
+
+// ---- jobs (index + 1 in ex1; 0 = unknown), same order as client/blood/fx_people.ts JOBS
+pub const J_FARMER: u32 = 1
+pub const J_WOODCUTTER: u32 = 2
+pub const J_MILLER: u32 = 3
+pub const J_BAKER: u32 = 4
+pub const J_SMITH: u32 = 5
+pub const J_PRIEST: u32 = 6
+pub const J_INNKEEPER: u32 = 7
+pub const J_MERCHANT: u32 = 8
+pub const J_TEACHER: u32 = 9
+pub const J_SCHOLAR: u32 = 10
+pub const J_CHILD: u32 = 11
+pub const J_ELDER: u32 = 12
+pub const J_HEALER: u32 = 13
+pub const J_HUNTER: u32 = 14
+pub const J_WEAVER: u32 = 15
+pub const J_WATCHMAN: u32 = 16
+pub const J_JUGGLER: u32 = 17
+pub const J_PHILOSOPHER: u32 = 18
+pub const J_MATHEMATICIAN: u32 = 19
+pub const J_MYSTIC: u32 = 20
+pub const J_CHARCOALER: u32 = 21
+pub const J_MINER: u32 = 22
+pub const J_PILGRIM: u32 = 23
+pub const J_PEDDLER: u32 = 24
+pub const J_CARPENTER: u32 = 25
+pub const J_BRICKMAKER: u32 = 26
+pub const J_LIMEBURNER: u32 = 27
+pub const J_GLASSMAKER: u32 = 28
+pub const J_TANNER: u32 = 29
+
+// ---- gestures (same codes as client/blood/fx_people.ts GEST)
+pub const G_IDLE: u32 = 0
+pub const G_WALK: u32 = 1
+pub const G_HOE: u32 = 2
+pub const G_CHOP: u32 = 3
+pub const G_PICK: u32 = 4
+pub const G_DIG: u32 = 5
+pub const G_SOW: u32 = 6
+pub const G_REAP: u32 = 7
+pub const G_SAW: u32 = 8
+pub const G_HAMMER: u32 = 9
+pub const G_TINKER: u32 = 10
+pub const G_KNEAD: u32 = 11
+pub const G_SPIN: u32 = 12
+pub const G_PREACH: u32 = 13
+pub const G_SING: u32 = 14
+pub const G_READ: u32 = 15
+pub const G_CHALK: u32 = 16
+pub const G_GATHER: u32 = 17
+pub const G_MILK: u32 = 18
+pub const G_COUNT: u32 = 19
+pub const G_TRADE: u32 = 20
+pub const G_WIPE: u32 = 21
+pub const G_BOW: u32 = 22
+pub const G_LANTERN: u32 = 23
+pub const G_WATER: u32 = 24
+pub const G_LOOKOUT: u32 = 25
+pub const G_TALK: u32 = 26
+pub const G_SPEAK: u32 = 27
+pub const G_DRINK: u32 = 28
+pub const G_EAT: u32 = 29
+pub const G_PRAY: u32 = 30
+pub const G_MOURN: u32 = 31
+pub const G_SLEEP: u32 = 32
+pub const G_DANCE: u32 = 33
+pub const G_CLAP: u32 = 34
+pub const G_FIDDLE: u32 = 35
+pub const G_FLUTE: u32 = 36
+pub const G_DRUM: u32 = 37
+pub const G_BOWL: u32 = 38
+pub const G_SETPINS: u32 = 39
+pub const G_PLAY: u32 = 40
+pub const G_SKIP: u32 = 41
+pub const G_MARBLES: u32 = 42
+pub const G_HIDE: u32 = 43
+pub const G_FISH: u32 = 44
+pub const G_SIT: u32 = 45
+pub const G_JUGGLE: u32 = 46
+pub const G_STARGAZE: u32 = 47
+pub const G_CARRY_SHOULDER: u32 = 48
+pub const G_CARRY_ARM: u32 = 49
+pub const G_CARRY_FRONT: u32 = 50
+pub const G_STROLL: u32 = 51
+pub const G_RUN: u32 = 52
+
+// ---- hand items (pose word item codes; loads start at I_LOAD0 and are carried in front)
+pub const I_HOE: u32 = 1
+pub const I_AXE: u32 = 2
+pub const I_PICK: u32 = 3
+pub const I_SHOVEL: u32 = 4
+pub const I_SICKLE: u32 = 5
+pub const I_SAW: u32 = 6
+pub const I_HAMMER: u32 = 7
+pub const I_TONGS: u32 = 8
+pub const I_SPINDLE: u32 = 9
+pub const I_BOOK: u32 = 10
+pub const I_BASKET: u32 = 11
+pub const I_PAIL: u32 = 12
+pub const I_COINS: u32 = 13
+pub const I_RAG: u32 = 14
+pub const I_MUG: u32 = 15
+pub const I_BOW: u32 = 16
+pub const I_LANTERN: u32 = 17
+pub const I_LOAF: u32 = 18
+pub const I_FBOW: u32 = 19
+pub const I_FLUTE: u32 = 20
+pub const I_STICKS: u32 = 21
+pub const I_KBALL: u32 = 22
+pub const I_ROD: u32 = 23
+pub const I_BALLS: u32 = 24
+pub const I_PENDULUM: u32 = 25
+pub const I_SLATE: u32 = 26
+pub const I_CANE: u32 = 27
+pub const I_STAFF: u32 = 28
+pub const I_SEEDBAG: u32 = 29
+pub const I_FIDDLE: u32 = 30
+pub const I_LOAD0: u32 = 40
+
+// carry codes (ex1 bits 16..19)
+pub const C_WHEAT: u32 = 1
+pub const C_FLOUR: u32 = 2
+pub const C_BREAD: u32 = 3
+pub const C_WOOD: u32 = 4
+pub const C_TOOLS: u32 = 5
+pub const C_HERBS: u32 = 6
+pub const C_COINS: u32 = 7
+pub const C_ORE: u32 = 8
+pub const C_CHARCOAL: u32 = 9
+
+// emotions (ex2 bits 6..9)
+pub const E_CALM: u32 = 0
+pub const E_JOY: u32 = 1
+pub const E_SADNESS: u32 = 2
+pub const E_ANGER: u32 = 3
+pub const E_FEAR: u32 = 4
+pub const E_CURIOUS: u32 = 5
+pub const E_LOVE: u32 = 6
+pub const E_GRIEF: u32 = 7
+pub const E_SHAME: u32 = 8
+
+// overlay badges
+pub const H_MAGIC: f32 = -98765.0
+pub const K_EMOTION: f32 = 1.0
+pub const K_SPEECH: f32 = 2.0
+pub const K_HEART: f32 = 3.0
+pub const K_SLEEP: f32 = 4.0
+pub const K_MUSIC: f32 = 5.0
+pub const MAX_BADGES: u64 = 48
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn white(k: f32) -> cityrender.V3 { v(k, k, k) }
+priv fn c(hex: u32) -> cityrender.V3 { cityrender.rgb(hex) }
+priv fn one() -> cityrender.V3 { v(1.0, 1.0, 1.0) }
+priv fn zero() -> cityrender.V3 { v(0.0, 0.0, 0.0) }
+
+// =====================================================================================
+// Geometry kit (public: the fx modules of the same package reuse it). All primitives are wound
+// counter-clockwise seen from outside (front faces survive back-face culling).
+// =====================================================================================
+
+/// Rotate p by Euler angles r in three.js "XYZ" order (v' = Rx * Ry * Rz * v).
+pub fn rot_xyz(p: cityrender.V3, r: cityrender.V3) -> cityrender.V3 {
+    let cz = std.f32.cos(r.z)
+    let sz = std.f32.sin(r.z)
+    let x1 = p.x * cz - p.y * sz
+    let y1 = p.x * sz + p.y * cz
+    let cy = std.f32.cos(r.y)
+    let sy = std.f32.sin(r.y)
+    let x2 = x1 * cy + p.z * sy
+    let z2 = -x1 * sy + p.z * cy
+    let cx = std.f32.cos(r.x)
+    let sx = std.f32.sin(r.x)
+    v(x2, y1 * cx - z2 * sx, y1 * sx + z2 * cx)
+}
+
+/// Append `g` to `m`: scale by s, rotate by r (Euler XYZ), translate by t; aux of the copies = (a0, a1).
+pub fn put(mut m: cityrender.mesh.Mesh, g: cityrender.mesh.Mesh, t: cityrender.V3, r: cityrender.V3, s: cityrender.V3, a0: f32, a1: f32) {
+    let base = m.vcount().to_u32()
+    let n = g.vcount()
+    let st = cityrender.mesh.STRIDE
+    for vi in 0..n {
+        let b = vi * st
+        let p = rot_xyz(v(g.v[b] * s.x, g.v[b + 1] * s.y, g.v[b + 2] * s.z), r).add(t)
+        let nn = rot_xyz(v(g.v[b + 3] / s.x, g.v[b + 4] / s.y, g.v[b + 5] / s.z), r).norm()
+        m.v.push(p.x)
+        m.v.push(p.y)
+        m.v.push(p.z)
+        m.v.push(nn.x)
+        m.v.push(nn.y)
+        m.v.push(nn.z)
+        m.v.push(g.v[b + 6])
+        m.v.push(g.v[b + 7])
+        m.v.push(g.v[b + 8])
+        m.v.push(a0)
+        m.v.push(a1)
+    }
+    for k in g.i {
+        m.i.push(base + k)
+    }
+}
+
+/// Add back faces (reversed triangles, flipped normals) to every triangle from vertex `start` on.
+pub fn double_side(mut g: cityrender.mesh.Mesh, start: u64) {
+    let n = g.vcount()
+    let st = cityrender.mesh.STRIDE
+    let base = n.to_u32()
+    for vi in start..n {
+        let b = vi * st
+        let p = v(g.v[b], g.v[b + 1], g.v[b + 2])
+        let nn = v(-g.v[b + 3], -g.v[b + 4], -g.v[b + 5])
+        let cc = v(g.v[b + 6], g.v[b + 7], g.v[b + 8])
+        g.a0 = g.v[b + 9]
+        g.a1 = g.v[b + 10]
+        g.raw(p, nn, cc)
+    }
+    let ni = g.i.len()
+    let k: u64 = 0
+    while k + 2 < ni {
+        let a = g.i[k]
+        let bb = g.i[k + 1]
+        let cc = g.i[k + 2]
+        if a.to_u64() >= start && bb.to_u64() >= start && cc.to_u64() >= start {
+            let off = base - start.to_u32()
+            g.tri(a + off, cc + off, bb + off)
+        }
+        k += 3
+    }
+}
+
+/// Ellipsoid section around c with radii r: polar angle th0..th1 (0 = top), azimuth ph0..ph0 + phl
+/// (0 = +Z front, pi/2 = +X).
+pub fn ell(mut g: cityrender.mesh.Mesh, cc: cityrender.V3, r: cityrender.V3, rings: u64, segs: u64, th0: f32, th1: f32, ph0: f32, phl: f32, col: cityrender.V3) {
+    let base = g.vcount().to_u32()
+    for j in 0..(rings + 1) {
+        let th = th0 + (th1 - th0) * j.to_f32() / rings.to_f32()
+        let sy = std.f32.cos(th)
+        let sr = std.f32.sin(th)
+        for s in 0..(segs + 1) {
+            let ph = ph0 + phl * s.to_f32() / segs.to_f32()
+            let dx = std.f32.sin(ph) * sr
+            let dz = std.f32.cos(ph) * sr
+            let p = v(cc.x + dx * r.x, cc.y + sy * r.y, cc.z + dz * r.z)
+            let n = v(dx / r.x, sy / r.y, dz / r.z).norm()
+            g.raw(p, n, col)
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for j in 0..rings {
+        for s in 0..segs {
+            let a = base + j.to_u32() * row + s.to_u32()
+            let b = a + row
+            g.tri(a, b, a + 1)
+            g.tri(a + 1, b, b + 1)
+        }
+    }
+}
+
+/// Full ellipsoid.
+pub fn sph(mut g: cityrender.mesh.Mesh, cc: cityrender.V3, r: cityrender.V3, rings: u64, segs: u64, col: cityrender.V3) {
+    ell(mut g, cc, r, rings, segs, 0.0, cityrender.PI, 0.0, cityrender.TAU, col)
+}
+
+/// Vertical (truncated) cone centred at cc (middle of the height), bottom radius rb, top radius rt.
+/// caps: 1 top, 2 bottom.
+pub fn tube(mut g: cityrender.mesh.Mesh, cc: cityrender.V3, rb: f32, rt: f32, h: f32, segs: u64, caps: u32, col: cityrender.V3) {
+    let base = g.vcount().to_u32()
+    let slope = (rb - rt) / h
+    let y0 = cc.y - h * 0.5
+    let y1 = cc.y + h * 0.5
+    for s in 0..(segs + 1) {
+        let ph = cityrender.TAU * s.to_f32() / segs.to_f32()
+        let sx = std.f32.sin(ph)
+        let sz = std.f32.cos(ph)
+        let n = v(sx, slope, sz).norm()
+        g.raw(v(cc.x + sx * rt, y1, cc.z + sz * rt), n, col)
+        g.raw(v(cc.x + sx * rb, y0, cc.z + sz * rb), n, col)
+    }
+    for s in 0..segs {
+        let a = base + (s * 2).to_u32()
+        g.tri(a, a + 1, a + 2)
+        g.tri(a + 2, a + 1, a + 3)
+    }
+    if (caps & 1) != 0 && rt > 0.0001 {
+        let up = v(0.0, 1.0, 0.0)
+        let ctr = g.raw(v(cc.x, y1, cc.z), up, col)
+        let ring = g.vcount().to_u32()
+        for s in 0..(segs + 1) {
+            let ph = cityrender.TAU * s.to_f32() / segs.to_f32()
+            g.raw(v(cc.x + std.f32.sin(ph) * rt, y1, cc.z + std.f32.cos(ph) * rt), up, col)
+        }
+        for s in 0..segs {
+            let k = ring + s.to_u32()
+            g.tri(ctr, k, k + 1)
+        }
+    }
+    if (caps & 2) != 0 && rb > 0.0001 {
+        let dn = v(0.0, -1.0, 0.0)
+        let ctr = g.raw(v(cc.x, y0, cc.z), dn, col)
+        let ring = g.vcount().to_u32()
+        for s in 0..(segs + 1) {
+            let ph = cityrender.TAU * s.to_f32() / segs.to_f32()
+            g.raw(v(cc.x + std.f32.sin(ph) * rb, y0, cc.z + std.f32.cos(ph) * rb), dn, col)
+        }
+        for s in 0..segs {
+            let k = ring + s.to_u32()
+            g.tri(ctr, k + 1, k)
+        }
+    }
+}
+
+/// Surface of revolution around +Y from a profile [r0, y0, r1, y1, ...] (bottom to top), azimuth
+/// ph0..ph0 + phl (0 = +Z). Smooth normals from the profile.
+pub fn lathe(mut g: cityrender.mesh.Mesh, pts: [f32], segs: u64, ph0: f32, phl: f32, col: cityrender.V3) {
+    let np = pts.len() / 2
+    if np < 2 { return }
+    let base = g.vcount().to_u32()
+    for k in 0..np {
+        let r = pts[k * 2]
+        let y = pts[k * 2 + 1]
+        // profile normal: average of the adjacent segment normals (dy, -dr)
+        let ka = if k == 0 { 0 } else { k - 1 }
+        let kb = if k + 1 >= np { np - 1 } else { k + 1 }
+        let dr = pts[kb * 2] - pts[ka * 2]
+        let dy = pts[kb * 2 + 1] - pts[ka * 2 + 1]
+        let ln = std.f32.sqrt(dr * dr + dy * dy) + 0.000001
+        let nr = dy / ln
+        let ny = -dr / ln
+        for s in 0..(segs + 1) {
+            let ph = ph0 + phl * s.to_f32() / segs.to_f32()
+            let sx = std.f32.sin(ph)
+            let sz = std.f32.cos(ph)
+            g.raw(v(sx * r, y, sz * r), v(sx * nr, ny, sz * nr).norm(), col)
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for k in 0..(np - 1) {
+        for s in 0..segs {
+            let a = base + k.to_u32() * row + s.to_u32()
+            let b = a + row
+            g.tri(a, a + 1, b)
+            g.tri(a + 1, b + 1, b)
+        }
+    }
+}
+
+/// Torus in the XY plane around the Z axis (like three.js TorusGeometry), arc from +X towards +Y.
+pub fn torus(mut g: cityrender.mesh.Mesh, rr: f32, r: f32, segs: u64, tsegs: u64, arc: f32, col: cityrender.V3) {
+    let base = g.vcount().to_u32()
+    for i in 0..(segs + 1) {
+        let u = arc * i.to_f32() / segs.to_f32()
+        let cu = std.f32.cos(u)
+        let su = std.f32.sin(u)
+        for j in 0..(tsegs + 1) {
+            let w = cityrender.TAU * j.to_f32() / tsegs.to_f32()
+            let cw = std.f32.cos(w)
+            let sw = std.f32.sin(w)
+            g.raw(v((rr + r * cw) * cu, (rr + r * cw) * su, r * sw), v(cw * cu, cw * su, sw), col)
+        }
+    }
+    let row = (tsegs + 1).to_u32()
+    for i in 0..segs {
+        for j in 0..tsegs {
+            let a = base + i.to_u32() * row + j.to_u32()
+            let b = a + row
+            g.tri(a, b, a + 1)
+            g.tri(b, b + 1, a + 1)
+        }
+    }
+}
+
+/// Box centred at the origin.
+pub fn cube(mut g: cityrender.mesh.Mesh, w: f32, h: f32, d: f32, col: cityrender.V3) {
+    g.box(v(-w * 0.5, -h * 0.5, -d * 0.5), v(w * 0.5, h * 0.5, d * 0.5), col)
+    // bottom face (Mesh.box omits it)
+    g.quad(v(-w * 0.5, -h * 0.5, -d * 0.5), v(w * 0.5, -h * 0.5, -d * 0.5), v(w * 0.5, -h * 0.5, d * 0.5), v(-w * 0.5, -h * 0.5, d * 0.5), col)
+}
+
+/// Flat triangle (pennant), double sided, in the XY plane.
+pub fn flag3(mut g: cityrender.mesh.Mesh, a: cityrender.V3, b: cityrender.V3, cc: cityrender.V3, col: cityrender.V3) {
+    let start = g.vcount()
+    g.tri3(a, b, cc, col)
+    double_side(mut g, start)
+}
+
+// =====================================================================================
+// The figure
+// =====================================================================================
+
+/// a0 for bone + part
+priv fn bp(bone: f32, part: u32) -> f32 { bone + 32.0 * part.to_f32() }
+
+priv fn sp(mut m: cityrender.mesh.Mesh, dl: f32, cc: cityrender.V3, r: cityrender.V3, rot: cityrender.V3, rings: u64, segs: u64, col: cityrender.V3, bone: f32, part: u32, slot: f32) {
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, zero(), r, rings, segs, col)
+    put(mut m, g, cc, rot, one(), bp(bone, part), slot)
+}
+
+priv fn cy(mut m: cityrender.mesh.Mesh, dl: f32, cc: cityrender.V3, rb: f32, rt: f32, h: f32, segs: u64, rot: cityrender.V3, col: cityrender.V3, bone: f32, part: u32, slot: f32) {
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, zero(), rb, rt, h, lod(segs, dl), 3, col)
+    put(mut m, g, cc, rot, one(), bp(bone, part), slot)
+}
+
+priv fn bx(mut m: cityrender.mesh.Mesh, dl: f32, cc: cityrender.V3, w: f32, h: f32, d: f32, rot: cityrender.V3, col: cityrender.V3, bone: f32, part: u32, slot: f32) {
+    let g = cityrender.mesh.Mesh.new()
+    cube(mut g, w, h, d, col)
+    put(mut m, g, cc, rot, one(), bp(bone, part), slot)
+}
+
+priv fn la(mut m: cityrender.mesh.Mesh, dl: f32, pts: [f32], segs: u64, ph0: f32, phl: f32, t: cityrender.V3, rot: cityrender.V3, col: cityrender.V3, two: bool, bone: f32, part: u32, slot: f32) {
+    let g = cityrender.mesh.Mesh.new()
+    lathe(mut g, pts, lod(segs, dl), ph0, phl, col)
+    if two { double_side(mut g, 0) }
+    put(mut m, g, t, rot, one(), bp(bone, part), slot)
+}
+
+priv fn to(mut m: cityrender.mesh.Mesh, dl: f32, cc: cityrender.V3, rr: f32, r: f32, segs: u64, tsegs: u64, arc: f32, rot: cityrender.V3, col: cityrender.V3, bone: f32, part: u32, slot: f32) {
+    let g = cityrender.mesh.Mesh.new()
+    torus(mut g, rr, r, lod(segs, dl), lod(tsegs, dl), arc, col)
+    put(mut m, g, cc, rot, one(), bp(bone, part), slot)
+}
+
+priv fn el(mut m: cityrender.mesh.Mesh, dl: f32, cc: cityrender.V3, r: cityrender.V3, th0: f32, th1: f32, ph0: f32, phl: f32, rot: cityrender.V3, rings: u64, segs: u64, col: cityrender.V3, two: bool, bone: f32, part: u32, slot: f32) {
+    let g = cityrender.mesh.Mesh.new()
+    ell(mut g, zero(), r, lod(rings, dl), lod(segs, dl), th0, th1, ph0, phl, col)
+    if two { double_side(mut g, 0) }
+    put(mut m, g, cc, rot, one(), bp(bone, part), slot)
+}
+
+/// z of the head-sphere surface at (x, y) in head space (y = 0 at the neck top, sphere centre at HR)
+priv fn zs(x: f32, y: f32) -> f32 {
+    std.f32.sqrt(cityrender.maxf(0.0, HR * HR - x * x - (y - HR) * (y - HR)))
+}
+
+/// head space → figure space (rest pose, head scale applied in the shader)
+priv fn hp(x: f32, y: f32, z: f32) -> cityrender.V3 { v(x, NECK + y, z) }
+
+/// three.js sphere phi (0 = -X, pi/2 = +Z) → our azimuth (0 = +Z, pi/2 = +X)
+priv fn tphi(phi: f32) -> f32 { phi - cityrender.PI * 0.5 }
+
+pub fn figure() -> cityrender.mesh.Mesh { figure_lod(1.0) }
+
+/// Level of detail of a segment count (dl = 1 full, 0.5 = the far / shadow figure).
+priv fn lod(n: u64, dl: f32) -> u64 {
+    if dl >= 0.999 { return n }
+    std.num.max(3, (n.to_f32() * dl + 0.5).to_u64())
+}
+
+/// The figure with every curved part tessellated at `dl` × the full detail. The low-detail figure
+/// (M_PERSON_LO) has the same parts, bones and slots, so the same shader and instances drive it.
+pub fn figure_lod(dl: f32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    build_legs(mut m, dl)
+    build_torso(mut m, dl)
+    build_arms(mut m, dl)
+    build_head(mut m, dl)
+    build_hair(mut m, dl)
+    build_beards(mut m, dl)
+    build_hats(mut m, dl)
+    if dl >= 0.5 { build_items(mut m, dl) }
+    m
+}
+
+priv fn build_legs(mut m: cityrender.mesh.Mesh, dl: f32) {
+    for side in 0..2 {
+        let sx: f32 = if side == 0 { -LEG_X } else { LEG_X }
+        let leg = if side == 0 { B_LEG_L } else { B_LEG_R }
+        let shin = if side == 0 { B_SHIN_L } else { B_SHIN_R }
+        // thigh (trousers or stockings under a dress), knee joint ball
+        sp(mut m, dl, v(sx, HIP - 0.038, 0.0), v(0.026, 0.05, 0.026), zero(), 5, 8, white(0.95), leg, PT_TROUSERS, S_PANTS)
+        sp(mut m, dl, v(sx, HIP - 0.04, 0.0), v(0.022, 0.048, 0.022), zero(), 4, 7, white(0.95), leg, PT_STOCKING, S_STOCK)
+        // shin
+        sp(mut m, dl, v(sx, KNEE - 0.03, 0.0), v(0.0235, 0.043, 0.0235), zero(), 5, 8, white(0.9), shin, PT_TROUSERS, S_PANTS)
+        sp(mut m, dl, v(sx, KNEE - 0.03, 0.0), v(0.021, 0.042, 0.021), zero(), 4, 7, white(0.92), shin, PT_STOCKING, S_STOCK)
+        // shoe: rounded, glossy dark leather
+        sp(mut m, dl, v(sx, 0.012, 0.016), v(0.028, 0.017, 0.043), zero(), 5, 8, white(1.0), shin, PT_ALL, S_SHOES)
+        cy(mut m, dl, v(sx, 0.003, 0.016), 0.03, 0.03, 0.006, 8, v(0.0, 0.0, 0.0), white(0.55), shin, PT_ALL, S_SHOES)
+    }
+}
+
+priv fn build_torso(mut m: cityrender.mesh.Mesh, dl: f32) {
+    let tb = B_TORSO
+    // ---- base torso: shirt (tunic) for men, blouse/top for dresses
+    let shirt: [f32; 14] = [0.0, 0.14, 0.058, 0.145, 0.062, 0.18, 0.06, 0.24, 0.052, 0.285, 0.024, 0.31, 0.0, 0.312]
+    la(mut m, dl, shirt, 14, 0.0, cityrender.TAU, zero(), zero(), white(1.0), false, tb, PT_SHIRT, S_SHIRT)
+    let top: [f32; 12] = [0.0, 0.16, 0.06, 0.165, 0.058, 0.23, 0.05, 0.285, 0.022, 0.31, 0.0, 0.312]
+    la(mut m, dl, top, 14, 0.0, cityrender.TAU, zero(), zero(), white(1.0), false, tb, PT_DRESSTOP, S_SHIRT)
+    // hips / trousers seat (body bone): covered by skirts for women
+    cy(mut m, dl, v(0.0, 0.15, 0.0), 0.057, 0.059, 0.04, 12, zero(), white(0.9), B_BODY, PT_TROUSERS, S_PANTS)
+    // belt + buckle
+    cy(mut m, dl, v(0.0, 0.165, 0.0), 0.0625, 0.0625, 0.02, 14, zero(), c(0x4a3020), tb, PT_BELT, S_FIXED)
+    bx(mut m, dl, v(0.0, 0.165, 0.063), 0.016, 0.016, 0.006, zero(), c(0x8a6a48), tb, PT_BELT, S_FIXED)
+    bx(mut m, dl, v(0.0, 0.165, 0.0635), 0.017, 0.017, 0.006, zero(), c(0xd2aa48), tb, PT_BUCKLE, S_FIXED)
+    // potbelly
+    sp(mut m, dl, v(0.0, 0.2, 0.022), v(0.0575, 0.05, 0.045), zero(), 6, 10, white(1.0), tb, PT_BELLY, S_SHIRT)
+    // ---- skirt (body bone) with hem shade, robe
+    let skirt: [f32; 10] = [0.0, 0.05, 0.088, 0.05, 0.078, 0.11, 0.06, 0.17, 0.0, 0.17]
+    la(mut m, dl, skirt, 16, 0.0, cityrender.TAU, zero(), zero(), white(1.0), false, B_BODY, PT_SKIRT, S_SKIRT)
+    let hem: [f32; 6] = [0.0, 0.048, 0.0905, 0.048, 0.0815, 0.095]
+    la(mut m, dl, hem, 16, 0.0, cityrender.TAU, zero(), zero(), white(0.78), false, B_BODY, PT_SKIRT, S_SKIRT)
+    let robe: [f32; 16] = [0.0, 0.0, 0.095, 0.0, 0.085, 0.08, 0.066, 0.17, 0.062, 0.24, 0.05, 0.29, 0.022, 0.312, 0.0, 0.315]
+    la(mut m, dl, robe, 16, 0.0, cityrender.TAU, zero(), zero(), white(1.0), false, tb, PT_ROBE, S_SHIRT)
+    cy(mut m, dl, v(0.0, 0.15, 0.0), 0.069, 0.064, 0.02, 12, zero(), c(0x4a3020), tb, PT_ROBE, S_FIXED)
+    // ---- bodice (Mieder) over a white blouse
+    let bod: [f32; 10] = [0.0628, 0.16, 0.0618, 0.2, 0.0602, 0.24, 0.0545, 0.272, 0.0, 0.272]
+    la(mut m, dl, bod, 14, 0.0, cityrender.TAU, zero(), zero(), white(1.0), false, tb, PT_BODICE, S_ACCENT)
+    let blouse: [f32; 10] = [0.0, 0.27, 0.0512, 0.27, 0.0505, 0.285, 0.023, 0.311, 0.0, 0.313]
+    la(mut m, dl, blouse, 14, 0.0, cityrender.TAU, zero(), zero(), c(0xf4f0e6), false, tb, PT_BODICE, S_FIXED)
+    for k in 0..3 {
+        let y = 0.2 + k.to_f32() * 0.025
+        bx(mut m, dl, v(0.0, y, 0.0618 - (y - 0.2) * 0.06), 0.018, 0.003, 0.004, zero(), c(0xe8e0d0), tb, PT_BODICE, S_FIXED)
+    }
+    // ---- vest (open front) with buttons
+    let vest: [f32; 10] = [0.0648, 0.165, 0.0635, 0.2, 0.0618, 0.24, 0.0548, 0.283, 0.035, 0.302]
+    la(mut m, dl, vest, 14, 0.3, cityrender.TAU - 0.6, zero(), zero(), white(1.0), true, tb, PT_VEST, S_ACCENT)
+    for k in 0..4 {
+        let y = 0.19 + k.to_f32() * 0.025
+        sp(mut m, dl, v(0.019, y, 0.0605 - (y - 0.19) * 0.06), v(0.0045, 0.0045, 0.0035), zero(), 3, 5, c(0xc8a048), tb, PT_VEST, S_FIXED)
+    }
+    // ---- coat (Rock): long, open front, collar
+    let coat: [f32; 14] = [0.075, 0.07, 0.071, 0.12, 0.067, 0.17, 0.066, 0.2, 0.0645, 0.24, 0.0565, 0.285, 0.03, 0.308]
+    la(mut m, dl, coat, 16, 0.32, cityrender.TAU - 0.64, zero(), zero(), white(1.0), true, tb, PT_COAT, S_ACCENT)
+    for k in 0..3 {
+        let y = 0.19 + k.to_f32() * 0.03
+        sp(mut m, dl, v(0.022, y, 0.0615), v(0.0055, 0.0055, 0.004), zero(), 3, 5, c(0xd2aa48), tb, PT_COAT, S_FIXED)
+    }
+    cy(mut m, dl, v(0.0, 0.306, 0.004), 0.03, 0.026, 0.014, 10, zero(), c(0xf3f0e6), tb, PT_COAT, S_FIXED)
+    // ---- winter cloak with folded hood
+    let cloak: [f32; 12] = [0.104, 0.075, 0.096, 0.13, 0.086, 0.2, 0.076, 0.26, 0.06, 0.295, 0.033, 0.316]
+    la(mut m, dl, cloak, 18, 0.42, cityrender.TAU - 0.84, zero(), zero(), white(1.0), true, tb, PT_CLOAK, S_ACCENT)
+    sp(mut m, dl, v(0.0, 0.3, -0.056), v(0.05, 0.027, 0.032), zero(), 5, 8, white(0.88), tb, PT_CLOAK, S_ACCENT)
+    // ---- aprons: dress apron (body bone, front), job apron (torso, bib)
+    let ap: [f32; 4] = [0.094, 0.085, 0.067, 0.172]
+    la(mut m, dl, ap, 8, -1.1, 2.2, zero(), zero(), white(1.0), true, B_BODY, PT_APRON, S_APRON)
+    cy(mut m, dl, v(0.0, 0.172, 0.0), 0.0625, 0.0625, 0.008, 14, zero(), white(0.95), tb, PT_APRON, S_APRON)
+    let jap: [f32; 8] = [0.069, 0.09, 0.066, 0.17, 0.065, 0.22, 0.059, 0.27]
+    la(mut m, dl, jap, 8, -1.15, 2.3, zero(), zero(), white(1.0), true, tb, PT_JOBAPRON, S_APRON)
+    // ---- suspenders (front + back), neckerchief, scarf, shawl
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -0.028 } else { 0.028 }
+        let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+        bx(mut m, dl, v(sx, 0.218, 0.0615), 0.011, 0.088, 0.005, v(0.08, 0.0, sgn * 0.06), c(0x4a3020), tb, PT_SUSP, S_FIXED)
+        bx(mut m, dl, v(sx, 0.218, -0.0615), 0.011, 0.088, 0.005, v(-0.08, 0.0, sgn * 0.06), c(0x4a3020), tb, PT_SUSP, S_FIXED)
+    }
+    to(mut m, dl, v(0.0, 0.304, 0.004), 0.027, 0.008, 12, 5, cityrender.TAU, v(cityrender.PI * 0.5 + 0.15, 0.0, 0.0), white(1.0), tb, PT_KERCH, S_ACCENT_B)
+    let kt = cityrender.mesh.Mesh.new()
+    flag3(mut kt, v(-0.02, 0.0, 0.0), v(0.02, 0.0, 0.0), v(0.0, -0.035, 0.0), white(0.95))
+    put(mut m, kt, v(0.0, 0.3, 0.03), v(-0.35, 0.0, 0.0), one(), bp(tb, PT_KERCH), S_ACCENT_B)
+    to(mut m, dl, v(0.0, 0.31, 0.002), 0.03, 0.011, 14, 6, cityrender.TAU, v(cityrender.PI * 0.5, 0.0, 0.0), white(1.0), tb, PT_SCARF, S_ACCENT_B)
+    bx(mut m, dl, v(0.02, 0.27, 0.056), 0.018, 0.06, 0.008, v(-0.15, 0.0, 0.12), white(0.92), tb, PT_SCARF, S_ACCENT_B)
+    let sh: [f32; 6] = [0.075, 0.25, 0.062, 0.285, 0.0305, 0.315]
+    la(mut m, dl, sh, 16, 0.0, cityrender.TAU, zero(), zero(), white(1.0), true, tb, PT_SHAWL, S_ACCENT)
+    let shp = cityrender.mesh.Mesh.new()
+    flag3(mut shp, v(-0.05, 0.0, 0.0), v(0.05, 0.0, 0.0), v(0.0, -0.075, 0.0), white(0.92))
+    put(mut m, shp, v(0.0, 0.272, -0.06), v(0.25, 0.0, 0.0), one(), bp(tb, PT_SHAWL), S_ACCENT)
+    // neck
+    cy(mut m, dl, v(0.0, 0.318, 0.0), 0.024, 0.022, 0.03, 8, zero(), white(0.92), tb, PT_ALL, S_SKIN)
+    // ---- bench for seated poses (root bone: stays on the ground)
+    bx(mut m, dl, v(0.0, 0.085, -0.02), 0.26, 0.018, 0.1, zero(), c(0x8a5d38), B_ROOT, PT_SEAT, S_FIXED)
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -0.1 } else { 0.1 }
+        bx(mut m, dl, v(sx, 0.038, -0.02), 0.018, 0.076, 0.085, zero(), c(0x6b4426), B_ROOT, PT_SEAT, S_FIXED)
+    }
+}
+
+priv fn build_arms(mut m: cityrender.mesh.Mesh, dl: f32) {
+    for side in 0..2 {
+        let sx: f32 = if side == 0 { -SH_X } else { SH_X }
+        let arm = if side == 0 { B_ARM_L } else { B_ARM_R }
+        let fore = if side == 0 { B_FORE_L } else { B_FORE_R }
+        // shoulder ball + upper arm (sleeve)
+        sp(mut m, dl, v(sx, SH_Y - 0.004, 0.0), v(0.0245, 0.027, 0.0245), zero(), 5, 8, white(1.0), arm, PT_ALL, S_SLEEVE)
+        sp(mut m, dl, v(sx, SH_Y - 0.03, 0.0), v(0.0215, 0.041, 0.0215), zero(), 5, 8, white(0.96), arm, PT_ALL, S_SLEEVE)
+        // forearm (sleeve or rolled up: skin), cuff, mitten hand with thumb
+        sp(mut m, dl, v(sx, ELBOW - 0.024, 0.0), v(0.0195, 0.036, 0.0195), zero(), 5, 8, white(0.95), fore, PT_ALL, S_FORE)
+        cy(mut m, dl, v(sx, ELBOW - 0.046, 0.0), 0.0205, 0.0215, 0.009, 8, zero(), white(0.82), fore, PT_ALL, S_FORE)
+        sp(mut m, dl, v(sx, ELBOW - 0.062, 0.002), v(0.0205, 0.0236, 0.019), zero(), 5, 8, white(1.0), fore, PT_ALL, S_SKIN)
+        let tx: f32 = if side == 0 { 0.004 } else { -0.004 }
+        sp(mut m, dl, v(sx + tx, ELBOW - 0.055, 0.017), v(0.009, 0.0115, 0.009), zero(), 3, 5, white(0.96), fore, PT_ALL, S_SKIN)
+    }
+}
+
+priv fn build_head(mut m: cityrender.mesh.Mesh, dl: f32) {
+    let hb = B_HEAD
+    let hr = HR
+    // skull + soft jaw / chubby cheeks, ears
+    sp(mut m, dl, hp(0.0, hr, 0.0), v(hr * 1.02, hr * 0.98, hr), zero(), 12, 18, white(1.0), hb, PT_ALL, S_SKIN)
+    sp(mut m, dl, hp(0.0, hr * 0.62, hr * 0.22), v(hr * 0.65, hr * 0.56, hr * 0.62), zero(), 8, 12, white(1.0), hb, PT_ALL, S_SKIN)
+    for s in 0..2 {
+        let sg: f32 = if s == 0 { -1.0 } else { 1.0 }
+        sp(mut m, dl, hp(sg * hr * 0.99, hr - 0.004, 0.0), v(0.007, 0.0145, 0.0115), zero(), 4, 6, white(0.94), hb, PT_ALL, S_SKIN)
+    }
+    // noses: button, long, broad, pointed
+    let ny = hr - 0.014
+    sp(mut m, dl, hp(0.0, ny, zs(0.0, ny) - 0.0025), v(0.0095, 0.0095, 0.0095), zero(), 4, 7, white(1.0), hb, PT_NOSE0, S_NOSE)
+    sp(mut m, dl, hp(0.0, ny + 0.002, zs(0.0, ny) - 0.001), v(0.0068, 0.0125, 0.0075), v(1.25, 0.0, 0.0), 4, 6, white(1.0), hb, PT_NOSE0 + 1, S_NOSE)
+    sp(mut m, dl, hp(0.0, ny, zs(0.0, ny) - 0.002), v(0.0143, 0.0099, 0.0104), zero(), 4, 7, white(1.0), hb, PT_NOSE0 + 2, S_NOSE)
+    sp(mut m, dl, hp(0.0, ny - 0.002, zs(0.0, ny) - 0.0015), v(0.0072, 0.0089, 0.0106), zero(), 4, 7, white(1.0), hb, PT_NOSE0 + 3, S_NOSE)
+    // rosy cheeks
+    for s in 0..2 {
+        let sg: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let cyy = hr - 0.019
+        sp(mut m, dl, hp(sg * 0.043, cyy, zs(0.043, cyy) - 0.0045), v(0.0144, 0.0078, 0.005), v(0.0, sg * 0.55, 0.0), 4, 7, white(1.0), hb, PT_ALL, S_BLUSH)
+    }
+    // eyes: big dark ellipsoids with two catch-lights; female lash flick
+    let ey = hr - 0.002
+    let ex = 0.0275
+    let ez = zs(ex, ey) - 0.0042
+    for s in 0..2 {
+        let sg: f32 = if s == 0 { -1.0 } else { 1.0 }
+        sp(mut m, dl, hp(sg * ex, ey, ez), v(0.0122, 0.0158, 0.005), v(0.0, sg * 0.38, 0.0), 6, 10, white(1.0), B_EYES, PT_ALL, S_EYE)
+        sp(mut m, dl, hp(sg * ex + 0.0036, ey + 0.0052, ez + 0.0046), v(0.0042, 0.0042, 0.0019), zero(), 3, 5, c(0xffffff), B_EYES, PT_ALL, S_FIXED)
+        sp(mut m, dl, hp(sg * ex - 0.0035, ey - 0.0058, ez + 0.0046), v(0.002, 0.002, 0.001), zero(), 2, 4, c(0xf4f0ff), B_EYES, PT_ALL, S_FIXED)
+        sp(mut m, dl, hp(sg * (ex + 0.0112), ey + 0.0098, ez - 0.002), v(0.0016, 0.0045, 0.0016), v(0.0, sg * 0.6, sg * -0.9), 2, 4, c(0x2a1a16), B_EYES, PT_LASH, S_FIXED)
+    }
+    // brows
+    let by = hr + 0.021
+    let bz = zs(ex, by) - 0.002
+    sp(mut m, dl, hp(-ex, by, bz), v(0.0115, 0.0042, 0.0042), v(0.0, -0.38, 0.0), 3, 6, white(1.0), B_BROW_L, PT_ALL, S_HAIR_D)
+    sp(mut m, dl, hp(ex, by, bz), v(0.0115, 0.0042, 0.0042), v(0.0, 0.38, 0.0), 3, 6, white(1.0), B_BROW_R, PT_ALL, S_HAIR_D)
+    // mouth: half torus (smile at full bend), open mouth disc
+    let my = hr - 0.031
+    let mz = zs(0.0, my) - 0.0012
+    to(mut m, dl, hp(0.0, my + 0.007, mz), 0.0125, 0.0036, 10, 5, cityrender.PI, v(0.0, 0.0, cityrender.PI), white(1.0), B_MOUTH, PT_ALL, S_LIPS)
+    sp(mut m, dl, hp(0.0, my, mz - 0.0015), v(0.0095, 0.0075, 0.0035), zero(), 4, 8, c(0x4a1414), B_MOUTH_O, PT_ALL, S_FIXED)
+    // glasses
+    for s in 0..2 {
+        let sg: f32 = if s == 0 { -1.0 } else { 1.0 }
+        to(mut m, dl, hp(sg * 0.025, ey, ez + 0.007), 0.0125, 0.0018, 12, 3, cityrender.TAU, zero(), c(0x3a3028), hb, PT_GLASSES, S_FIXED)
+    }
+    cy(mut m, dl, hp(0.0, ey + 0.004, ez + 0.008), 0.0015, 0.0015, 0.024, 4, v(0.0, 0.0, cityrender.PI * 0.5), c(0x3a3028), hb, PT_GLASSES, S_FIXED)
+}
+
+/// Hair cap (three.js capHair): sphere cap k * HR, polar 0..theta*pi, tilted by `tilt` about X.
+priv fn cap_hair(mut m: cityrender.mesh.Mesh, dl: f32, part: u32, k: f32, tilt: f32, theta: f32, slot: f32) {
+    let hr = HR
+    el(mut m, dl, hp(0.0, hr + 0.004, -0.008), v(hr * k, hr * k, hr * k), 0.0, cityrender.PI * theta, 0.0, cityrender.TAU, v(tilt, 0.0, 0.0), 7, 18, white(1.0), true, B_HEAD, part, slot)
+    if theta > 0.4 {
+        // fuller back of the head
+        el(mut m, dl, hp(0.0, hr + 0.002, -0.004), v(hr * k * 0.98, hr * k * 0.98, hr * k * 0.98), cityrender.PI * 0.3, cityrender.PI * 0.75, tphi(cityrender.PI * 0.95), cityrender.PI * 1.1, zero(), 5, 12, white(0.94), true, B_HEAD, part, slot)
+    }
+}
+
+priv fn part_line(mut m: cityrender.mesh.Mesh, dl: f32, part: u32, x: f32) {
+    sp(mut m, dl, hp(x, HR * 2.07, -0.01), v(0.0024, 0.0024, HR * 0.4), v(0.25, 0.0, 0.0), 2, 5, white(1.0), B_HEAD, part, S_HAIR_D)
+}
+
+priv fn side_vol(mut m: cityrender.mesh.Mesh, dl: f32, part: u32, back: f32) {
+    let hr = HR
+    el(mut m, dl, hp(0.0, hr + 0.002, -0.006), v(hr * 1.1, hr * 1.1, hr * 1.1), cityrender.PI * 0.25, cityrender.PI * 0.8, tphi(cityrender.PI * (0.92 - back)), cityrender.PI * (1.16 + back * 2.0), zero(), 6, 14, white(0.96), true, B_HEAD, part, S_HAIR)
+}
+
+priv fn braid_chain(mut m: cityrender.mesh.Mesh, dl: f32, part: u32, a: cityrender.V3, b: cityrender.V3, n: u64, rad: f32) {
+    for i in 0..n {
+        let t = i.to_f32() / (n - 1).to_f32()
+        let p = a.lerp(b, t)
+        let r = rad * (1.0 - t * 0.3)
+        let slot = if i % 2 == 1 { S_HAIR_D } else { S_HAIR }
+        sp(mut m, dl, hp(p.x, p.y, p.z), v(r, r * 1.25, r), zero(), 4, 7, white(1.0), B_HEAD, part, slot)
+    }
+    sp(mut m, dl, hp(b.x, b.y - rad * 0.9, b.z), v(rad * 1.1, rad * 0.5, rad * 0.55), zero(), 3, 6, white(1.0), B_HEAD, part, S_ACCENT_B)
+}
+
+priv fn build_hair(mut m: cityrender.mesh.Mesh, dl: f32) {
+    let hr = HR
+    let hd = B_HEAD
+    let pi = cityrender.PI
+    // short
+    let p = PT_HAIR0 + H_SHORT
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    part_line(mut m, dl, p, 0.018)
+    // side part + swoop
+    let p = PT_HAIR0 + H_SIDE
+    cap_hair(mut m, dl, p, 1.09, -0.25, 0.55, S_HAIR)
+    part_line(mut m, dl, p, 0.025)
+    sp(mut m, dl, hp(-0.018, hr * 1.62, hr * 0.55), v(0.061, 0.021, 0.038), v(-0.55, 0.0, -0.45), 5, 9, white(1.0), hd, p, S_HAIR)
+    // tousled
+    let p = PT_HAIR0 + H_TOUSLED
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    for i in 0..6 {
+        let a = cityrender.hash1(i.to_u32() + 11) * cityrender.TAU
+        let slot = if i % 2 == 1 { S_HAIR_D } else { S_HAIR }
+        sp(mut m, dl, hp(std.f32.cos(a) * 0.035, hr * 1.78 + cityrender.hash1(i.to_u32() + 41) * 0.01, std.f32.sin(a) * 0.03 - 0.005), v(0.022, 0.022, 0.022), zero(), 4, 7, white(1.0), hd, p, slot)
+    }
+    // curly
+    let p = PT_HAIR0 + H_CURLY
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    for i in 0..16 {
+        let a = i.to_f32() / 16.0 * cityrender.TAU + cityrender.hash1(i.to_u32() + 3) * 0.3
+        let e = 0.25 + (i % 3).to_f32() * 0.33
+        let slot = if i % 3 == 0 { S_HAIR_D } else { S_HAIR }
+        sp(mut m, dl, hp(std.f32.cos(a) * std.f32.cos(e) * hr, hr * 1.04 + std.f32.sin(e) * hr * 0.95, std.f32.sin(a) * std.f32.cos(e) * hr - 0.012), v(0.0155, 0.0155, 0.0155), zero(), 4, 7, white(1.0), hd, p, slot)
+    }
+    // long
+    let p = PT_HAIR0 + H_LONG
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr * 0.82, -0.03), v(hr * 1.05, hr * 1.17, hr * 0.73), zero(), 8, 12, white(0.94), hd, p, S_HAIR)
+    // ponytail
+    let p = PT_HAIR0 + H_PONY
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr * 0.45, -hr * 1.02), v(0.013, 0.038, 0.013), v(0.25, 0.0, 0.0), 5, 7, white(0.95), hd, p, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr * 0.78, -hr * 1.0), v(0.011, 0.011, 0.011), zero(), 3, 5, c(0x2a2020), hd, p, S_FIXED)
+    // bowl, receding
+    cap_hair(mut m, dl, PT_HAIR0 + H_BOWL, 1.09, 0.0, 0.6, S_HAIR)
+    cap_hair(mut m, dl, PT_HAIR0 + H_RECEDING, 1.06, -0.75, 0.5, S_HAIR)
+    // bald: a horseshoe ring of hair at the back
+    el(mut m, dl, hp(0.0, hr, 0.0), v(hr * 1.05, hr * 1.05, hr * 1.05), pi * 0.45, pi * 0.7, pi * 0.6, pi * 0.8, zero(), 3, 10, white(1.0), true, hd, PT_HAIR0 + H_BALD, S_HAIR)
+    // bun
+    let p = PT_HAIR0 + H_BUN
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr + 0.03, -hr * 0.95), v(0.036, 0.036, 0.036), zero(), 6, 10, white(1.0), hd, p, S_HAIR)
+    to(mut m, dl, hp(0.0, hr + 0.035, -hr * 0.9), 0.03, 0.006, 12, 4, cityrender.TAU, v(0.4, 0.0, 0.0), white(1.0), hd, p, S_HAIR_D)
+    // single braid
+    let p = PT_HAIR0 + H_BRAID
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    braid_chain(mut m, dl, p, v(0.0, hr * 0.95, -hr * 0.98), v(0.0, -0.03, -hr * 0.95), 8, 0.017)
+    // two braids
+    let p = PT_HAIR0 + H_TWOBRAIDS
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    part_line(mut m, dl, p, 0.0)
+    braid_chain(mut m, dl, p, v(-hr * 0.9, hr * 0.8, -0.012), v(-hr * 0.95, -0.045, 0.008), 7, 0.0145)
+    braid_chain(mut m, dl, p, v(hr * 0.9, hr * 0.8, -0.012), v(hr * 0.95, -0.045, 0.008), 7, 0.0145)
+    // crown braid
+    let p = PT_HAIR0 + H_CROWN
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    to(mut m, dl, hp(0.0, hr * 1.45, -0.012), hr * 0.86, 0.017, 22, 6, cityrender.TAU, v(pi * 0.5 + 0.3, 0.0, 0.0), white(0.9), hd, p, S_HAIR_D)
+    // loose long + ribbon band
+    let p = PT_HAIR0 + H_LOOSE
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr * 0.75, -0.032), v(hr * 1.08, hr * 1.32, hr * 0.73), zero(), 8, 12, white(0.94), hd, p, S_HAIR)
+    to(mut m, dl, hp(0.0, hr * 1.2, 0.0), hr * 1.05, 0.006, 16, 4, pi, v(-0.4, 0.0, 0.0), white(1.0), hd, p, S_ACCENT_B)
+    // bonnet (cloth cap) with a bow under the chin
+    let p = PT_HAIR0 + H_BONNET
+    cap_hair(mut m, dl, p, 1.06, -0.25, 0.5, S_HAIR)
+    el(mut m, dl, hp(0.0, hr + 0.004, -0.008), v(hr * 1.15, hr * 1.15, hr * 1.15), 0.0, pi * 0.55, 0.0, cityrender.TAU, v(-0.55, 0.0, 0.0), 7, 18, white(1.0), true, hd, p, S_BONNET)
+    to(mut m, dl, hp(0.0, hr + 0.004, -0.008), hr * 1.14, 0.006, 20, 4, cityrender.TAU, v(pi * 0.5 - 0.55 + 0.25, 0.0, 0.0), white(0.86), hd, p, S_BONNET)
+    sp(mut m, dl, hp(0.0, 0.004, hr * 0.62), v(0.0176, 0.0088, 0.0088), zero(), 3, 6, white(1.0), hd, p, S_BONNET)
+    // kerchief (headscarf) with knot at the back
+    let p = PT_HAIR0 + H_KERCHIEF
+    cap_hair(mut m, dl, p, 1.05, -0.25, 0.55, S_HAIR)
+    el(mut m, dl, hp(0.0, hr + 0.005, -0.01), v(hr * 1.12, hr * 1.12, hr * 1.12), 0.0, pi * 0.55, 0.0, cityrender.TAU, v(-0.2, 0.0, 0.0), 7, 18, white(1.0), true, hd, p, S_ACCENT_B)
+    sp(mut m, dl, hp(0.0, hr - 0.03, -hr * 0.97), v(0.018, 0.038, 0.018), v(0.4, 0.0, 0.0), 4, 7, white(0.92), hd, p, S_ACCENT_B)
+    // toddler tuft
+    let p = PT_HAIR0 + H_TUFT
+    cap_hair(mut m, dl, p, 1.04, -0.3, 0.32, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr * 2.05, 0.01), v(0.008, 0.018, 0.008), v(0.4, 0.0, 0.0), 3, 5, white(1.0), hd, p, S_HAIR)
+    // spiky
+    let p = PT_HAIR0 + H_SPIKY
+    cap_hair(mut m, dl, p, 1.07, -0.25, 0.55, S_HAIR)
+    for i in 0..7 {
+        let a = i.to_f32() / 7.0 * cityrender.TAU + cityrender.hash1(i.to_u32() + 77) * 0.4
+        let g = cityrender.mesh.Mesh.new()
+        g.cone(v(0.0, -0.02, 0.0), 0.014, 0.04, 5, white(1.0), white(1.0))
+        let slot = if i % 2 == 1 { S_HAIR_D } else { S_HAIR }
+        put(mut m, g, hp(std.f32.cos(a) * 0.03, hr * 1.95, std.f32.sin(a) * 0.03 + 0.005), v(std.f32.sin(a) * 0.5, 0.0, -std.f32.cos(a) * 0.5), one(), bp(hd, p), slot)
+    }
+    // bob
+    let p = PT_HAIR0 + H_BOB
+    cap_hair(mut m, dl, p, 1.09, -0.25, 0.55, S_HAIR)
+    side_vol(mut m, dl, p, 0.3)
+    sp(mut m, dl, hp(0.0, hr * 1.6, hr * 0.5), v(0.0576, 0.0144, 0.0288), v(-0.5, 0.0, 0.0), 5, 9, white(1.0), hd, p, S_HAIR)
+    // puffs with ribbons
+    let p = PT_HAIR0 + H_PUFFS
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    part_line(mut m, dl, p, 0.0)
+    for s in 0..2 {
+        let sg: f32 = if s == 0 { -1.0 } else { 1.0 }
+        sp(mut m, dl, hp(sg * hr, hr * 1.25, -0.012), v(0.03, 0.03, 0.03), zero(), 6, 9, white(1.0), hd, p, S_HAIR)
+        sp(mut m, dl, hp(sg * hr * 0.86, hr * 1.36, 0.0), v(0.0176, 0.0077, 0.0088), zero(), 3, 6, white(1.0), hd, p, S_ACCENT_B)
+    }
+    // wavy
+    let p = PT_HAIR0 + H_WAVY
+    cap_hair(mut m, dl, p, 1.09, -0.25, 0.55, S_HAIR)
+    side_vol(mut m, dl, p, 0.45)
+    for i in 0..7 {
+        let a = pi * (1.15 + i.to_f32() * 0.1)
+        let slot = if i % 2 == 1 { S_HAIR_D } else { S_HAIR }
+        sp(mut m, dl, hp(std.f32.cos(a) * hr * 0.9, hr * 0.35 - (i % 3).to_f32() * 0.008, std.f32.sin(a) * hr * 0.6 - 0.02), v(0.028, 0.028, 0.028), zero(), 4, 7, white(1.0), hd, p, slot)
+    }
+    // topknot
+    let p = PT_HAIR0 + H_TOPKNOT
+    cap_hair(mut m, dl, p, 1.07, -0.25, 0.55, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr * 2.08, -0.01), v(0.03, 0.03, 0.03), zero(), 6, 9, white(1.0), hd, p, S_HAIR)
+    to(mut m, dl, hp(0.0, hr * 2.0, -0.01), 0.022, 0.005, 12, 4, cityrender.TAU, v(pi * 0.5, 0.0, 0.0), white(1.0), hd, p, S_HAIR_D)
+    // fringe
+    let p = PT_HAIR0 + H_FRINGE
+    cap_hair(mut m, dl, p, 1.08, -0.25, 0.55, S_HAIR)
+    sp(mut m, dl, hp(0.0, hr * 1.66, hr * 0.5), v(0.054, 0.0168, 0.034), v(-0.45, 0.0, 0.2), 5, 9, white(1.0), hd, p, S_HAIR)
+}
+
+priv fn build_beards(mut m: cityrender.mesh.Mesh, dl: f32) {
+    let hr = HR
+    let hd = B_HEAD
+    let my = hr - 0.031
+    // 1 moustache, 2 full, 3 short, 4 goatee, 5 chops
+    for b in 1..5 {
+        let p = PT_BEARD0 + b.to_u32()
+        if b == 1 || b == 2 || b == 3 || b == 4 {
+            for s in 0..2 {
+                let sg: f32 = if s == 0 { -1.0 } else { 1.0 }
+                sp(mut m, dl, hp(sg * 0.0115, my + 0.011, zs(0.012, my + 0.011) - 0.001), v(0.0062, 0.0145, 0.0062), v(0.0, sg * 0.35, cityrender.PI * 0.5 + sg * 0.32), 3, 6, white(1.0), hd, p, S_HAIR_D)
+            }
+        }
+    }
+    let pf = PT_BEARD0 + 2
+    el(mut m, dl, hp(0.0, hr, 0.002), v(hr * 1.035, hr * 1.035, hr * 1.035 * 1.02), cityrender.PI * 0.55, cityrender.PI * 0.95, tphi(cityrender.PI * 0.5 - 1.25), 2.5, zero(), 5, 12, white(1.0), true, hd, pf, S_HAIR_D)
+    sp(mut m, dl, hp(0.0, hr - 0.072, hr * 0.5), v(0.0345, 0.03, 0.0225), v(-0.2, 0.0, 0.0), 5, 8, white(0.95), hd, pf, S_HAIR_D)
+    let ps = PT_BEARD0 + 3
+    el(mut m, dl, hp(0.0, hr, 0.002), v(hr * 1.03, hr * 1.03, hr * 1.03), cityrender.PI * 0.55, cityrender.PI * 0.95, tphi(cityrender.PI * 0.5 - 1.25), 2.5, zero(), 5, 12, white(0.95), true, hd, ps, S_HAIR_D)
+    let pg = PT_BEARD0 + 4
+    sp(mut m, dl, hp(0.0, my - 0.024, zs(0.0, my - 0.02) - 0.004), v(0.016, 0.0208, 0.0128), zero(), 4, 7, white(1.0), hd, pg, S_HAIR_D)
+    let pc = PT_BEARD0 + 5
+    for s in 0..2 {
+        let sg: f32 = if s == 0 { -1.0 } else { 1.0 }
+        sp(mut m, dl, hp(sg * 0.058, hr - 0.02, 0.032), v(0.012, 0.028, 0.018), zero(), 4, 7, white(1.0), hd, pc, S_HAIR_D)
+    }
+}
+
+priv fn build_hats(mut m: cityrender.mesh.Mesh, dl: f32) {
+    let hr = HR
+    let hd = B_HEAD
+    let pi = cityrender.PI
+    let h = hr * 1.6
+    // felt hat: brim, tapered crown, dark band
+    let p = PT_HAT0 + HAT_FELT
+    cy(mut m, dl, hp(0.0, h, 0.0), 0.1, 0.1, 0.012, 18, zero(), white(0.95), hd, p, S_HAT)
+    cy(mut m, dl, hp(0.0, h + 0.036, 0.0), 0.066, 0.056, 0.07, 16, zero(), white(1.0), hd, p, S_HAT)
+    cy(mut m, dl, hp(0.0, h + 0.012, 0.0), 0.0668, 0.0665, 0.013, 16, zero(), white(0.45), hd, p, S_HAT)
+    // straw hat: wide brim, round crown, band
+    let p = PT_HAT0 + HAT_STRAW
+    cy(mut m, dl, hp(0.0, h, 0.0), 0.13, 0.13, 0.01, 22, v(0.05, 0.0, 0.0), white(0.95), hd, p, S_HAT)
+    el(mut m, dl, hp(0.0, h + 0.004, 0.0), v(0.066, 0.042, 0.066), 0.0, pi * 0.5, 0.0, cityrender.TAU, zero(), 5, 16, white(1.0), false, hd, p, S_HAT)
+    cy(mut m, dl, hp(0.0, h + 0.01, 0.0), 0.0675, 0.0675, 0.012, 16, zero(), c(0x8a2e24), hd, p, S_FIXED)
+    // baker's cap: puffy white
+    let p = PT_HAT0 + HAT_BAKER
+    cy(mut m, dl, hp(0.0, hr * 1.62, 0.0), 0.075, 0.075, 0.03, 16, zero(), white(0.93), hd, p, S_HAT)
+    sp(mut m, dl, hp(0.0, hr * 1.62 + 0.045, 0.0), v(0.088, 0.048, 0.088), zero(), 6, 14, white(1.0), hd, p, S_HAT)
+    // soft cap with a short peak
+    let p = PT_HAT0 + HAT_CAP
+    el(mut m, dl, hp(0.0, hr + 0.006, -0.004), v(hr * 1.12, hr * 1.0, hr * 1.14), 0.0, pi * 0.5, 0.0, cityrender.TAU, v(-0.1, 0.0, 0.0), 6, 16, white(1.0), true, hd, p, S_HAT)
+    cy(mut m, dl, hp(0.0, hr * 1.36, 0.06), 0.045, 0.045, 0.006, 12, v(0.12, 0.0, 0.0), white(0.85), hd, p, S_HAT)
+    // hunter: green hat with a feather
+    let p = PT_HAT0 + HAT_HUNTER
+    cy(mut m, dl, hp(0.0, h, 0.0), 0.088, 0.088, 0.01, 16, zero(), white(0.95), hd, p, S_HAT)
+    cy(mut m, dl, hp(0.0, h + 0.03, 0.0), 0.06, 0.045, 0.06, 12, zero(), white(1.0), hd, p, S_HAT)
+    sp(mut m, dl, hp(0.05, h + 0.06, -0.01), v(0.006, 0.04, 0.006), v(0.0, 0.0, -0.7), 3, 5, c(0xc84a2a), hd, p, S_FIXED)
+    // wide dark hat (watchman, carpenter, philosopher)
+    let p = PT_HAT0 + HAT_WIDE
+    cy(mut m, dl, hp(0.0, hr * 1.55, 0.0), 0.145, 0.145, 0.01, 22, zero(), white(0.95), hd, p, S_HAT)
+    cy(mut m, dl, hp(0.0, hr * 1.55 + 0.035, 0.0), 0.07, 0.06, 0.07, 16, zero(), white(1.0), hd, p, S_HAT)
+    // miner's hood with a long tip falling back
+    let p = PT_HAT0 + HAT_HOOD
+    el(mut m, dl, hp(0.0, hr, -0.005), v(hr * 1.14, hr * 1.14, hr * 1.14), 0.0, pi * 0.58, 0.0, cityrender.TAU, v(-0.15, 0.0, 0.0), 7, 16, white(1.0), true, hd, p, S_HAT)
+    let g = cityrender.mesh.Mesh.new()
+    g.cone(v(0.0, -0.08, 0.0), 0.04, 0.16, 8, white(1.0), white(0.9))
+    put(mut m, g, hp(0.0, hr * 1.7, -0.07), v(-1.1, 0.0, 0.0), one(), bp(hd, p), S_HAT)
+    // beret / soft woollen cap
+    let p = PT_HAT0 + HAT_BERET
+    sp(mut m, dl, hp(0.012, hr * 1.62, 0.0), v(0.09, 0.03, 0.09), v(0.0, 0.0, 0.12), 5, 16, white(1.0), hd, p, S_HAT)
+    cy(mut m, dl, hp(0.0, hr * 1.52, 0.0), 0.074, 0.074, 0.014, 16, zero(), white(0.8), hd, p, S_HAT)
+}
+
+/// One hand item: geometry in hand space (grip at the origin, shaft along +Y), placed in the
+/// forearm frame of the given hand.
+priv fn item_put(mut m: cityrender.mesh.Mesh, dl: f32, g: cityrender.mesh.Mesh, code: u32, right: bool, rot: cityrender.V3) {
+    let sx: f32 = if right { SH_X } else { -SH_X }
+    let bone = if right { B_ITEM_R } else { B_ITEM_L }
+    // the fist sits at the end of the forearm; tools stick out forwards from the fist
+    put(mut m, g, v(sx, ELBOW - 0.062, 0.012), rot, one(), bp(bone, code), S_FIXED)
+}
+
+priv fn load_put(mut m: cityrender.mesh.Mesh, dl: f32, g: cityrender.mesh.Mesh, code: u32, t: cityrender.V3, rot: cityrender.V3) {
+    put(mut m, g, t, rot, one(), bp(B_LOAD, code), S_FIXED)
+}
+
+priv fn build_items(mut m: cityrender.mesh.Mesh, dl: f32) {
+    let wood = c(0x7a5634)
+    let iron = c(0x9aa0a8)
+    let dark = c(0x2a2420)
+    let fwd = v(1.35, 0.0, 0.0)
+    // hoe
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.08, 0.0), 0.006, 0.006, 0.32, lod(5, dl), 3, wood)
+    g.box(v(-0.025, 0.23, -0.004), v(0.025, 0.242, 0.04), iron)
+    item_put(mut m, dl, g, I_HOE, true, fwd)
+    // axe
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.06, 0.0), 0.007, 0.007, 0.2, lod(5, dl), 3, wood)
+    g.box(v(-0.005, 0.13, -0.004), v(0.005, 0.17, 0.045), iron)
+    item_put(mut m, dl, g, I_AXE, true, fwd)
+    // pick
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.07, 0.0), 0.007, 0.007, 0.22, lod(5, dl), 3, wood)
+    let hd = cityrender.mesh.Mesh.new()
+    tube(mut hd, zero(), 0.008, 0.003, 0.14, lod(5, dl), 3, iron)
+    put(mut g, hd, v(0.0, 0.18, 0.0), v(cityrender.PI * 0.5, 0.0, 0.0), one(), 0.0, 0.0)
+    item_put(mut m, dl, g, I_PICK, true, fwd)
+    // shovel
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.08, 0.0), 0.006, 0.006, 0.3, lod(5, dl), 3, wood)
+    g.box(v(-0.025, 0.22, -0.005), v(0.025, 0.29, 0.005), iron)
+    item_put(mut m, dl, g, I_SHOVEL, true, fwd)
+    // sickle
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.03, 0.0), 0.007, 0.007, 0.07, lod(5, dl), 3, wood)
+    let bl = cityrender.mesh.Mesh.new()
+    torus(mut bl, 0.045, 0.005, lod(10, dl), lod(4, dl), cityrender.PI * 1.1, iron)
+    put(mut g, bl, v(0.04, 0.075, 0.0), v(0.0, 0.0, -0.3), one(), 0.0, 0.0)
+    item_put(mut m, dl, g, I_SICKLE, true, fwd)
+    // saw
+    let g = cityrender.mesh.Mesh.new()
+    cube(mut g, 0.03, 0.03, 0.014, wood)
+    g.box(v(-0.012, 0.012, -0.002), v(0.012, 0.18, 0.002), iron)
+    item_put(mut m, dl, g, I_SAW, true, fwd)
+    // hammer
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.05, 0.0), 0.007, 0.007, 0.13, lod(5, dl), 3, wood)
+    g.box(v(-0.025, 0.115, -0.012), v(0.025, 0.14, 0.012), c(0x5a5e66))
+    item_put(mut m, dl, g, I_HAMMER, true, fwd)
+    // tongs (left) with a glowing workpiece
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(-0.006, 0.07, 0.0), 0.004, 0.004, 0.16, lod(4, dl), 3, iron)
+    tube(mut g, v(0.006, 0.07, 0.0), 0.004, 0.004, 0.16, lod(4, dl), 3, iron)
+    g.box(v(-0.025, 0.15, -0.01), v(0.025, 0.162, 0.01), c(0xff6a20))
+    item_put(mut m, dl, g, I_TONGS, false, fwd)
+    // spindle (left)
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.05, 0.0), 0.004, 0.004, 0.14, lod(5, dl), 3, wood)
+    sph(mut g, v(0.0, 0.07, 0.0), v(0.025, 0.035, 0.025), lod(5, dl), lod(8, dl), c(0xd8c8e8))
+    item_put(mut m, dl, g, I_SPINDLE, false, v(0.2, 0.0, 0.0))
+    // book (left), open on the palm
+    let g = cityrender.mesh.Mesh.new()
+    g.box(v(-0.035, 0.0, -0.025), v(0.035, 0.014, 0.025), c(0x7a2a2a))
+    g.box(v(-0.033, 0.013, -0.023), v(0.033, 0.017, 0.023), c(0xf1e8d2))
+    item_put(mut m, dl, g, I_BOOK, false, v(0.0, 0.0, 0.0))
+    // basket (left)
+    let g = cityrender.mesh.Mesh.new()
+    let bk: [f32; 8] = [0.0, -0.05, 0.05, -0.05, 0.06, 0.0, 0.0, 0.0]
+    lathe(mut g, bk, lod(10, dl), 0.0, cityrender.TAU, c(0xb48a50))
+    sph(mut g, v(0.01, 0.0, 0.0), v(0.022, 0.018, 0.022), lod(4, dl), lod(6, dl), c(0xc8342c))
+    torus(mut g, 0.05, 0.004, lod(10, dl), lod(3, dl), cityrender.PI, c(0x8a6a38))
+    item_put(mut m, dl, g, I_BASKET, false, v(0.0, 0.0, 0.0))
+    // pail
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, -0.05, 0.0), 0.025, 0.03, 0.05, lod(10, dl), 3, c(0x8a6a48))
+    torus(mut g, 0.03, 0.0025, lod(8, dl), lod(3, dl), cityrender.PI, iron)
+    item_put(mut m, dl, g, I_PAIL, true, v(0.0, 0.0, 0.0))
+    // coins: small purse + a coin
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, v(0.0, 0.0, 0.0), v(0.022, 0.026, 0.02), lod(4, dl), lod(7, dl), c(0x7a5a3a))
+    tube(mut g, v(0.0, 0.022, 0.018), 0.012, 0.012, 0.003, lod(10, dl), 3, c(0xe8c050))
+    item_put(mut m, dl, g, I_COINS, true, v(0.0, 0.0, 0.0))
+    // rag (right), mug (left)
+    let g = cityrender.mesh.Mesh.new()
+    cube(mut g, 0.04, 0.01, 0.035, c(0xe8e0d0))
+    item_put(mut m, dl, g, I_RAG, true, zero())
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.01, 0.0), 0.016, 0.018, 0.04, lod(8, dl), 3, c(0xa8743a))
+    sph(mut g, v(0.0, 0.032, 0.0), v(0.017, 0.008, 0.017), lod(3, dl), lod(8, dl), c(0xfaf3e0))
+    item_put(mut m, dl, g, I_MUG, false, zero())
+    item_put(mut m, dl, g, I_MUG, true, zero())
+    // hunting bow (left)
+    let g = cityrender.mesh.Mesh.new()
+    let bw = cityrender.mesh.Mesh.new()
+    torus(mut bw, 0.11, 0.006, lod(12, dl), lod(4, dl), cityrender.PI * 0.9, wood)
+    put(mut g, bw, v(0.0, 0.1, 0.0), v(0.0, cityrender.PI * 0.5, cityrender.PI * 0.5 - 0.15), one(), 0.0, 0.0)
+    tube(mut g, v(0.0, 0.1, -0.035), 0.0015, 0.0015, 0.21, lod(3, dl), 0, c(0xe8e0d0))
+    item_put(mut m, dl, g, I_BOW, false, zero())
+    // lantern (right): glowing (warm colour > 1 reads as light after tone mapping)
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.05, 0.0), 0.004, 0.004, 0.1, lod(4, dl), 3, wood)
+    tube(mut g, v(0.0, -0.03, 0.0), 0.022, 0.026, 0.05, lod(6, dl), 3, c(0x3a3530))
+    sph(mut g, v(0.0, -0.03, 0.0), v(0.019, 0.022, 0.019), lod(4, dl), lod(6, dl), v(3.5, 2.2, 0.8))
+    item_put(mut m, dl, g, I_LANTERN, true, zero())
+    // loaf (right)
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, zero(), v(0.034, 0.02, 0.02), lod(4, dl), lod(8, dl), c(0xc0843e))
+    item_put(mut m, dl, g, I_LOAF, true, zero())
+    // fiddle bow, flute, drum sticks
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.07, 0.0), 0.003, 0.003, 0.2, lod(3, dl), 0, c(0x5a3a20))
+    item_put(mut m, dl, g, I_FBOW, true, v(0.6, 0.0, 0.0))
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.05, 0.0), 0.006, 0.006, 0.14, lod(5, dl), 3, c(0xc8a060))
+    item_put(mut m, dl, g, I_FLUTE, true, v(1.2, 0.0, 0.0))
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.045, 0.0), 0.003, 0.003, 0.09, lod(3, dl), 3, c(0xd8c090))
+    item_put(mut m, dl, g, I_STICKS, true, v(1.2, 0.0, 0.0))
+    item_put(mut m, dl, g, I_STICKS, false, v(1.2, 0.0, 0.0))
+    // fiddle (left, under the chin)
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, zero(), v(0.028, 0.044, 0.012), lod(4, dl), lod(8, dl), c(0x9a4a1e))
+    sph(mut g, v(0.0, 0.05, 0.0), v(0.021, 0.025, 0.011), lod(4, dl), lod(8, dl), c(0x9a4a1e))
+    tube(mut g, v(0.0, 0.11, 0.0), 0.006, 0.006, 0.08, lod(4, dl), 3, c(0x2a1a10))
+    item_put(mut m, dl, g, I_FIDDLE, false, v(1.3, 0.0, 0.0))
+    // skittle ball
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, zero(), v(0.035, 0.035, 0.035), lod(6, dl), lod(9, dl), c(0x6b4426))
+    item_put(mut m, dl, g, I_KBALL, true, zero())
+    // fishing rod (right) with line
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.25, 0.0), 0.005, 0.003, 0.55, lod(4, dl), 3, c(0x8a6a40))
+    tube(mut g, v(0.0, 0.45, 0.12), 0.0008, 0.0008, 0.35, lod(3, dl), 0, c(0xe8e8e0))
+    item_put(mut m, dl, g, I_ROD, true, v(0.9, 0.0, 0.0))
+    // juggling balls
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, v(0.0, 0.05, 0.0), v(0.02, 0.02, 0.02), lod(4, dl), lod(7, dl), c(0xd83a2a))
+    sph(mut g, v(0.03, 0.11, 0.01), v(0.02, 0.02, 0.02), lod(4, dl), lod(7, dl), c(0x2a8ad8))
+    sph(mut g, v(-0.03, 0.15, -0.01), v(0.02, 0.02, 0.02), lod(4, dl), lod(7, dl), c(0xf0c020))
+    item_put(mut m, dl, g, I_BALLS, true, zero())
+    // pendulum (left)
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, -0.05, 0.0), 0.0012, 0.0012, 0.1, lod(3, dl), 0, c(0xd8c890))
+    sph(mut g, v(0.0, -0.105, 0.0), v(0.016, 0.02, 0.016), lod(3, dl), lod(6, dl), v(0.9, 0.6, 2.2))
+    item_put(mut m, dl, g, I_PENDULUM, false, zero())
+    // slate (left)
+    let g = cityrender.mesh.Mesh.new()
+    g.box(v(-0.045, -0.0325, -0.004), v(0.045, 0.0325, 0.004), c(0x6a4a2a))
+    g.box(v(-0.04, -0.0275, 0.0), v(0.04, 0.0275, 0.0045), c(0x2a2e2e))
+    g.box(v(-0.03, 0.005, 0.004), v(0.01, 0.008, 0.0055), c(0xe8e8e0))
+    item_put(mut m, dl, g, I_SLATE, false, v(-0.6, 0.0, 0.0))
+    // cane (left): shaft down to the ground
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, -0.08, 0.0), 0.006, 0.006, 0.17, lod(5, dl), 3, c(0x6b4426))
+    torus(mut g, 0.015, 0.006, lod(6, dl), lod(3, dl), cityrender.PI, c(0x6b4426))
+    item_put(mut m, dl, g, I_CANE, false, zero())
+    // staff (right)
+    let g = cityrender.mesh.Mesh.new()
+    tube(mut g, v(0.0, 0.05, 0.0), 0.008, 0.007, 0.42, lod(5, dl), 3, c(0x6b4a2b))
+    sph(mut g, v(0.0, 0.26, 0.0), v(0.014, 0.014, 0.014), lod(3, dl), lod(6, dl), c(0x5a3a20))
+    item_put(mut m, dl, g, I_STAFF, true, zero())
+    // seed bag (left)
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, zero(), v(0.045, 0.036, 0.032), lod(5, dl), lod(8, dl), c(0xb89a68))
+    sph(mut g, v(0.0, 0.03, 0.0), v(0.03, 0.012, 0.021), lod(3, dl), lod(6, dl), c(0xd8c070))
+    item_put(mut m, dl, g, I_SEEDBAG, false, zero())
+
+    // ---- carried loads (torso frame, in front of the chest or on the shoulder)
+    // wheat sheaf on the shoulder
+    let g = cityrender.mesh.Mesh.new()
+    for k in 0..7 {
+        let a = k.to_f32() * 0.9
+        tube(mut g, v(std.f32.cos(a) * 0.012, 0.0, std.f32.sin(a) * 0.012), 0.004, 0.004, 0.2, lod(3, dl), 0, c(0xd8b860))
+    }
+    sph(mut g, v(0.0, 0.11, 0.0), v(0.03, 0.035, 0.03), lod(4, dl), lod(7, dl), c(0xe0c060))
+    tube(mut g, zero(), 0.018, 0.018, 0.012, lod(8, dl), 0, c(0x8a6a38))
+    load_put(mut m, dl, g, I_LOAD0 + C_WHEAT, v(0.06, 0.33, -0.01), v(0.0, 0.0, 1.1))
+    // flour sack on the shoulder
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, zero(), v(0.07, 0.0875, 0.06), lod(6, dl), lod(9, dl), c(0xf2ecdc))
+    tube(mut g, v(0.0, 0.09, 0.0), 0.03, 0.02, 0.03, lod(8, dl), 3, c(0xd8cdb0))
+    load_put(mut m, dl, g, I_LOAD0 + C_FLOUR, v(0.055, 0.35, -0.01), v(0.0, 0.0, 1.2))
+    // bread in a basket on the arm
+    let g = cityrender.mesh.Mesh.new()
+    lathe(mut g, bk, lod(10, dl), 0.0, cityrender.TAU, c(0xb48a50))
+    sph(mut g, v(-0.015, 0.0, 0.0), v(0.03, 0.016, 0.018), lod(4, dl), lod(7, dl), c(0xc0843e))
+    sph(mut g, v(0.02, 0.004, 0.005), v(0.026, 0.015, 0.016), lod(4, dl), lod(7, dl), c(0xb07434))
+    load_put(mut m, dl, g, I_LOAD0 + C_BREAD, v(-0.085, 0.19, 0.05), zero())
+    // wood bundle on the shoulder
+    let g = cityrender.mesh.Mesh.new()
+    for k in 0..5 {
+        let lg = cityrender.mesh.Mesh.new()
+        tube(mut lg, zero(), 0.016, 0.016, 0.26, lod(6, dl), 3, c(0x8a6040))
+        put(mut g, lg, v((k % 3).to_f32() * 0.03 - 0.03, (k / 3).to_f32() * 0.028, 0.0), v(0.0, 0.0, cityrender.PI * 0.5), one(), 0.0, 0.0)
+    }
+    load_put(mut m, dl, g, I_LOAD0 + C_WOOD, v(0.05, 0.34, -0.02), v(0.0, 1.3, 0.25))
+    // tools in front
+    let g = cityrender.mesh.Mesh.new()
+    g.box(v(-0.07, -0.02, -0.03), v(0.07, 0.03, 0.03), c(0x8a6040))
+    tube(mut g, v(-0.02, 0.06, 0.0), 0.005, 0.005, 0.1, lod(4, dl), 3, wood)
+    g.box(v(0.01, 0.03, -0.01), v(0.05, 0.05, 0.01), iron)
+    load_put(mut m, dl, g, I_LOAD0 + C_TOOLS, v(0.0, 0.17, 0.1), zero())
+    // herbs bunch on the arm
+    let g = cityrender.mesh.Mesh.new()
+    lathe(mut g, bk, lod(10, dl), 0.0, cityrender.TAU, c(0xb48a50))
+    for k in 0..5 {
+        let a = k.to_f32() * 1.3
+        sph(mut g, v(std.f32.cos(a) * 0.025, 0.01, std.f32.sin(a) * 0.025), v(0.02, 0.022, 0.02), lod(3, dl), lod(6, dl), c(0x5a8a3a))
+    }
+    load_put(mut m, dl, g, I_LOAD0 + C_HERBS, v(-0.085, 0.19, 0.05), zero())
+    // ore basket in front
+    let g = cityrender.mesh.Mesh.new()
+    let ob: [f32; 8] = [0.0, -0.03, 0.055, -0.03, 0.065, 0.02, 0.0, 0.02]
+    lathe(mut g, ob, lod(10, dl), 0.0, cityrender.TAU, c(0x8a6a40))
+    sph(mut g, v(-0.015, 0.03, 0.0), v(0.03, 0.026, 0.03), lod(3, dl), lod(6, dl), c(0x7a4a30))
+    sph(mut g, v(0.022, 0.035, 0.01), v(0.025, 0.022, 0.025), lod(3, dl), lod(6, dl), c(0x9a5a38))
+    load_put(mut m, dl, g, I_LOAD0 + C_ORE, v(0.0, 0.17, 0.1), zero())
+    // charcoal sack on the shoulder
+    let g = cityrender.mesh.Mesh.new()
+    sph(mut g, zero(), v(0.07, 0.084, 0.06), lod(6, dl), lod(9, dl), c(0x6a5a40))
+    tube(mut g, v(0.0, 0.09, 0.0), 0.03, 0.02, 0.03, lod(8, dl), 3, c(0x4a4030))
+    sph(mut g, v(0.0, 0.11, 0.0), v(0.022, 0.018, 0.022), lod(3, dl), lod(5, dl), c(0x1a1a1a))
+    load_put(mut m, dl, g, I_LOAD0 + C_CHARCOAL, v(0.055, 0.35, -0.01), v(0.0, 0.0, 1.2))
+    let _ = dark
+}
+
+/// Selection ring (flat annulus), aux unused.
+pub fn ring() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let segs: u64 = 40
+    let up = v(0.0, 1.0, 0.0)
+    let base = m.vcount().to_u32()
+    for s in 0..(segs + 1) {
+        let a = s.to_f32() / segs.to_f32() * cityrender.TAU
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        m.raw(v(ca * 0.26, 0.0, sa * 0.26), up, white(1.0))
+        m.raw(v(ca * 0.34, 0.0, sa * 0.34), up, white(1.0))
+    }
+    for s in 0..segs {
+        let a = base + (s * 2).to_u32()
+        m.tri(a, a + 1, a + 3)
+        m.tri(a, a + 3, a + 2)
+    }
+    m
+}
+
+/// Unit quad for overlay sprites (x, y in -0.5..0.5), facing +Z.
+pub fn badge_quad() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let n = v(0.0, 0.0, 1.0)
+    let a = m.raw(v(-0.5, -0.5, 0.0), n, one())
+    let b = m.raw(v(0.5, -0.5, 0.0), n, one())
+    let cc = m.raw(v(0.5, 0.5, 0.0), n, one())
+    let d = m.raw(v(-0.5, 0.5, 0.0), n, one())
+    m.tri(a, b, cc)
+    m.tri(a, cc, d)
+    m
+}
+
+// =====================================================================================
+// Look: derived from seed, job, age, tier, season (stable per person)
+// =====================================================================================
+
+@derive(Copy)
+pub struct Look {
+    a: u32
+    b: u32
+    skin: f32
+    hair: f32
+    shirt: f32
+    pants: f32
+}
+
+/// 0xRRGGBB float → (r, g, b) in 0..255
+priv fn unpack(cf: f32) -> cityrender.V3 {
+    let u = cityrender.maxf(0.0, cf).to_u32()
+    v(((u >> 16) & 255).to_f32(), ((u >> 8) & 255).to_f32(), (u & 255).to_f32())
+}
+
+priv fn pack(col: cityrender.V3) -> f32 {
+    let r = cityrender.clampf(col.x, 0.0, 255.0).round().to_u32()
+    let g = cityrender.clampf(col.y, 0.0, 255.0).round().to_u32()
+    let b = cityrender.clampf(col.z, 0.0, 255.0).round().to_u32()
+    ((r << 16) | (g << 8) | b).to_f32()
+}
+
+priv fn mixc(a: f32, hex: u32, t: f32) -> f32 {
+    let ca = unpack(a)
+    let cb = v(((hex >> 16) & 255).to_f32(), ((hex >> 8) & 255).to_f32(), (hex & 255).to_f32())
+    pack(ca.lerp(cb, t))
+}
+
+/// saturation × k, lightness × lk (cheap: around the channel mean)
+priv fn satc(a: f32, k: f32, lk: f32) -> f32 {
+    let ca = unpack(a)
+    let m = (ca.x + ca.y + ca.z) / 3.0
+    pack(v(m + (ca.x - m) * k, m + (ca.y - m) * k, m + (ca.z - m) * k).scale(lk))
+}
+
+priv fn rnd(seed: u32, k: u32) -> f32 { cityrender.hash1(seed * 7 + k * 7919 + 1013) }
+
+priv fn pick(seed: u32, k: u32, n: u32) -> u32 { (rnd(seed, k) * n.to_f32()).to_u32() % n }
+
+priv fn pick_of(seed: u32, k: u32, opts: [u32]) -> u32 {
+    let n = opts.len().to_u32()
+    opts[pick(seed, k, n).to_u64()]
+}
+
+priv fn is_worker(job: u32) -> bool {
+    job == J_FARMER || job == J_WOODCUTTER || job == J_SMITH || job == J_MINER || job == J_CHARCOALER || job == J_BAKER
+        || job == J_MILLER || job == J_HUNTER || job == J_CARPENTER || job == J_BRICKMAKER || job == J_LIMEBURNER || job == J_GLASSMAKER
+}
+
+priv fn is_special(job: u32) -> bool {
+    job == J_JUGGLER || job == J_PHILOSOPHER || job == J_MATHEMATICIAN || job == J_MYSTIC || job == J_PILGRIM || job == J_PEDDLER || job == J_PRIEST
+}
+
+/// Age in years (approximate when the host sends no extras).
+pub fn age_of(flags: u32, ex1: u32) -> u32 {
+    if ex1 != 0 { return (ex1 >> 6) & 127 }
+    if (flags & F_CHILD) != 0 { 8 } else if (flags & F_ELDER) != 0 { 66 } else { 32 }
+}
+
+pub fn look(flags: u32, seed: f32, ex1: u32, skin0: f32, hair0: f32, shirt0: f32, pants0: f32, hatc: f32) -> Look {
+    let s = (cityrender.clampf(seed, 0.0, 1.0) * 65535.0).round().to_u32()
+    let job = ex1 & 63
+    let age = age_of(flags, ex1)
+    let tier_raw = (ex1 >> 13) & 7
+    let tier: u32 = if tier_raw == 0 { 1 } else { tier_raw - 1 }
+    let season = (ex1 >> 21) & 3
+    let female = (flags & F_FEMALE) != 0
+    let kid = (flags & F_CHILD) != 0 || job == J_CHILD || age < 14
+    let toddler = kid && ex1 != 0 && age < 3
+    let old = (flags & F_ELDER) != 0 || job == J_ELDER || age >= 60
+    let hat = (flags & F_HAT) != 0
+    let special = is_special(job)
+    let robe = job == J_PRIEST || job == J_PHILOSOPHER || job == J_PILGRIM
+    let winter = season == 3 && !special
+    let cold = (winter || (season == 2 && rnd(s, 1) < 0.35)) && !special
+    let warm = season == 1 || (season == 0 && rnd(s, 2) < 0.4)
+    let worker = is_worker(job)
+
+    // ---- outfit
+    let outfit: u32 = O_TUNIC
+    let susp = false
+    let kerch = false
+    if robe {
+        outfit = O_ROBE
+    } else if female || toddler {
+        let pb: f32 = if kid { 0.35 } else { 0.7 }
+        outfit = if female && !special && job != J_HEALER && rnd(s, 3) < pb { O_BODICE } else { O_DRESS }
+    } else {
+        let pv: f32 = if kid { 0.12 } else if tier == 0 { 0.15 } else if tier == 1 { 0.35 } else if tier == 2 { 0.55 } else { 0.8 }
+        let coat = !kid && (job == J_MERCHANT || job == J_TEACHER || job == J_SCHOLAR || job == J_WATCHMAN || job == J_PEDDLER || (tier >= 3 && rnd(s, 4) < 0.5))
+        if coat {
+            outfit = O_COAT
+        } else if job == J_HUNTER || rnd(s, 5) < pv {
+            outfit = O_VEST
+        } else if worker || kid {
+            susp = true
+        }
+        kerch = !coat && !kid && !special && rnd(s, 6) < 0.35
+    }
+    // ---- layers
+    let apron = (outfit == O_DRESS || outfit == O_BODICE) && !special && rnd(s, 7) < (if kid { 0.3 } else { 0.55 })
+    let job_apron = job == J_SMITH || job == J_BAKER || job == J_INNKEEPER || job == J_MILLER || job == J_HEALER || job == J_WEAVER || job == J_TANNER
+    let shawl = (female && !kid && !special && (if old { rnd(s, 8) < 0.8 } else { rnd(s, 8) < 0.25 })) || (cold && female && !kid && rnd(s, 9) < 0.6)
+    let scarf = (winter || cold) && (kid || rnd(s, 10) < 0.75) && !special
+    let cloak = winter && !kid && job != J_WATCHMAN && !robe && rnd(s, 11) < 0.8
+    let glasses = !kid && (job == J_MATHEMATICIAN || (job == J_SCHOLAR && rnd(s, 12) < 0.5) || (job == J_TEACHER && rnd(s, 12) < 0.3) || (old && rnd(s, 13) < 0.2))
+    let rolled = warm && worker && (outfit == O_TUNIC || outfit == O_VEST) && rnd(s, 14) < 0.7
+    let belly = !female && !kid && !special && age > 38 && rnd(s, 15) < 0.28 + tier.to_f32() * 0.08
+    let gf = 1.5 + (rnd(s, 16) - 0.5) * 2.0 + (tier.to_f32() - 1.0) * 0.3 + (if age > 40 { 0.5 } else { 0.0 }) - (if female { 0.4 } else { 0.0 })
+    let girth: u32 = if kid { 1 } else { cityrender.clampf(gf, 0.0, 3.0).round().to_u32() }
+
+    // ---- hair style
+    let style: u32 = H_SHORT
+    if toddler {
+        style = if female && rnd(s, 20) < 0.5 { H_BONNET } else { H_TUFT }
+    } else if female {
+        if kid {
+            let o: [u32; 8] = [H_TWOBRAIDS, H_TWOBRAIDS, H_BRAID, H_LOOSE, H_BUN, H_BOB, H_PUFFS, H_PUFFS]
+            style = pick_of(s, 21, o)
+        } else if old {
+            let o: [u32; 5] = [H_BONNET, H_BONNET, H_BUN, H_KERCHIEF, H_TOPKNOT]
+            style = pick_of(s, 21, o)
+        } else if age < 22 {
+            let o: [u32; 7] = [H_TWOBRAIDS, H_CROWN, H_LOOSE, H_BRAID, H_BUN, H_WAVY, H_BOB]
+            style = pick_of(s, 21, o)
+        } else {
+            let o: [u32; 9] = [H_BUN, H_BUN, H_CROWN, H_BRAID, H_TWOBRAIDS, H_BONNET, H_KERCHIEF, H_WAVY, H_TOPKNOT]
+            style = pick_of(s, 21, o)
+        }
+    } else {
+        if job == J_ELDER && rnd(s, 22) < 0.4 {
+            style = H_BALD
+        } else if kid {
+            let o: [u32; 7] = [H_BOWL, H_BOWL, H_TOUSLED, H_SHORT, H_FRINGE, H_SPIKY, H_SIDE]
+            style = pick_of(s, 21, o)
+        } else if age > 48 && rnd(s, 23) < (age.to_f32() - 40.0) / 45.0 {
+            style = if rnd(s, 24) < 0.5 { H_RECEDING } else { H_BALD }
+        } else {
+            let o: [u32; 9] = [H_SHORT, H_SHORT, H_FRINGE, H_TOUSLED, H_CURLY, H_LONG, H_PONY, H_SIDE, H_SIDE]
+            style = pick_of(s, 21, o)
+        }
+    }
+    if (special || hat) && (style == H_KERCHIEF || style == H_BONNET) && !toddler {
+        style = if female { H_BUN } else { H_SHORT }
+    }
+    if hat && (style == H_TOUSLED || style == H_CURLY || style == H_SPIKY || style == H_TUFT || style == H_TOPKNOT || style == H_PUFFS) {
+        style = if female { H_BUN } else { H_SHORT }
+    }
+    // ---- beard
+    let beard: u32 = 0
+    if !female && !kid && age >= 18 && job != J_PRIEST {
+        let pb: f32 = if old { 0.7 } else if age > 35 { 0.5 } else { 0.3 }
+        if job == J_PHILOSOPHER || job == J_PILGRIM { beard = 2 }
+        else if job == J_MATHEMATICIAN { beard = 0 }
+        else if job == J_PEDDLER { beard = 1 }
+        else if rnd(s, 25) < pb {
+            let o: [u32; 6] = [1, 1, 2, 3, 4, 5]
+            beard = pick_of(s, 26, o)
+        }
+    }
+    // ---- hat style by trade
+    let hs: u32 = HAT_FELT
+    let hci = cityrender.maxf(0.0, hatc).to_u32()
+    if job == J_FARMER || hci == 0xd8c07a { hs = HAT_STRAW }
+    else if job == J_BAKER || job == J_MILLER || job == J_LIMEBURNER { hs = HAT_BAKER }
+    else if job == J_WOODCUTTER || job == J_CHARCOALER || job == J_BRICKMAKER { hs = HAT_CAP }
+    else if job == J_HUNTER { hs = HAT_HUNTER }
+    else if job == J_WATCHMAN || job == J_CARPENTER || job == J_PHILOSOPHER { hs = HAT_WIDE }
+    else if job == J_MINER { hs = HAT_HOOD }
+    else if job == J_HEALER || job == J_WEAVER { hs = HAT_BERET }
+
+    // ---- palettes
+    let acc: u32 = if job == J_HUNTER { 1 } else if job == J_WATCHMAN { 7 } else { pick(s, 30, 8) }
+    let accb = pick(s, 31, 8)
+    let eye = pick(s, 32, 8)
+    let nose: u32 = if kid { 0 } else { pick(s, 33, 4) }
+    let apc: u32 = if job == J_SMITH || job == J_TANNER { 7 } else if job == J_BAKER || job == J_INNKEEPER || job == J_MILLER { 0 } else if job == J_HEALER { 6 } else if job == J_WEAVER { 5 } else { pick(s, 34, 7) }
+    let skirt: u32 = if female && !kid && !special && rnd(s, 35) < 0.55 { 1 + pick(s, 36, 7) } else { 0 }
+    let gold = tier >= 2
+
+    let a: u32 = (if female { 1 } else { 0 }) | (if kid { 2 } else { 0 }) | (if old { 4 } else { 0 }) | (if hat { 8 } else { 0 })
+        | (style << 4) | (beard << 9) | (hs << 12) | (outfit << 15) | (if kerch { 1 << 18 } else { 0 }) | (if apron { 1 << 19 } else { 0 })
+        | (if shawl { 1 << 20 } else { 0 }) | (if scarf { 1 << 21 } else { 0 }) | (if glasses { 1 << 22 } else { 0 }) | (if susp { 1 << 23 } else { 0 })
+    let b: u32 = acc | (accb << 3) | (eye << 6) | (nose << 9) | (apc << 11) | (skirt << 14) | (if rolled { 1 << 17 } else { 0 })
+        | (if gold { 1 << 18 } else { 0 }) | (girth << 19) | (if belly { 1 << 21 } else { 0 }) | (if cloak { 1 << 22 } else { 0 }) | (if job_apron { 1 << 23 } else { 0 })
+
+    // ---- colours: skin variation, greying hair, wealth saturation
+    let skin = satc(skin0, 0.95 + rnd(s, 40) * 0.1, 0.97 + rnd(s, 41) * 0.06)
+    let hair = hair0
+    if kid { hair = mixc(hair, 0xe0c080, if toddler { 0.27 } else { 0.12 }) }
+    let grey: f32 = if special { 0.0 } else if old { 1.0 } else if age >= 38 { cityrender.minf(0.85, (age.to_f32() - 38.0) / 25.0 + rnd(s, 42) * 0.15) } else { 0.0 }
+    if grey > 0.0 && job != J_ELDER { hair = mixc(hair, if rnd(s, 43) < 0.5 { 0xc8cacf } else { 0x9c9ea4 }, grey) }
+    let shirt = shirt0
+    let pants = pants0
+    if job == J_PRIEST {
+        shirt = 2763571.0
+        pants = 2763571.0
+    } else if !special {
+        if tier == 0 {
+            shirt = satc(shirt, 0.72, 0.92)
+            pants = satc(pants, 0.72, 0.92)
+        } else if tier >= 3 {
+            shirt = satc(shirt, 1.15, 1.02)
+            pants = satc(pants, 1.12, 1.0)
+        }
+    }
+    Look { a, b, skin, hair, shirt, pants }
+}
+
+// =====================================================================================
+// Pose selection (gesture, hand items) on the Blood side
+// =====================================================================================
+
+/// right / left hand item of a gesture
+priv fn gesture_items(g: u32) -> (u32, u32) {
+    if g == G_HOE { (I_HOE, 0) }
+    else if g == G_SOW { (0, I_SEEDBAG) }
+    else if g == G_REAP { (I_SICKLE, 0) }
+    else if g == G_CHOP { (I_AXE, 0) }
+    else if g == G_SAW { (I_SAW, 0) }
+    else if g == G_HAMMER { (I_HAMMER, I_TONGS) }
+    else if g == G_TINKER { (I_HAMMER, 0) }
+    else if g == G_DIG { (I_SHOVEL, 0) }
+    else if g == G_PICK { (I_PICK, 0) }
+    else if g == G_SPIN { (0, I_SPINDLE) }
+    else if g == G_READ { (0, I_BOOK) }
+    else if g == G_GATHER { (0, I_BASKET) }
+    else if g == G_MILK || g == G_WATER { (I_PAIL, 0) }
+    else if g == G_COUNT || g == G_TRADE { (I_COINS, 0) }
+    else if g == G_WIPE { (I_RAG, I_MUG) }
+    else if g == G_BOW { (0, I_BOW) }
+    else if g == G_LANTERN { (I_LANTERN, 0) }
+    else if g == G_DRINK { (I_MUG, 0) }
+    else if g == G_EAT { (I_LOAF, 0) }
+    else if g == G_FIDDLE { (I_FBOW, I_FIDDLE) }
+    else if g == G_FLUTE { (I_FLUTE, 0) }
+    else if g == G_DRUM { (I_STICKS, I_STICKS) }
+    else if g == G_BOWL { (I_KBALL, 0) }
+    else if g == G_FISH { (I_ROD, 0) }
+    else if g == G_JUGGLE { (I_BALLS, 0) }
+    else if g == G_STARGAZE { (0, I_PENDULUM) }
+    else if g == G_CHALK { (0, I_SLATE) }
+    else { (0, 0) }
+}
+
+/// tool of the trade while walking: (right, left)
+priv fn job_tool(job: u32) -> (u32, u32) {
+    if job == J_WOODCUTTER { (I_AXE, 0) }
+    else if job == J_FARMER { (I_HOE, 0) }
+    else if job == J_PRIEST || job == J_TEACHER || job == J_SCHOLAR { (0, I_BOOK) }
+    else if job == J_HUNTER { (0, I_BOW) }
+    else if job == J_WATCHMAN { (I_LANTERN, 0) }
+    else if job == J_PHILOSOPHER || job == J_PILGRIM { (I_STAFF, 0) }
+    else if job == J_MINER { (I_PICK, 0) }
+    else if job == J_CHARCOALER { (I_SHOVEL, 0) }
+    else if job == J_JUGGLER { (I_BALLS, 0) }
+    else if job == J_MYSTIC { (0, I_PENDULUM) }
+    else { (0, 0) }
+}
+
+/// gesture from the activity alone (when the host sends no gesture)
+priv fn activity_gesture(act: u32) -> u32 {
+    if act == 0 { G_SLEEP } else if act == 2 { G_TINKER } else if act == 3 { G_EAT } else if act == 4 { G_PRAY }
+    else if act == 5 { G_DRINK } else if act == 6 { G_TALK } else if act == 7 { G_TRADE } else if act == 8 { G_LOOKOUT }
+    else if act == 9 { G_READ } else if act == 11 { G_MOURN } else { G_IDLE }
+}
+
+priv fn wrap_angle(a: f32) -> f32 {
+    let x = a
+    while x > cityrender.PI { x -= cityrender.TAU }
+    while x < -cityrender.PI { x += cityrender.TAU }
+    x
+}
+
+priv fn push4(mut inst: Vec<f32>, a: f32, b: f32, cc: f32, d: f32) {
+    inst.push(a)
+    inst.push(b)
+    inst.push(cc)
+    inst.push(d)
+}
+
+/// Height of the head top above the feet (world units) for a person of this scale.
+pub fn head_top(scale: f32, kid: bool) -> f32 { scale * (if kid { 0.53 } else { 0.5 }) }
+
+/// Advance every agent (interpolation, heading, walk phase, gesture blend) and write person
+/// instances, then the badge header + badge instances. Returns the number of person instances.
+/// Server position of agent record `a`, interpolated between the last two snapshots.
+pub fn interp_pos(agents: [f32], a: u64, now: f32, tick: f32) -> (f32, f32) {
+    let k = cityrender.clampf((now - agents[a + 4]) / cityrender.maxf(0.05, tick), 0.0, 1.0)
+    (agents[a] + (agents[a + 2] - agents[a]) * k, agents[a + 1] + (agents[a + 3] - agents[a + 1]) * k)
+}
+
+pub const SEP_R: f32 = 0.55    // figures closer than this push each other apart
+pub const SEP_MAX: f32 = 0.42  // largest sideways offset from the server position
+
+/// Collision avoidance for the figures: visible villagers closer than SEP_R push each other
+/// apart. The offset (st[s+8], st[s+9]) is eased in and out, so figures step aside smoothly
+/// instead of walking through each other, and return to their true spot once the way is free.
+pub fn separate(agents: [f32], mut st: [f32], now: f32, dt: f32, tick: f32) {
+    let n = agents.len() / AG
+    let px: Vec<f32> = []
+    let pz: Vec<f32> = []
+    let idx: Vec<u64> = []
+    for i in 0..n {
+        let a = i * AG
+        let s = i * AS
+        if s + AS > st.len() { break }
+        let flags = agents[a + 5].to_u32()
+        if (flags & F_VISIBLE) == 0 || (flags & F_PORTRAIT) != 0 || st[s + 6] < 0.5 {
+            st[s + 8] = 0.0
+            st[s + 9] = 0.0
+            continue
+        }
+        let (x, z) = interp_pos(agents, a, now, tick)
+        px.push(x + st[s + 8])
+        pz.push(z + st[s + 9])
+        idx.push(i)
+    }
+    let m = idx.len()
+    let ease = cityrender.minf(1.0, dt * 5.0)
+    for u in 0..m {
+        let ox: f32 = 0.0
+        let oz: f32 = 0.0
+        for v in 0..m {
+            if u == v { continue }
+            let dx = px[u] - px[v]
+            let dz = pz[u] - pz[v]
+            if dx > SEP_R || dx < 0.0 - SEP_R || dz > SEP_R || dz < 0.0 - SEP_R { continue }
+            let d2 = dx * dx + dz * dz
+            if d2 >= SEP_R * SEP_R { continue }
+            let d = std.f32.sqrt(d2)
+            if d < 0.001 {
+                // same spot: split along a fixed per-pair direction
+                let ang = cityrender.hash1((idx[u] * 7919 + idx[v]).to_u32()) * 6.2831853
+                let sg: f32 = if idx[u] < idx[v] { 1.0 } else { -1.0 }
+                ox += std.f32.cos(ang) * SEP_R * 0.5 * sg
+                oz += std.f32.sin(ang) * SEP_R * 0.5 * sg
+            } else {
+                let push = (SEP_R - d) * 0.5 / d
+                ox += dx * push
+                oz += dz * push
+            }
+        }
+        let s = idx[u] * AS
+        let tx = st[s + 8] + ox
+        let tz = st[s + 9] + oz
+        // no pressure: drift back to the true position
+        let gx = if ox == 0.0 && oz == 0.0 { 0.0 } else { tx }
+        let gz = if ox == 0.0 && oz == 0.0 { 0.0 } else { tz }
+        let nx = cityrender.mixf(st[s + 8], gx, if ox == 0.0 && oz == 0.0 { ease * 0.4 } else { ease })
+        let nz = cityrender.mixf(st[s + 9], gz, if ox == 0.0 && oz == 0.0 { ease * 0.4 } else { ease })
+        let len = std.f32.sqrt(nx * nx + nz * nz)
+        let sc = if len > SEP_MAX { SEP_MAX / len } else { 1.0 }
+        st[s + 8] = nx * sc
+        st[s + 9] = nz * sc
+    }
+}
+
+pub fn update(agents: [f32], mut st: [f32], cache: [f32], now: f32, dt: f32, tick: f32, selected: i64, hover: i64, vp: cityrender.Mat4, eye: cityrender.V3, near_d: f32, mut inst: Vec<f32>) -> (u64, u64) {
+    let n = agents.len() / AG
+    let count: u64 = 0
+    // figures farther than near_d from the eye go after the near ones (drawn with M_PERSON_LO)
+    let far: Vec<f32> = []
+    let n_near: u64 = 0
+    let base = inst.len()
+    // badge candidates: (slot, x, top, z, kind, size, emo, alpha, seed) collected while writing people
+    let badges: Vec<f32> = []
+    let nb: u64 = 0
+    separate(agents, mut st, now, dt, tick)
+    for i in 0..n {
+        let a = i * AG
+        let s = i * AS
+        if s + AS > st.len() { break }
+        let flags = agents[a + 5].to_u32()
+        let (x0, z0) = interp_pos(agents, a, now, tick)
+        let portrait0 = (flags & F_PORTRAIT) != 0
+        let x = if portrait0 { x0 } else { x0 + st[s + 8] }
+        let z = if portrait0 { z0 } else { z0 + st[s + 9] }
+        let ex1 = cityrender.maxf(0.0, agents[a + 14]).to_u32()
+        let ex2 = cityrender.maxf(0.0, agents[a + 15]).to_u32()
+        let job = ex1 & 63
+        let fresh = st[s + 6] < 0.5
+        if fresh {
+            st[s] = x
+            st[s + 1] = z
+            st[s + 2] = agents[a + 6]
+            st[s + 3] = cityrender.hash1(i.to_u32()) * 6.0
+            st[s + 6] = 1.0
+        }
+        let dx = x - st[s]
+        let dz = z - st[s + 1]
+        let dist = std.f32.sqrt(dx * dx + dz * dz)
+        let speed = if dt > 0.0001 { dist / dt } else { 0.0 }
+        let moving = (flags & F_MOVING) != 0 || speed > 0.05
+        st[s + 4] = cityrender.mixf(st[s + 4], if moving { cityrender.minf(speed, 3.0) } else { 0.0 }, cityrender.minf(1.0, dt * 8.0))
+        // heading: towards the motion, else the server's facing
+        let want = if dist > 0.002 { std.f32.atan2(dx, dz) } else if (flags & F_MOVING) == 0 { agents[a + 6] } else { st[s + 2] }
+        let dh = wrap_angle(want - st[s + 2])
+        st[s + 2] = wrap_angle(st[s + 2] + dh * cityrender.minf(1.0, dt * 10.0))
+        st[s] = x
+        st[s + 1] = z
+        let ground = cityrender.world.cache_height(cache, x, z)
+        st[s + 5] = ground
+        let portrait = (flags & F_PORTRAIT) != 0
+        let kid = (flags & F_CHILD) != 0 || job == J_CHILD || (ex1 != 0 && age_of(flags, ex1) < 14)
+        let elder = (flags & F_ELDER) != 0 || job == J_ELDER || age_of(flags, ex1) >= 60
+        let age_k: f32 = if kid { 0.74 } else if elder { 0.96 } else { 1.0 }
+        let scale0 = PEOPLE_SCALE * age_k * (0.94 + agents[a + 7] * 0.12)
+        let scale = if portrait { scale0 * 2.6 } else { scale0 }
+        // walk: amount + stride-locked phase (no foot sliding)
+        let walk = cityrender.clampf(st[s + 4] / 0.6, 0.0, 1.0)
+        let gesture0 = ex2 & 63
+        let gesture = if ex2 == 0 && ex1 == 0 { if moving { G_WALK } else { activity_gesture(agents[a + 13].to_u32()) } } else { gesture0 }
+        let run = gesture == G_RUN || (kid && moving && gesture == G_PLAY)
+        let stride = 0.2 * scale0 * (if run { 1.35 } else { 1.0 })
+        let rate = cityrender.maxf(if moving { 5.0 } else { 0.0 }, st[s + 4] / stride * cityrender.PI)
+        st[s + 3] = st[s + 3] + rate * walk * dt
+        if st[s + 3] > 6283.0 { st[s + 3] -= 6283.18530718 }
+        let sel = selected == i.to_i64()
+        if (flags & F_VISIBLE) == 0 && !sel { continue }
+        // off-screen figures are not drawn (generous radius: their shadows may still fall into view)
+        if !portrait && !sel && !cityrender.frame.sphere_visible(vp, cityrender.v3(x, ground + 0.4, z), 2.5) { continue }
+
+        // ---- gesture + hand items
+        let carry = (ex1 >> 16) & 15
+        let g = gesture
+        let (ir0, il0) = gesture_items(g)
+        let ir = ir0
+        let il = il0
+        if moving && (g == G_WALK || g == G_STROLL || g == G_RUN) {
+            let (jr, jl) = job_tool(job)
+            ir = jr
+            il = jl
+        }
+        if elder && il == 0 && ir != I_STAFF { il = I_CANE }
+        if carry > 0 {
+            if carry == C_COINS {
+                ir = I_COINS
+            } else {
+                ir = I_LOAD0 + carry
+                if il != I_CANE { il = 0 }
+                if carry == C_WOOD || carry == C_FLOUR || carry == C_CHARCOAL || carry == C_WHEAT { g = G_CARRY_SHOULDER }
+                else if carry == C_HERBS || carry == C_BREAD { g = G_CARRY_ARM }
+                else { g = G_CARRY_FRONT }
+            }
+        }
+        if portrait {
+            g = G_IDLE
+            ir = 0
+            il = 0
+        }
+        // ---- gesture blend state (previous gesture fades out over ~0.35 s)
+        let gs = cityrender.maxf(0.0, st[s + 7]).to_u32()
+        let cur = gs & 63
+        let prev = (gs >> 6) & 63
+        let bq = (gs >> 12) & 63
+        if fresh {
+            cur = g
+            prev = g
+            bq = 63
+        }
+        if g != cur {
+            prev = cur
+            cur = g
+            bq = 0
+        }
+        bq = std.num.min(63, bq + cityrender.maxf(1.0, dt * 180.0).to_u32())
+        st[s + 7] = (cur | (prev << 6) | (bq << 12)).to_f32()
+
+        let emo = (ex2 >> 6) & 15
+        let inten = (ex2 >> 10) & 7
+        let hi: u32 = if sel { 2 } else if hover == i.to_i64() { 1 } else { 0 }
+        let lk = look(flags, agents[a + 7], ex1, agents[a + 8], agents[a + 9], agents[a + 10], agents[a + 11], agents[a + 12])
+        let y = if portrait { ground - scale * 0.37 } else { ground }
+        let seed12 = (agents[a + 7] * 4095.0).round()
+        let pw = g | (ir << 6) | (il << 12) | (emo << 18) | (hi << 22)
+        let ex = x - eye.x
+        let ey = y - eye.y
+        let ez = z - eye.z
+        let near = portrait || sel || ex * ex + ey * ey + ez * ez < near_d * near_d
+        let w3 = cityrender.minf(walk, 0.999) + (if run { 2.0 } else { 0.0 }) + 4.0 * inten.to_f32()
+        let w4 = prev.to_f32() + 64.0 * bq.to_f32() + 4096.0 * seed12
+        if near {
+            push4(mut inst, x, y, z, st[s + 2])
+            push4(mut inst, scale, st[s + 3], w3, lk.a.to_f32())
+            push4(mut inst, lk.skin, lk.hair, lk.shirt, lk.pants)
+            push4(mut inst, agents[a + 12], lk.b.to_f32(), pw.to_f32(), w4)
+            n_near += 1
+        } else {
+            push4(mut far, x, y, z, st[s + 2])
+            push4(mut far, scale, st[s + 3], w3, lk.a.to_f32())
+            push4(mut far, lk.skin, lk.hair, lk.shirt, lk.pants)
+            push4(mut far, agents[a + 12], lk.b.to_f32(), pw.to_f32(), w4)
+        }
+        count += 1
+
+        // ---- overlay badges (speech, emotion, love, sleep, music)
+        if portrait || nb >= MAX_BADGES { continue }
+        let speaking = ((ex1 >> 20) & 1) != 0
+        let top = y + head_top(scale, kid) + 0.1
+        let boost: f32 = if hi > 0 { 1.0 } else { 0.0 }
+        let sd = agents[a + 7]
+        if speaking {
+            push4(mut badges, x, top + 0.06, z, K_SPEECH)
+            push4(mut badges, 0.34, emo.to_f32(), 0.95, sd + boost * 10.0)
+            nb += 1
+        } else if emo != E_CALM && (inten >= 4 || hi > 0) && emo != E_LOVE {
+            push4(mut badges, x, top + 0.02, z, K_EMOTION)
+            push4(mut badges, 0.23, emo.to_f32(), 0.95, sd + boost * 10.0)
+            nb += 1
+        }
+        if nb < MAX_BADGES && emo == E_LOVE && inten >= 2 {
+            push4(mut badges, x, top, z, K_HEART)
+            push4(mut badges, 0.2, 0.0, 0.9, sd + boost * 10.0)
+            nb += 1
+        }
+        if nb < MAX_BADGES && cur == G_SLEEP {
+            push4(mut badges, x, top, z, K_SLEEP)
+            push4(mut badges, 0.2, 0.0, 0.85, sd)
+            nb += 1
+        }
+        if nb < MAX_BADGES && (cur == G_FIDDLE || cur == G_FLUTE || cur == G_DRUM || cur == G_SING) {
+            push4(mut badges, x, top, z, K_MUSIC)
+            push4(mut badges, 0.2, 0.0, 0.9, sd)
+            nb += 1
+        }
+    }
+    for q in 0..far.len() { inst.push(far[q]) }
+    // header + badges (8 floats per candidate → 16 per instance)
+    push4(mut inst, H_MAGIC, nb.to_f32(), 0.0, 0.0)
+    for z4 in 0..3 { push4(mut inst, 0.0, 0.0, 0.0, 0.0) }
+    for bi in 0..nb {
+        let o = bi * 8
+        for q in 0..8 { inst.push(badges[o + q]) }
+        for z8 in 0..8 { inst.push(0.0) }
+    }
+    let _ = base
+    (count, n_near)
+}
+
+// =====================================================================================
+// Draw hook (registry.draw_modules): badge sprites
+// =====================================================================================
+
+pub const M_BADGE: u32 = 22
+/// badge sprite program (taken from the fx_leisure id block 50..59, owned by the same package)
+pub const P_BADGE: u32 = 59
+
+pub fn build(mut out: Vec<f32>) {
+    let q = badge_quad()
+    cityrender.mesh.emit_mesh(mut out, M_BADGE, q)
+}
+
+/// Find the badge header written by update(): (first instance, count).
+pub fn badge_range(inst: [f32]) -> (u32, u32) {
+    let k: u64 = 0
+    while k + 16 <= inst.len() {
+        if inst[k] == H_MAGIC {
+            return ((k / 16 + 1).to_u32(), inst[k + 1].to_u32())
+        }
+        k += 16
+    }
+    (0, 0)
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    if pass != cityrender.frame.PASS_TRANSPARENT { return }
+    let (first, nbad) = badge_range(inst)
+    // building hearts (romance) are drawn by fx.transport (one heart implementation, merge phase 2)
+    if nbad == 0 { return }
+    c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+    c.prog(P_BADGE)
+    c.draw(M_BADGE, cityrender.registry.M_PERSON, first, nbad)
+}
+
+/// Programs of this module: P_BADGE (both stages). The person program itself is the core
+/// P_PEOPLE / P_SH_PEOPLE with VS below as its vertex stage (see registry.program_src).
+pub fn program(id: u32, stage: u32) -> str {
+    if id != P_BADGE { return "" }
+    if stage == 0 { BADGE_VS } else { BADGE_FS }
+}
+
+// =====================================================================================
+// Person vertex shader (MODE_PEOPLE; SHADOW for the depth pass). Fragment stage = core SCENE_FS.
+// =====================================================================================
+
+pub const VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec3 aCol;
+layout(location = 3) in vec2 aAux;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+layout(location = 7) in vec4 iD;
+out vec3 vW;
+out vec3 vN;
+out vec3 vC;
+out vec2 vX;
+out vec4 vI;
+
+#define NP 29
+#define BODYY 0
+#define BODYRX 1
+#define BODYRY 2
+#define BODYRZ 3
+#define SPX 4
+#define SPY 5
+#define SPZ 6
+#define HX 7
+#define HY 8
+#define HZ 9
+#define ALX 10
+#define ALY 11
+#define ALZ 12
+#define EL 13
+#define ARX 14
+#define ARY 15
+#define ARZ 16
+#define ER 17
+#define LLX 18
+#define LLZ 19
+#define KL 20
+#define LRX 21
+#define LRZ 22
+#define KR 23
+#define SMILE 24
+#define BROW 25
+#define BROWUP 26
+#define EYES 27
+#define MOUTHO 28
+
+const float HIP = 0.155;
+const float LEGX = 0.03;
+const float KNEE = 0.08;
+const float SHY = 0.28;
+const float SHX = 0.07;
+const float ELBOW = 0.222;
+const float NECK = 0.325;
+const float HRR = 0.072;
+
+const float ACC[8] = float[8](float(0x7a1e22), float(0x2a5a42), float(0x2a3a62), float(0x6a2a52), float(0x5a3a24), float(0x3a3a40), float(0x6a5a2a), float(0x2f3a52));
+const float ACCB[8] = float[8](float(0xb8342c), float(0x2f5a8a), float(0xe0c060), float(0x4a7a4a), float(0xf2ece0), float(0x8a4a7a), float(0xc8783a), float(0x6a4a32));
+const float EYEC[8] = float[8](float(0x4a2e1e), float(0x3a2416), float(0x5a7aa0), float(0x4f6f8f), float(0x6a7a4a), float(0x7a5a30), float(0x3a4a5a), float(0x2a1a10));
+const float APR[8] = float[8](float(0xf1ebdc), float(0xe8e4d8), float(0x9ab4d0), float(0x6a84a8), float(0xd8c8a8), float(0xc89aa0), float(0x8aa080), float(0x5a3a24));
+const float SKR[8] = float[8](0.0, float(0x4a3a5a), float(0x5a3a2a), float(0x2f3a4a), float(0x5a2a2a), float(0x3a4a3a), float(0x6b3b3b), float(0x3b4a6b));
+const float SHO[4] = float[4](float(0x3a2a20), float(0x2a201a), float(0x4a3426), float(0x1e1a18));
+const float STK[4] = float[4](float(0xe8e4dc), float(0x3a3a40), float(0x6a2a2a), float(0xd8d0c0));
+const float BON[4] = float[4](float(0xf6f2ea), float(0xf6f2ea), float(0x2a2a30), float(0x4a2a3a));
+
+vec3 yawRot(vec3 p, float a) { float c = cos(a), s = sin(a); return vec3(p.x * c + p.z * s, p.y, -p.x * s + p.z * c); }
+mat3 eulerXYZ(vec3 r) {
+  float cx = cos(r.x), sx = sin(r.x), cy = cos(r.y), sy = sin(r.y), cz = cos(r.z), sz = sin(r.z);
+  mat3 Rx = mat3(1.0, 0.0, 0.0, 0.0, cx, sx, 0.0, -sx, cx);
+  mat3 Ry = mat3(cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy);
+  mat3 Rz = mat3(cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0);
+  return Rx * Ry * Rz;
+}
+float strike(float u) { float f = fract(u); return f < 0.68 ? smoothstep(0.0, 0.68, f) : 1.0 - smoothstep(0.68, 0.86, f); }
+uint bits(uint w, int sh, uint mask) { return (w >> uint(sh)) & mask; }
+
+void idleStance(inout float P[NP], float u, float gl, float tl, int habit, float hw, bool old, bool female, bool kid) {
+  P[HY] = gl; P[HZ] = tl * 0.5;
+  float sw = sin(u * 0.45);
+  P[BODYRZ] = sw * 0.025;
+  P[KL] = 0.06 + max(0.0, sw) * 0.12;
+  P[KR] = 0.06 + max(0.0, -sw) * 0.12;
+  int h = (old && habit == 0) ? 1 : habit;
+  float w = (old && habit == 0) ? 1.0 : hw;
+  if (h == 1) { // hands behind the back
+    P[ALX] = mix(P[ALX], 0.38, w); P[ARX] = mix(P[ARX], 0.38, w); P[EL] = mix(P[EL], 0.9, w); P[ER] = mix(P[ER], 0.9, w);
+    P[ALZ] = mix(P[ALZ], 0.22, w); P[ARZ] = mix(P[ARZ], -0.22, w);
+  } else if (h == 2 && !female && !kid) { // arms crossed
+    P[ALX] = mix(P[ALX], -0.5, w); P[ARX] = mix(P[ARX], -0.5, w); P[EL] = mix(P[EL], 1.85, w); P[ER] = mix(P[ER], 1.85, w);
+    P[ALZ] = mix(P[ALZ], 0.42, w); P[ARZ] = mix(P[ARZ], -0.42, w);
+  } else if (h == 3) { // hands on the hips
+    P[ALZ] = mix(P[ALZ], -0.45, w); P[ARZ] = mix(P[ARZ], 0.45, w); P[ALY] = mix(P[ALY], 1.1, w); P[ARY] = mix(P[ARY], -1.1, w);
+    P[EL] = mix(P[EL], 1.25, w); P[ER] = mix(P[ER], 1.25, w); P[ALX] = mix(P[ALX], 0.1, w); P[ARX] = mix(P[ARX], 0.1, w);
+  } else if (h == 4) { // hands folded in front
+    P[ALX] = mix(P[ALX], -0.3, w); P[ARX] = mix(P[ARX], -0.3, w); P[EL] = mix(P[EL], 1.05, w); P[ER] = mix(P[ER], 1.05, w);
+    P[ALZ] = mix(P[ALZ], 0.3, w); P[ARZ] = mix(P[ARZ], -0.3, w);
+  }
+}
+void sitPose(inout float P[NP]) { P[LLX] = -1.45; P[LRX] = -1.45; P[KL] = 1.45; P[KR] = 1.45; P[BODYY] = -0.072; P[LLZ] = -0.08; P[LRZ] = 0.08; P[SPX] = 0.05; }
+void crouch(inout float P[NP], float k) { P[LLX] = -1.25 * k; P[LRX] = -1.25 * k; P[KL] = 2.2 * k; P[KR] = 2.2 * k; P[BODYY] = -0.068 * k; P[SPX] = 0.45 * k; }
+
+// Target pose of gesture g (face already set by the emotion). Port of client/three/people.ts.
+void gesturePose(int g, float u, float gl, float tl, int habit, float hw, bool old, bool female, bool kid, int emo, inout float P[NP]) {
+  if (g == 0 || g == 1 || g == 52) { idleStance(P, u, gl, tl, habit, hw, old, female, kid); }
+  else if (g == 2 || g == 3 || g == 4) { // hoe, chop, pick
+    float big = g == 2 ? 1.25 : 1.85; float k = strike(u * (g == 2 ? 0.75 : 0.65));
+    P[ARX] = -0.55 - big * k; P[ALX] = P[ARX]; P[ER] = 0.35 + 0.35 * k; P[EL] = P[ER]; P[ALZ] = 0.32; P[ARZ] = -0.32;
+    P[SPX] = 0.3 - 0.32 * k; P[LLX] = -0.28; P[LRX] = 0.18; P[KL] = 0.25; P[HX] = 0.25 - 0.15 * k; P[BODYY] = -0.006 * (1.0 - k);
+  } else if (g == 5) { // dig
+    float k = sin(u * 2.4);
+    P[ARX] = -0.8 - 0.4 * k; P[ALX] = -1.0 - 0.3 * k; P[ER] = 0.5; P[EL] = 0.9; P[ALZ] = 0.3; P[ARZ] = -0.2;
+    P[SPX] = 0.35 + 0.15 * k; P[KL] = 0.35 + 0.2 * k; P[KR] = P[KL]; P[BODYY] = -0.012 - 0.008 * k; P[LLX] = -0.3; P[LRX] = 0.1; P[HX] = 0.3;
+  } else if (g == 6) { // sow
+    float k = sin(u * 1.9);
+    P[ALX] = -0.35; P[EL] = 1.35; P[ALZ] = 0.25; P[ARX] = -0.55 - 0.35 * abs(k); P[ARZ] = 0.35 + 0.65 * k; P[ER] = 0.3; P[SPY] = -0.25 * k; P[HY] = -0.3 * k; P[HX] = 0.2;
+  } else if (g == 7) { // reap
+    float k = sin(u * 1.6);
+    crouch(P, 0.45); P[SPX] = 0.6; P[ARX] = -0.9; P[ARZ] = -0.1 + 0.7 * k; P[ER] = 0.4; P[ALX] = -0.9; P[EL] = 0.6; P[SPY] = -0.25 * k; P[HX] = 0.3;
+  } else if (g == 8) { // saw
+    float k = sin(u * 4.2);
+    P[ARX] = -1.05 + 0.25 * k; P[ER] = 1.0 - 0.55 * k; P[ALX] = -0.7; P[EL] = 0.8; P[ALZ] = 0.2; P[SPX] = 0.3; P[HX] = 0.35; P[SPY] = 0.06 * k; P[LLX] = -0.25; P[LRX] = 0.2;
+  } else if (g == 9 || g == 10) { // hammer, tinker
+    float k = strike(u * (g == 9 ? 1.25 : 0.9));
+    P[ARX] = -0.65 - 1.35 * k; P[ER] = 0.55 + 0.9 * k; P[ARZ] = -0.15; P[ALX] = -0.75; P[EL] = 0.75; P[ALZ] = 0.2; P[SPX] = 0.2 + 0.06 * (1.0 - k); P[HX] = 0.3; P[LLX] = -0.15; P[LRX] = 0.12;
+  } else if (g == 11) { // knead
+    float k = sin(u * 2.6);
+    P[ALX] = -0.9 - 0.2 * k; P[ARX] = P[ALX]; P[EL] = 0.75 - 0.35 * k; P[ER] = P[EL]; P[ALZ] = 0.25; P[ARZ] = -0.25; P[SPX] = 0.24 + 0.1 * k; P[HX] = 0.3;
+  } else if (g == 12) { // spin
+    P[ALX] = -1.25; P[EL] = 1.3; P[ALZ] = 0.15; P[ARX] = -0.55; P[ER] = 1.35 + 0.18 * sin(u * 9.0); P[ARY] = 0.2 * sin(u * 4.5); P[HX] = 0.12; P[HY] = -0.15;
+  } else if (g == 13 || g == 14) { // preach, sing
+    float k = sin(u * 0.9), k2 = max(0.0, sin(u * 1.7 + 1.0));
+    P[ALX] = -0.95 - 0.55 * k2; P[ARX] = P[ALX]; P[ALZ] = -0.55 - 0.35 * k; P[ARZ] = 0.55 + 0.35 * k; P[EL] = 0.45; P[ER] = 0.45; P[SPX] = -0.06; P[HX] = -0.12; P[HY] = 0.3 * sin(u * 0.4);
+    P[MOUTHO] = g == 14 ? 0.6 + 0.3 * sin(u * 3.0) : 0.3 + 0.3 * sin(u * 9.0);
+    if (g == 14) { P[ALX] = -0.25; P[ARX] = -0.25; P[EL] = 1.0; P[ER] = 1.0; P[ALZ] = 0.25; P[ARZ] = -0.25; }
+  } else if (g == 15 || g == 16) { // read, chalk
+    P[ALX] = -0.55; P[EL] = 1.35; P[ALZ] = 0.25; P[ARX] = -0.5; P[ER] = 1.3 + 0.1 * sin(u * 0.7); P[ARZ] = -0.2; P[HX] = 0.38; P[HY] = -0.08;
+    if (g == 16) { P[ER] = 1.45 + 0.12 * sin(u * 6.0); P[ARY] = 0.15 * sin(u * 3.0); }
+  } else if (g == 17) { // gather
+    float k = sin(u * 1.7);
+    crouch(P, 0.7); P[ARX] = -0.9 - 0.25 * k; P[ER] = 0.3; P[ALX] = -0.6; P[EL] = 1.1; P[HX] = 0.4; P[SPY] = 0.12 * k;
+  } else if (g == 18) { // milk
+    sitPose(P); P[ALX] = -1.0; P[ARX] = -1.0; P[EL] = 0.5 + 0.3 * sin(u * 6.0); P[ER] = 0.5 - 0.3 * sin(u * 6.0); P[SPX] = 0.35; P[HX] = 0.2;
+  } else if (g == 19 || g == 20) { // count, trade
+    P[ARX] = -0.65; P[ER] = 1.25; P[ALX] = -0.6; P[EL] = 1.2; P[ALZ] = 0.25; P[ARZ] = -0.2; P[HX] = 0.32;
+    if (g == 20) { P[ARX] = -1.05 - 0.15 * sin(u * 1.3); P[ER] = 0.5; P[HX] = 0.0; P[HY] = gl * 0.5; P[SMILE] = max(P[SMILE], 0.5); P[MOUTHO] = 0.2 + 0.2 * sin(u * 8.0); }
+    else P[ER] = 1.25 + 0.1 * sin(u * 5.0);
+  } else if (g == 21) { // wipe
+    P[ALX] = -0.6; P[EL] = 1.3; P[ARX] = -0.6 + 0.12 * sin(u * 5.0); P[ER] = 1.35 + 0.15 * cos(u * 5.0); P[ARZ] = -0.15; P[HX] = 0.28;
+  } else if (g == 22) { // draw the bow
+    P[ALX] = -1.5; P[ALZ] = -0.05; P[EL] = 0.05; P[ARX] = -1.45; P[ER] = 2.0 + 0.2 * sin(u * 0.8); P[ARZ] = -0.2; P[SPY] = 0.35; P[HY] = -0.35; P[LLX] = -0.25; P[LRX] = 0.2;
+  } else if (g == 23) { // lantern
+    idleStance(P, u, gl, tl, habit, hw, old, female, kid); P[ARX] = -1.1; P[ER] = 0.55; P[ARZ] = -0.1; P[HY] = sin(u * 0.5) * 0.6;
+  } else if (g == 24) { // water
+    idleStance(P, u, gl, tl, habit, hw, old, female, kid); P[ARX] = -0.1; P[ARZ] = -0.15; P[ER] = 0.1; P[SPZ] = -0.06;
+  } else if (g == 25) { // lookout
+    idleStance(P, u, gl, tl, habit, hw, old, female, kid); P[ARX] = -2.05; P[ER] = 2.15; P[ARZ] = 0.35; P[HY] = sin(u * 0.45) * 0.55; P[HX] = -0.1; P[SPX] = 0.02;
+  } else if (g == 26 || g == 27) { // talk: listening / speaking with gestures
+    idleStance(P, u, gl, tl, habit, hw, old, female, kid);
+    if (g == 27) {
+      float g1 = max(0.0, sin(u * 1.9)), g2 = sin(u * 1.13 + 1.0), g3 = max(0.0, sin(u * 1.4 + 2.5));
+      P[ARX] = -0.35 - 0.6 * g1; P[ER] = 0.8 + 0.7 * g1; P[ARZ] = -0.1 + 0.25 * g2; P[ARY] = -0.3 * g1;
+      if (habit != 2) { P[ALX] = -0.2 - 0.5 * g3; P[EL] = 0.5 + 0.8 * g3; P[ALZ] = 0.1 - 0.2 * g2; P[ALY] = 0.3 * g3; }
+      P[HX] = sin(u * 2.7) * 0.07; P[HY] = gl * 0.3; P[MOUTHO] = 0.25 + 0.35 * max(0.0, sin(u * 11.0)) * max(0.0, sin(u * 2.3));
+      if (emo == 3) { P[ARX] = -0.9 - 0.5 * strike(u * 1.2); P[ER] = 1.6; P[SPX] = 0.08; }
+      if (emo == 1) { P[ALZ] = -0.4 * g3; P[ARZ] = 0.4 * g1; }
+    } else { P[HX] = max(0.0, sin(u * 1.6)) * 0.1; P[HZ] = 0.1 + tl * 0.4; }
+  } else if (g == 28 || g == 29) { // drink, eat
+    float sip = smoothstep(0.45, 0.65, sin(u * (g == 29 ? 1.3 : 0.9)));
+    idleStance(P, u, gl, tl, habit, hw, old, female, kid); P[HY] *= 0.3;
+    P[ARX] = -0.55 - 0.45 * sip; P[ER] = 1.35 + 0.85 * sip; P[ARZ] = -0.1 + 0.25 * sip; P[HX] = -0.18 * sip + 0.05;
+  } else if (g == 30) { // pray (kneeling)
+    P[LLX] = -0.05; P[LRX] = -0.05; P[KL] = 1.6; P[KR] = 1.6; P[BODYY] = -0.06; P[ALX] = -0.65; P[ARX] = -0.65; P[EL] = 1.55; P[ER] = 1.55; P[ALZ] = 0.42; P[ARZ] = -0.42;
+    P[HX] = 0.32; P[EYES] = 0.1; P[SPX] = 0.08; P[MOUTHO] = 0.1 * max(0.0, sin(u * 5.0));
+  } else if (g == 31) { // mourn
+    P[HX] = 0.5; P[SPX] = 0.22; P[ALX] = -0.3; P[ARX] = -0.3; P[EL] = 1.0; P[ER] = 1.0; P[ALZ] = 0.3; P[ARZ] = -0.3; P[SMILE] = -0.8; P[BROW] = -0.4; P[EYES] = 0.55;
+  } else if (g == 32) { // sleep (sitting, head down)
+    sitPose(P); P[HX] = 0.45; P[EYES] = 0.06; P[SMILE] = 0.0; P[ALX] = -0.4; P[ARX] = -0.4; P[EL] = 0.6; P[ER] = 0.6;
+  } else if (g == 33) { // dance
+    float k = sin(u * 5.2), hop = abs(sin(u * 5.2));
+    P[BODYY] = 0.018 * hop; P[BODYRY] = sin(u * 0.9) * 1.2; P[LLX] = -0.45 * max(0.0, k); P[LRX] = -0.45 * max(0.0, -k); P[KL] = 0.6 * max(0.0, k); P[KR] = 0.6 * max(0.0, -k);
+    P[ALZ] = -1.1 - 0.25 * k; P[ARZ] = 1.1 - 0.25 * k; P[EL] = 0.4; P[ER] = 0.4; P[ALX] = -0.3; P[ARX] = -0.3; P[SPZ] = 0.08 * k; P[HZ] = -0.1 * k;
+    P[SMILE] = max(P[SMILE], 0.9); P[EYES] = min(P[EYES], 0.75);
+  } else if (g == 34) { // clap
+    idleStance(P, u, gl, tl, habit, hw, old, female, kid); float k = sin(u * 10.0);
+    P[ALX] = -0.95; P[ARX] = -0.95; P[EL] = 1.25; P[ER] = 1.25; P[ALZ] = 0.32 + 0.18 * k; P[ARZ] = -0.32 - 0.18 * k; P[BODYY] = 0.006 * abs(sin(u * 5.0)); P[SMILE] = max(P[SMILE], 0.8);
+  } else if (g == 35) { // fiddle
+    P[ALX] = -1.35; P[ALZ] = -0.25; P[EL] = 1.95; P[ARX] = -0.95; P[ER] = 1.0 + 0.55 * sin(u * 4.0); P[ARZ] = 0.25 + 0.2 * sin(u * 4.0); P[HZ] = -0.3; P[HX] = 0.1;
+    P[BODYRZ] = 0.05 * sin(u * 2.6); P[EYES] = 0.5; P[SMILE] = 0.6;
+  } else if (g == 36) { // flute
+    P[ALX] = -1.25; P[ARX] = -1.25; P[EL] = 2.05; P[ER] = 2.05; P[ALZ] = 0.35; P[ARZ] = -0.55; P[HX] = -0.05; P[BODYRZ] = 0.04 * sin(u * 2.2); P[SPX] = -0.04 * sin(u * 1.1);
+  } else if (g == 37) { // drum
+    sitPose(P); float k = sin(u * 9.0); P[ALX] = -0.75 - 0.3 * k; P[ARX] = -0.75 + 0.3 * k; P[EL] = 1.2; P[ER] = 1.2; P[ALZ] = 0.25; P[ARZ] = -0.25; P[HX] = 0.25; P[HY] = 0.2 * sin(u * 1.3);
+  } else if (g == 38) { // bowl (skittles)
+    float f2 = fract(u / 3.2);
+    float back = smoothstep(0.3, 0.5, f2) * (1.0 - smoothstep(0.5, 0.62, f2)), fwd = smoothstep(0.5, 0.62, f2) * (1.0 - smoothstep(0.8, 1.0, f2)), lunge = smoothstep(0.45, 0.6, f2) * (1.0 - smoothstep(0.82, 1.0, f2));
+    P[ARX] = -0.65 + 1.4 * back - 1.0 * fwd; P[ER] = 1.2 * (1.0 - back - fwd) + 0.1; P[ARZ] = -0.05;
+    P[ALX] = -0.4 - 0.5 * lunge; P[ALZ] = -0.35 * lunge; P[EL] = 0.5;
+    P[LLX] = -0.75 * lunge; P[KL] = 0.7 * lunge; P[LRX] = 0.35 * lunge; P[KR] = 0.25 * lunge; P[BODYY] = -0.03 * lunge; P[SPX] = 0.35 * lunge; P[HX] = -0.1 * fwd;
+  } else if (g == 39) { // set pins
+    crouch(P, 0.6); P[ARX] = -0.9; P[ALX] = -0.9; P[ER] = 0.4; P[EL] = 0.4;
+  } else if (g == 40) { // play
+    float k = sin(u * 7.0), hop = abs(sin(u * 3.5));
+    P[BODYY] = 0.028 * hop; P[KL] = 0.4 * (1.0 - hop); P[KR] = P[KL]; P[ALX] = -1.6 + 0.9 * k; P[ARX] = -1.6 - 0.9 * k; P[ALZ] = -0.4; P[ARZ] = 0.4; P[EL] = 0.5; P[ER] = 0.5;
+    P[BODYRY] = sin(u * 1.3) * 0.8; P[SMILE] = max(P[SMILE], 1.0); P[MOUTHO] = 0.5; P[EYES] = min(P[EYES], 0.7);
+  } else if (g == 41) { // skip rope
+    float f2 = fract(u * 1.4), air = sin(3.14159 * f2);
+    P[BODYY] = 0.04 * air; P[KL] = 0.15 + 0.5 * (1.0 - air) * (1.0 - air); P[KR] = P[KL]; P[LLX] = -0.2 * air; P[LRX] = P[LLX];
+    P[ALZ] = -0.55; P[ARZ] = 0.55; P[ALX] = -0.3 + 0.5 * cos(f2 * 6.2832); P[ARX] = P[ALX]; P[EL] = 0.7; P[ER] = 0.7; P[SMILE] = max(P[SMILE], 0.9);
+  } else if (g == 42) { // marbles
+    crouch(P, 0.95); P[SPX] = 0.6; P[ARX] = -0.85; P[ER] = 0.3 + 0.5 * strike(u * 0.8); P[ALX] = -0.5; P[EL] = 0.6; P[HX] = 0.45;
+  } else if (g == 43) { // hide
+    crouch(P, 1.0); P[SPX] = 0.7; P[ALX] = -1.6; P[ARX] = -1.6; P[EL] = 2.3; P[ER] = 2.3; P[ALZ] = 0.4; P[ARZ] = -0.4; P[HX] = 0.3; P[HY] = sin(u * 0.7) * 0.4;
+  } else if (g == 44) { // fish
+    sitPose(P); P[ARX] = -0.95 + 0.06 * sin(u * 0.6) - (fract(u * 0.13) < 0.06 ? 0.35 : 0.0); P[ER] = 0.55; P[ALX] = -0.5; P[EL] = 1.2; P[HX] = 0.12;
+  } else if (g == 45) { // sit
+    sitPose(P); P[ALX] = -0.45; P[ARX] = -0.45; P[EL] = 0.9; P[ER] = 0.9; P[ALZ] = 0.15; P[ARZ] = -0.15; P[HY] = gl;
+  } else if (g == 46) { // juggle
+    P[ALX] = -0.85 - 0.35 * sin(u * 6.0); P[ARX] = -0.85 + 0.35 * sin(u * 6.0); P[EL] = 1.2; P[ER] = 1.2; P[ALZ] = 0.15; P[ARZ] = -0.15; P[HX] = -0.35; P[SMILE] = 0.8;
+  } else if (g == 47) { // stargaze
+    idleStance(P, u, gl, tl, habit, hw, old, female, kid); P[HX] = -0.55; P[ALX] = -0.95; P[EL] = 0.9; P[SPX] = -0.08; P[HY] = sin(u * 0.3) * 0.4;
+  } else if (g == 48) { // carry on the shoulder
+    idleStance(P, u, gl, tl, 0, 0.0, false, female, kid); P[ARX] = -2.5; P[ER] = 1.6; P[ARZ] = 0.12; P[SPZ] = -0.06;
+  } else if (g == 49) { // basket on the arm
+    idleStance(P, u, gl, tl, 0, 0.0, false, female, kid); P[ALX] = -0.25; P[EL] = 1.5; P[ALZ] = 0.1;
+  } else if (g == 50) { // carry in front
+    idleStance(P, u, gl, tl, 0, 0.0, false, female, kid); P[ALX] = -0.85; P[ARX] = -0.85; P[EL] = 0.9; P[ER] = 0.9; P[ALZ] = 0.32; P[ARZ] = -0.32;
+  } else if (g == 51) { // stroll: hands behind the back
+    idleStance(P, u, gl, tl, 0, 0.0, false, female, kid); P[ALX] = 0.38; P[ARX] = 0.38; P[EL] = 0.9; P[ER] = 0.9; P[ALZ] = 0.22; P[ARZ] = -0.22;
+  }
+  // emotion body language on calm stances
+  if (g <= 1 || g == 26 || g == 27 || g == 52) {
+    float ki = 1.0;
+    if (emo == 2 || emo == 7) { P[SPX] += 0.14 * ki; P[HX] += 0.28 * ki; }
+    else if (emo == 8) { P[HX] += 0.35 * ki; P[HY] += 0.3 * ki; }
+    else if (emo == 3) { P[SPX] += 0.06; P[ALZ] -= 0.12 * ki; P[ARZ] += 0.12 * ki; }
+    else if (emo == 4) { P[SPX] += 0.08; P[ALZ] += 0.2; P[ARZ] -= 0.2; P[EL] = 1.2; P[ER] = 1.2; P[HX] += 0.1; }
+    else if (emo == 1) P[BODYY] += 0.006 * max(0.0, sin(u * 5.0));
+    else if (emo == 5) { P[HZ] += 0.15; P[SPX] += 0.05; }
+    else if (emo == 6) { P[HZ] -= 0.12; }
+  }
+}
+
+void main() {
+  vI = vec4(0.0);
+  vX = aAux;
+  float pa = floor(aAux.x / 32.0 + 0.001);
+  int part = int(pa);
+  int bone = int(aAux.x - pa * 32.0 + 0.5);
+  uint LA = uint(iB.w), LB = uint(iD.y), PW = uint(iD.z);
+  bool female = (LA & 1u) != 0u, kid = (LA & 2u) != 0u, old = (LA & 4u) != 0u, hat = (LA & 8u) != 0u;
+  int hair = int(bits(LA, 4, 31u)), beard = int(bits(LA, 9, 7u)), hatS = int(bits(LA, 12, 7u)), outfit = int(bits(LA, 15, 7u));
+  int gest = int(PW & 63u), itemR = int(bits(PW, 6, 63u)), itemL = int(bits(PW, 12, 63u)), emo = int(bits(PW, 18, 15u)), hi = int(bits(PW, 22, 3u));
+  bool dress = outfit == 4 || outfit == 5;
+  bool cloak = bits(LB, 22, 1u) != 0u;
+  // ---- part visibility
+  bool vis = true;
+  if (bone == 18 || bone == 17) vis = part == itemR;
+  else if (bone == 19) vis = part == itemL;
+  else if (part >= 64) vis = hat && part - 64 == hatS;
+  else if (part >= 55) vis = beard == part - 55;
+  else if (part >= 32) vis = hair == part - 32;
+  else if (part >= 20 && part < 24) vis = int(bits(LB, 9, 3u)) == part - 20;
+  else if (part == 1) vis = dress;
+  else if (part == 2) vis = outfit == 3;
+  else if (part == 3) vis = dress && bits(LA, 19, 1u) != 0u;
+  else if (part == 4) vis = bits(LB, 23, 1u) != 0u;
+  else if (part == 5) vis = outfit == 1;
+  else if (part == 6) vis = outfit == 2;
+  else if (part == 7) vis = outfit == 5;
+  else if (part == 8) vis = bits(LA, 20, 1u) != 0u && !cloak;
+  else if (part == 9) vis = bits(LA, 21, 1u) != 0u;
+  else if (part == 10) vis = bits(LA, 23, 1u) != 0u && outfit == 0;
+  else if (part == 11) vis = bits(LA, 18, 1u) != 0u && !cloak;
+  else if (part == 12 || part == 26) vis = (outfit == 0 || outfit == 1) && (part == 12 || bits(LB, 18, 1u) != 0u);
+  else if (part == 13) vis = bits(LB, 21, 1u) != 0u && outfit != 3;
+  else if (part == 14) vis = cloak;
+  else if (part == 15) vis = bits(LA, 22, 1u) != 0u;
+  else if (part == 16) vis = female;
+  else if (part == 17) vis = gest == 45 || gest == 44 || gest == 18 || gest == 37 || gest == 32;
+  else if (part == 18 || part == 24) vis = outfit <= 2;
+  else if (part == 19 || part == 25) vis = dress;
+  // level of detail: facial features, lashes, glasses and noses vanish in the distance (cheap early-out)
+  float camD = distance(U_CAM, iA.xyz);
+  if (camD > 34.0 && (bone >= 12 && bone <= 16 || part == 15 || part == 16 || (part >= 20 && part < 24))) vis = false;
+  if (camD > 70.0 && (bone >= 17 || part == 26 || part == 12 || part == 11 || part == 10)) vis = false;
+#ifdef SHADOW
+  if ((bone >= 12 && bone <= 16) || iB.x >= 2.0) vis = false; // face details and portraits cast no shadow
+#endif
+  if (!vis) { gl_Position = vec4(0.0, 0.0, -10.0, 1.0); vW = vec3(0.0); vN = vec3(0.0, 1.0, 0.0); vC = vec3(0.0); return; }
+
+  // ---- per-person proportions
+  float seedF = floor(iD.w / 4096.0) / 4095.0;
+  float rest = iD.w - floor(iD.w / 4096.0) * 4096.0;
+  int prevG = int(mod(rest, 64.0));
+  float blend = smoothstep(0.0, 1.0, floor(rest / 64.0) / 63.0);
+  float girth = kid ? 0.95 : 0.9 + float(bits(LB, 19, 3u)) * 0.07;
+  float gq = sqrt(girth);
+  float legK = kid ? 0.78 : 0.86 + (fract(seedF * 13.7) - 0.5) * 0.08;
+  float torsoK = kid ? 0.9 : 1.0 + (fract(seedF * 7.3) - 0.5) * 0.06;
+  float headK = kid ? 1.42 : old ? 1.2 : 1.24;
+  float hipW = HIP * legK;
+  // warp of the rest pose by bone group
+  vec3 p = aPos;
+  vec3 n = aNrm;
+  bool legB = bone >= 8 && bone <= 11;
+  bool headB = bone == 3 || (bone >= 12 && bone <= 16);
+  bool armB = (bone >= 4 && bone <= 7) || bone == 18 || bone == 19;
+  if (legB) {
+    float sx = p.x < 0.0 ? -1.0 : 1.0;
+    p = vec3(p.x + sx * LEGX * (gq - 1.0), p.y * legK, p.z);
+  } else if (headB) {
+    float nw = hipW + (NECK - HIP) * torsoK;
+    p = vec3(0.0, nw, 0.0) + (p - vec3(0.0, NECK, 0.0)) * headK;
+  } else if (armB) {
+    float sx = p.x < 0.0 ? -1.0 : 1.0;
+    p = vec3(p.x + sx * SHX * (girth - 1.0), hipW + (p.y - HIP) * torsoK, p.z);
+  } else if (bone != 0) {
+    float y = p.y < HIP ? p.y * legK : hipW + (p.y - HIP) * torsoK;
+    p = vec3(p.x * girth, y, p.z * girth);
+  }
+  float shW = hipW + (SHY - HIP) * torsoK, elW = hipW + (ELBOW - HIP) * torsoK, neckW = hipW + (NECK - HIP) * torsoK;
+  float shX = SHX * girth, legXw = LEGX * gq;
+
+  // ---- pose: face from the emotion, then the gesture; blend from the previous gesture
+  float t = U_TIME;
+  float u = t + seedF * 17.0;
+  float zf = floor(iB.z);
+  float walkA = iB.z - zf;
+  bool run = mod(zf, 4.0) >= 2.0;
+  float inten = floor(zf / 4.0) / 7.0;
+  float gl = (vnoise(vec2(u * 0.17, seedF * 31.0)) - 0.5) * 1.3;
+  float tl = (vnoise(vec2(u * 0.11 + 7.0, seedF * 17.0)) - 0.5) * 0.5;
+  float hp = u / 13.0 + seedF * 3.0, hf = fract(hp) * 13.0;
+  float hh = hash12(vec2(floor(hp), seedF * 91.0));
+  int habit = hh < 0.45 ? 0 : 1 + int(fract(hh * 7.31) * 4.0);
+  float hw = smoothstep(0.0, 1.4, hf) * smoothstep(13.0, 11.6, hf);
+  float P[NP];
+  float Q[NP];
+  for (int i = 0; i < NP; i++) { P[i] = 0.0; }
+  P[ALZ] = 0.06; P[ARZ] = -0.06; P[EL] = 0.12; P[ER] = 0.12; P[EYES] = 1.0;
+  P[SPX] = old ? 0.16 : 0.0;
+  // face [smile, brow, browUp, eyes] per emotion
+  vec4 fc = vec4(0.15, 0.0, 0.0, 1.0);
+  float fk = min(1.0, 0.4 + inten);
+  if (emo == 1) fc = vec4(1.0, 0.0, 0.002, 0.62);
+  else if (emo == 6) fc = vec4(0.8, -0.1, 0.002, 0.7);
+  else if (emo == 2) fc = vec4(-0.8, -0.35, 0.0, 0.85);
+  else if (emo == 7) fc = vec4(-1.0, -0.45, 0.0, 0.7);
+  else if (emo == 8) fc = vec4(-0.5, -0.3, -0.002, 0.75);
+  else if (emo == 3) fc = vec4(-0.6, 0.45, -0.003, 0.9);
+  else if (emo == 4) fc = vec4(-0.3, -0.4, 0.004, 1.22);
+  else if (emo == 5) fc = vec4(0.25, -0.15, 0.004, 1.12);
+  if (emo != 0) { P[SMILE] = fc.x * fk; P[BROW] = fc.y * fk; P[BROWUP] = fc.z * fk; P[EYES] = 1.0 + (fc.w - 1.0) * fk; }
+  else P[SMILE] = 0.15;
+  for (int i = 0; i < NP; i++) Q[i] = P[i];
+  gesturePose(gest, u, gl, tl, habit, hw, old, female, kid, emo, P);
+  if (blend < 0.999 && prevG != gest) {
+    gesturePose(prevG, u, gl, tl, habit, hw, old, female, kid, emo, Q);
+    for (int i = 0; i < NP; i++) P[i] = mix(Q[i], P[i], blend);
+  }
+  // blink (not in portraits)
+  if (fract(u * 0.23 + seedF * 7.0) < 0.022 && iB.x < 2.0) P[EYES] = 0.08;
+  if (iB.x >= 2.0) { P[EYES] = max(P[EYES], 0.85); P[SMILE] = max(P[SMILE], 0.35); P[HY] = 0.0; P[HX] = -0.05; P[HZ] = 0.06; }
+
+  // ---- walk / run cycle on top (stride-locked phase from the CPU)
+  float w = walkA;
+  float A = (kid ? 1.15 : old ? 0.6 : 1.0) * (run ? 1.3 : 1.0);
+  float swing = outfit == 3 ? 0.35 : 1.0;
+  float ph = iB.y, s = sin(ph), c = cos(ph);
+  float lLx = P[LLX] * (1.0 - w) - 0.5 * A * s * w * swing, lRx = P[LRX] * (1.0 - w) + 0.5 * A * s * w * swing;
+  float kL = P[KL] * (1.0 - w) + w * A * (0.08 + 0.8 * max(0.0, c)) * swing, kR = P[KR] * (1.0 - w) + w * A * (0.08 + 0.8 * max(0.0, -c)) * swing;
+  bool armFree = gest < 48 && gest != 23;
+  float aLx = P[ALX], aRx = P[ARX], eL = P[EL], eR = P[ER];
+  bool hR = itemR != 0 && itemR < 40, cane = itemL == 27;
+  if (w > 0.01) {
+    float aw = (run ? 0.9 : 0.42) * A * w;
+    if (armFree && !cane) { aLx += aw * s; eL += w * (0.15 + 0.3 * max(0.0, -s)) * (run ? 2.5 : 1.0); }
+    if (armFree && !hR) { aRx -= aw * s; eR += w * (0.15 + 0.3 * max(0.0, s)) * (run ? 2.5 : 1.0); }
+    else if (hR && armFree) { aRx = aRx * (1.0 - w) + w * -0.35; eR = eR * (1.0 - w) + w * 0.9; }
+    if (cane) { aLx = aLx * (1.0 - w) + w * (-0.45 + 0.12 * s); eL = eL * (1.0 - w) + w * 0.4; }
+  }
+  float bob = w * A * 0.011 * c * c * (run ? 2.2 : 1.0);
+  float breathe = sin(t * 2.2 + seedF * 6.0) * 0.008 * (1.0 - w);
+
+  // ---- face bones (deform in head space, before the head turns)
+  vec3 eyeC = vec3(0.0, neckW + (HRR - 0.002) * headK, 0.0);
+  if (bone == 12) { p.y = eyeC.y + (p.y - eyeC.y) * max(0.05, P[EYES]); }
+  else if (bone == 13) {
+    vec3 mc = vec3(0.0, neckW + (HRR - 0.031 + 0.007) * headK, 0.0);
+    float sm = P[SMILE], mo = P[MOUTHO];
+    float ky = 0.45 + abs(sm) * 0.55 + mo * 1.2;
+    float dy = (p.y - mc.y) * ky;
+    if (sm < 0.0) dy = -dy - 0.004 * headK;
+    p.y = mc.y + dy - mo * 0.002;
+    p.x *= 1.0 - abs(sm) * 0.15 - mo * 0.25;
+    if (sm < 0.0) n.y = -n.y;
+    if (beard == 2 || beard == 3) p.z += 0.0045; // keep the mouth in front of a full beard
+  } else if (bone == 14) {
+    float my = neckW + (HRR - 0.031) * headK;
+    float mo = P[MOUTHO];
+    p.y = my + (p.y - my) * max(0.02, mo);
+    p.x *= 0.6 + 0.4 * mo;
+  } else if (bone == 15 || bone == 16) {
+    float sg = bone == 15 ? -1.0 : 1.0;
+    vec3 bc = vec3(sg * 0.0275 * headK, neckW + (HRR + 0.021) * headK, 0.0);
+    float a = sg * P[BROW];
+    vec2 d = p.xy - bc.xy;
+    p.xy = bc.xy + vec2(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
+    p.y += P[BROWUP] * 1.25 * headK;
+  }
+
+  // ---- bone chain
+  vec3 hipC = vec3(0.0, hipW, 0.0);
+  if (headB) {
+    mat3 R = eulerXYZ(vec3(P[HX] - w * 0.04, P[HY] * (1.0 - w * 0.6), P[HZ] + w * 0.025 * c));
+    vec3 pv = vec3(0.0, neckW, 0.0);
+    p = R * (p - pv) + pv; n = R * n;
+  }
+  bool foreB = bone == 5 || bone == 7 || bone == 18 || bone == 19;
+  bool left = bone == 4 || bone == 5 || bone == 19;
+  if (foreB) {
+    mat3 R = eulerXYZ(vec3(-(left ? eL : eR), 0.0, 0.0));
+    vec3 pv = vec3(left ? -shX : shX, elW, 0.0);
+    p = R * (p - pv) + pv; n = R * n;
+  }
+  if (armB) {
+    mat3 R = left ? eulerXYZ(vec3(aLx, P[ALY], P[ALZ])) : eulerXYZ(vec3(aRx, P[ARY], P[ARZ]));
+    vec3 pv = vec3(left ? -shX : shX, shW, 0.0);
+    p = R * (p - pv) + pv; n = R * n;
+  }
+  if (headB || armB || bone == 2 || bone == 17) {
+    mat3 R = eulerXYZ(vec3(P[SPX] + w * (run ? 0.2 : 0.05), P[SPY] - w * 0.13 * A * s, P[SPZ]));
+    vec3 q = p - hipC;
+    q.y *= 1.0 + breathe; q.z *= 1.0 + breathe * 0.6;
+    p = R * q + hipC; n = R * n;
+  }
+  if (legB) {
+    bool lft = bone == 8 || bone == 9;
+    if (bone == 9 || bone == 11) {
+      mat3 R = eulerXYZ(vec3(lft ? kL : kR, 0.0, 0.0));
+      vec3 pv = vec3(lft ? -legXw : legXw, KNEE * legK, 0.0);
+      p = R * (p - pv) + pv; n = R * n;
+    }
+    mat3 R = eulerXYZ(vec3(lft ? lLx : lRx, 0.0, lft ? P[LLZ] : P[LRZ]));
+    vec3 pv = vec3(lft ? -legXw : legXw, hipW, 0.0);
+    p = R * (p - pv) + pv; n = R * n;
+  }
+  if (bone != 0) {
+    mat3 R = eulerXYZ(vec3(P[BODYRX], w * 0.09 * A * s, P[BODYRZ] - w * 0.035 * c));
+    p = R * (p - hipC) + hipC; n = R * n;
+    p.y += P[BODYY] + bob;
+  }
+
+  // ---- colour slots
+  int slot = int(aAux.y + 0.5);
+  vec3 skin = unpackRGB(iC.x), hairC = unpackRGB(iC.y), shirt = unpackRGB(iC.z), pants = unpackRGB(iC.w);
+  vec3 col;
+  int sI = int(seedF * 997.0);
+  if (slot == 0) col = skin;
+  else if (slot == 1) col = hairC;
+  else if (slot == 2) col = shirt;
+  else if (slot == 3) col = pants;
+  else if (slot == 4) col = unpackRGB(iD.x);
+  else if (slot == 5) col = vec3(1.0);
+  else if (slot == 6) col = unpackRGB(ACC[int(LB & 7u)]);
+  else if (slot == 7) col = unpackRGB(ACCB[int(bits(LB, 3, 7u))]);
+  else if (slot == 8) col = mix(unpackRGB(EYEC[int(bits(LB, 6, 7u))]), vec3(0.006, 0.004, 0.003), 0.55);
+  else if (slot == 9) col = mix(skin, female ? vec3(0.4, 0.05, 0.06) : vec3(0.22, 0.05, 0.04), female ? 0.72 : 0.62);
+  else if (slot == 10) col = mix(skin, vec3(0.87, 0.2, 0.16), kid ? 0.55 : female ? 0.42 : 0.22);
+  else if (slot == 11) col = unpackRGB(SHO[sI % 4]);
+  else if (slot == 12) { int k = int(bits(LB, 14, 7u)); col = k == 0 ? pants : unpackRGB(SKR[k]); }
+  else if (slot == 13) col = hairC * 0.62;
+  else if (slot == 14 || slot == 16) {
+    col = outfit == 2 || cloak ? unpackRGB(ACC[int(LB & 7u)]) : outfit == 5 ? vec3(0.9, 0.87, 0.8) : shirt;
+    if (slot == 16 && bits(LB, 17, 1u) != 0u && !cloak) col = skin;
+  }
+  else if (slot == 15) col = unpackRGB(APR[int(bits(LB, 11, 7u))]);
+  else if (slot == 17) col = kid ? skin : unpackRGB(STK[sI % 4]);
+  else if (slot == 18) col = mix(skin, vec3(0.63, 0.19, 0.14), old ? 0.24 : 0.14);
+  else col = unpackRGB(BON[(sI / 4) % 4]);
+  col *= aCol;
+  // hair: darker towards the roots / nape, a sheen on the crown
+  if (slot == 1 || slot == 13) col *= mix(0.78, 1.1, smoothstep(NECK + 0.02, NECK + 2.0 * HRR, aPos.y));
+
+  float sc = iB.x;
+  p *= sc;
+  float yaw = iA.w + P[BODYRY];
+  p = yawRot(p, yaw);
+  n = yawRot(n, yaw);
+  p += iA.xyz;
+  vW = p;
+  vN = n;
+  vC = col;
+  vI = vec4(hi == 2 ? 1.0 : hi == 1 ? 0.5 : 0.0, 0.0, 0.0, 0.0);
+#ifdef SHADOW
+  gl_Position = U_LVP * vec4(p, 1.0);
+#else
+  gl_Position = U_VP * vec4(p, 1.0);
+#endif
+}
+"#
+
+// =====================================================================================
+// Badge sprites: camera-facing quads with procedural (SDF) icons; unlit, faded with distance.
+// =====================================================================================
+
+pub const BADGE_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+out vec2 vUV;
+out vec4 vK;
+out float vFade;
+void main() {
+  float kind = iA.w;
+  float t = U_TIME;
+  float sd = fract(iB.w);
+  vec3 c = iA.xyz;
+  float sz = iB.x;
+  float alpha = iB.z;
+  vec2 q = aPos.xy;
+  if (kind > 1.5 && kind < 2.5) q.x *= 1.5;
+  // gentle bob; hearts / notes / sleep letters rise and fade on a loop (building hearts: iB.w < 0)
+  if (iB.w >= 0.0) {
+    c.y += sin(t * 2.1 + sd * 30.0) * 0.015;
+    if (kind > 2.5) {
+      float ph = fract(t * (kind > 3.5 ? 0.35 : 0.45) + sd * 7.0);
+      c.y += ph * 0.35;
+      c.x += sin(ph * 6.0 + sd * 20.0) * 0.06;
+      alpha *= smoothstep(0.0, 0.15, ph) * (1.0 - smoothstep(0.65, 1.0, ph));
+      sz *= 0.7 + 0.5 * ph;
+    }
+  }
+  vec3 V = normalize(U_CAM - c);
+  vec3 R = normalize(cross(vec3(0.0, 1.0, 0.0), V));
+  vec3 Up = cross(V, R);
+  float d = length(U_CAM - c);
+  // keep a readable size when far away, fade out over the overview
+  float k = sz * clamp(d / 11.0, 0.8, 1.9);
+  bool important = iB.w >= 10.0;
+  vFade = alpha * (important ? 1.0 : 1.0 - smoothstep(24.0, 40.0, d));
+  vec3 p = c + (R * q.x + Up * q.y) * k + V * 0.05;
+  vUV = q / vec2(kind > 1.5 && kind < 2.5 ? 1.5 : 1.0, 1.0) * 2.0;
+  if (kind > 1.5 && kind < 2.5) vUV.x *= 1.5;
+  vK = vec4(kind, iB.y, iB.w, sd);
+  gl_Position = U_VP * vec4(p, 1.0);
+}
+"#
+
+pub const BADGE_FS: str = r#"
+in vec2 vUV;
+in vec4 vK;
+in float vFade;
+out vec4 o;
+float dot2(vec2 v) { return dot(v, v); }
+float sdHeart(vec2 p) {
+  p.x = abs(p.x);
+  if (p.y + p.x > 1.0) return sqrt(dot2(p - vec2(0.25, 0.75))) - sqrt(2.0) / 4.0;
+  return sqrt(min(dot2(p - vec2(0.0, 1.0)), dot2(p - 0.5 * max(p.x + p.y, 0.0)))) * sign(p.x - p.y);
+}
+float sdSeg(vec2 p, vec2 a, vec2 b) { vec2 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0); return length(pa - ba * h); }
+float sdBox(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
+// arc: centre c, radius r, from angle a0 to a1 (radians), distance to the stroke
+float sdArc(vec2 p, vec2 c, float r, float a0, float a1) {
+  vec2 d = p - c;
+  float a = atan(d.y, d.x);
+  float m = (a0 + a1) * 0.5, hw = (a1 - a0) * 0.5;
+  float da = a - m;
+  da = da - 6.2831853 * floor((da + 3.14159265) / 6.2831853);
+  if (abs(da) <= hw) return abs(length(d) - r);
+  vec2 e0 = c + r * vec2(cos(a0), sin(a0)), e1 = c + r * vec2(cos(a1), sin(a1));
+  return min(length(p - e0), length(p - e1));
+}
+vec3 srgb(vec3 c) { return pow(c, vec3(2.2)); }
+vec3 emoColor(int e) {
+  if (e == 1) return srgb(vec3(0.965, 0.788, 0.271));
+  if (e == 2) return srgb(vec3(0.435, 0.624, 0.847));
+  if (e == 3) return srgb(vec3(0.886, 0.341, 0.298));
+  if (e == 4) return srgb(vec3(0.643, 0.529, 0.839));
+  if (e == 5) return srgb(vec3(0.31, 0.765, 0.706));
+  if (e == 6) return srgb(vec3(0.937, 0.498, 0.682));
+  if (e == 7) return srgb(vec3(0.49, 0.498, 0.6));
+  if (e == 8) return srgb(vec3(0.91, 0.584, 0.478));
+  return srgb(vec3(0.624, 0.718, 0.788));
+}
+// emotion token (coin): dark rim, coloured face, top highlight, drawn face; p in -1..1
+vec4 token(vec2 p, int e, float px) {
+  float r = length(p);
+  float aa = px * 1.5;
+  float disc = 1.0 - smoothstep(0.92 - aa, 0.92 + aa, r);
+  if (disc <= 0.0) return vec4(0.0);
+  vec3 ink = srgb(vec3(0.2, 0.14, 0.1));
+  vec3 col = mix(ink, emoColor(e), 1.0 - smoothstep(0.8 - aa, 0.8 + aa, r));
+  col = mix(col, vec3(1.0), 0.3 * (1.0 - smoothstep(0.0, 0.5, length((p - vec2(0.0, 0.38)) * vec2(0.7, 1.2)))));
+  float f = 1e3;
+  float lw = 0.075;
+  vec2 q = p * 1.15;
+  if (e == 1) { // joy: happy eyes, open smile
+    f = min(sdArc(q, vec2(-0.3, 0.05), 0.15, 0.3, 2.84), sdArc(q, vec2(0.3, 0.05), 0.15, 0.3, 2.84)) - lw;
+    float m = max(length(q - vec2(0.0, -0.18)) - 0.36, q.y + 0.18);
+    f = min(f, m);
+  } else if (e == 2 || e == 7) { // sadness / grief: frown, tear
+    f = min(length(q - vec2(-0.3, 0.1)) - 0.1, length(q - vec2(0.3, 0.1)) - 0.1);
+    if (e == 7) f = min(sdArc(q, vec2(-0.3, 0.16), 0.13, 3.5, 5.9), sdArc(q, vec2(0.3, 0.16), 0.13, 3.5, 5.9)) - lw;
+    f = min(f, sdArc(q, vec2(0.0, -0.5), 0.3, 0.6, 2.54) - lw);
+    float tear = length((q - vec2(0.36, -0.12)) * vec2(1.4, 1.0)) - 0.1;
+    if (tear < 0.0) col = mix(col, srgb(vec3(0.85, 0.93, 1.0)), 0.9);
+  } else if (e == 3) { // anger: V brows, frown
+    f = min(sdSeg(q, vec2(-0.5, 0.42), vec2(-0.14, 0.26)), sdSeg(q, vec2(0.5, 0.42), vec2(0.14, 0.26))) - lw;
+    f = min(f, min(length(q - vec2(-0.28, 0.06)) - 0.1, length(q - vec2(0.28, 0.06)) - 0.1));
+    f = min(f, sdArc(q, vec2(0.0, -0.6), 0.32, 0.8, 2.34) - lw);
+  } else if (e == 4) { // fear: wide eyes, O mouth
+    float we = min(length(q - vec2(-0.3, 0.12)) - 0.17, length(q - vec2(0.3, 0.12)) - 0.17);
+    if (we < 0.0) col = vec3(1.0);
+    f = min(length(q - vec2(-0.3, 0.1)) - 0.08, length(q - vec2(0.3, 0.1)) - 0.08);
+    f = min(f, length((q - vec2(0.0, -0.36)) * vec2(1.2, 0.95)) - 0.15);
+  } else if (e == 5) { // curious: question mark
+    f = sdArc(q, vec2(0.0, 0.25), 0.25, -1.2, 3.0) - lw * 1.3;
+    f = min(f, sdSeg(q, vec2(0.07, 0.0), vec2(0.0, -0.18)) - lw * 1.3);
+    f = min(f, length(q - vec2(0.0, -0.45)) - 0.1);
+  } else if (e == 6) { // love: white heart
+    float h = sdHeart((q - vec2(0.0, -0.5)) * 1.0);
+    if (h < 0.0) col = vec3(1.0);
+  } else if (e == 8) { // shame: closed eyes, blush, wavy mouth
+    f = min(sdArc(q, vec2(-0.3, 0.2), 0.14, 3.6, 5.8), sdArc(q, vec2(0.3, 0.2), 0.14, 3.6, 5.8)) - lw;
+    float bl = min(length((q - vec2(-0.5, -0.12)) * vec2(1.0, 1.8)) - 0.16, length((q - vec2(0.5, -0.12)) * vec2(1.0, 1.8)) - 0.16);
+    if (bl < 0.0) col = mix(col, srgb(vec3(1.0, 0.6, 0.55)), 0.8);
+    f = min(f, sdSeg(q, vec2(-0.15, -0.38), vec2(0.15, -0.38)) - lw);
+  } else { // calm
+    f = min(length(q - vec2(-0.3, 0.1)) - 0.1, length(q - vec2(0.3, 0.1)) - 0.1);
+    f = min(f, sdSeg(q, vec2(-0.22, -0.32), vec2(0.22, -0.32)) - lw);
+  }
+  col = mix(col, ink, 1.0 - smoothstep(-aa, aa, f));
+  return vec4(col, disc);
+}
+void main() {
+  int kind = int(vK.x + 0.5);
+  int e = int(vK.y + 0.5);
+  vec2 p = vUV;
+  float px = fwidth(p.x);
+  vec4 c = vec4(0.0);
+  vec3 ink = srgb(vec3(0.2, 0.14, 0.1));
+  if (kind == 1) {
+    c = token(p, e, px);
+  } else if (kind == 2) {
+    // speech bubble: rounded box + tail, three bouncing dots, emotion coin on the left
+    float b = sdBox(p - vec2(0.0, 0.18), vec2(1.32, 0.62), 0.45);
+    float tail = sdSeg(p, vec2(-0.25, -0.35), vec2(-0.45, -0.85)) - 0.12 * (1.0 - clamp((-0.35 - p.y) / 0.5, 0.0, 1.0));
+    float d = min(b, tail);
+    float aa = px * 1.5;
+    float fill = 1.0 - smoothstep(-aa, aa, d);
+    vec3 col = mix(ink, srgb(vec3(0.99, 0.96, 0.9)), 1.0 - smoothstep(-0.12 - aa, -0.12 + aa, d));
+    for (int i = 0; i < 3; i++) {
+      float x = 0.1 + float(i) * 0.42;
+      float hop = max(0.0, sin(U_TIME * 6.0 - float(i) * 0.9 + vK.w * 20.0)) * 0.14;
+      float dd = length(p - vec2(x, 0.18 + hop)) - 0.13;
+      col = mix(col, ink, 1.0 - smoothstep(-aa, aa, dd));
+    }
+    vec4 tk = token((p - vec2(-0.82, 0.18)) * 1.7, e, px * 1.7);
+    col = mix(col, tk.rgb, tk.a);
+    c = vec4(col, fill);
+  } else if (kind == 3) {
+    // heart: red (secret building hearts: purple), dark outline, highlight
+    vec2 q = p * vec2(1.0, 1.0) * 0.95 + vec2(0.0, 0.62);
+    float h = sdHeart(q);
+    float aa = px * 1.5;
+    float a = 1.0 - smoothstep(-aa, aa, h);
+    vec3 base = vK.y > 0.5 ? srgb(vec3(0.62, 0.33, 0.85)) : srgb(vec3(0.94, 0.27, 0.42));
+    vec3 col = mix(srgb(vec3(0.45, 0.06, 0.12)), base, 1.0 - smoothstep(-0.1 - aa, -0.1 + aa, h));
+    col = mix(col, vec3(1.0), 0.55 * (1.0 - smoothstep(0.0, 0.18, length(q - vec2(-0.28, 0.72)))));
+    c = vec4(col, a);
+  } else if (kind == 4) {
+    // sleep: a soft "Z"
+    vec2 q = p * 1.3;
+    float d = min(min(sdSeg(q, vec2(-0.45, 0.45), vec2(0.45, 0.45)), sdSeg(q, vec2(0.45, 0.45), vec2(-0.45, -0.45))), sdSeg(q, vec2(-0.45, -0.45), vec2(0.45, -0.45)));
+    float aa = px * 2.0;
+    float a = 1.0 - smoothstep(0.16 - aa, 0.16 + aa, d);
+    vec3 col = mix(ink, srgb(vec3(0.85, 0.9, 1.0)), 1.0 - smoothstep(0.08 - aa, 0.08 + aa, d));
+    c = vec4(col, a);
+  } else if (kind == 5) {
+    // music note: head, stem, flag
+    vec2 q = p * 1.2;
+    float hd = length((q - vec2(-0.2, -0.45)) * vec2(1.0, 1.35)) - 0.3;
+    float st = sdSeg(q, vec2(0.08, -0.4), vec2(0.08, 0.6)) - 0.07;
+    float fl = sdSeg(q, vec2(0.08, 0.6), vec2(0.45, 0.25)) - 0.08;
+    float d = min(hd, min(st, fl));
+    float aa = px * 1.5;
+    float a = 1.0 - smoothstep(0.06 - aa, 0.06 + aa, d);
+    vec3 col = mix(ink, srgb(vec3(1.0, 0.86, 0.45)), 1.0 - smoothstep(-0.04 - aa, -0.04 + aa, d));
+    c = vec4(col, a);
+  }
+  float a = c.a * vFade;
+  if (a < 0.01) discard;
+  // unlit: undo the exposure applied in the composite so the icons keep their colours
+  o = vec4(c.rgb / max(0.2, U_EXPOSURE) * 0.92, a);
+}
+"#

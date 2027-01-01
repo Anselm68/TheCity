@@ -101,7 +101,7 @@ Design rules:
 - **Rules decide when the models fail.** If a model is slow or down, the decision falls back to the rules and dialogues fall back to templates. The simulation never waits for a model.
 - **Budgets and timeouts** keep the number of calls in check. Above 25× speed no AI dialogues are written.
 - **Prompts carry words and numbers**, for example temperament, conscience, friends, enemies and the topic of argument. The nonlinear parts, like the conscience curve, stay in code.
-- Optionally every chat request is **captured** with its prompt, answer, tokens and latency (`data/llm-capture.jsonl`). This serves as training data for distillation. `tools/llm-usage.ts` summarises it.
+- Optionally every chat request is **captured** with its prompt, answer, tokens and latency (`data/llm-capture.jsonl`, switched on with `LLM_CAPTURE=1`). This serves as training data for distillation. `tools/llm-usage.ts` summarises it.
 
 ---
 
@@ -213,6 +213,7 @@ Hardware: we develop on an NVIDIA DGX Spark (GB10, 128 GB unified memory), where
 | `LLM_MODEL` | `gemma-4-26b` | model name for `LLM_URL` |
 | `DIALOG_LLM_URL` | `http://127.0.0.1:8016/v1` | dialogue model; `off` disables it |
 | `DIALOG_LLM_MODEL` | `dorf-dialog` | model name for dialogues |
+| `LLM_CAPTURE` | off | `1` = write every chat request to `data/llm-capture.jsonl` |
 | `JEV_URL` | `http://127.0.0.1:8013` | decision model |
 | `JEV_MODEL` | `Jeff-1.1-Qwen-4B` | model name for decisions |
 | `THECITY_ROOT` | script location | repository root for the shell/Python helpers in `ai/` and `tools/` |

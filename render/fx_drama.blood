@@ -1,0 +1,414 @@
+// Drama effects (server/drama.ts, VillageView): burning houses (layered procedural flames, embers,
+// a rising smoke column, a strong flickering fire light, sooty glowing walls and scorched ground),
+// burned-down (charred) houses with thin smoke wisps, and a wolf pack prowling at night.
+//
+// fx section (module k = 0, written by client/blood/fx_drama.ts):
+//   [nBurning, nCharred, nWolves, burning building indices…, charred building indices…, wolf x, y …]
+// Building indices are positions in the building list (= cache boxes, pack order).
+//
+// Particles share one billboard program (P_FIRE), one 16-float instance each:
+//   iA = (x, y, z, size)  iB = (height, seed, mode, intensity)  iC = (drift x, drift z, rise, rate)
+//   modes: 0 flame sheet (stands on y), 1 smoke puff, 2 ember, 3 mist (used by fx_guilds too).
+// Smoke, embers and mist are animated in the vertex shader from U_TIME (no per-particle state).
+namespace cityrender.fx.drama
+
+pub const I_SMOKE: u32 = 40
+pub const I_FLAME: u32 = 41
+pub const M_WOLF: u32 = 42
+pub const I_WOLF: u32 = 43
+
+pub const P_FIRE: u32 = 20
+pub const P_WOLF: u32 = 21
+pub const P_SH_WOLF: u32 = 22
+
+pub const MODE_FLAME: f32 = 0.0
+pub const MODE_SMOKE: f32 = 1.0
+pub const MODE_EMBER: f32 = 2.0
+pub const MODE_MIST: f32 = 3.0
+
+/// module index in the fx section table
+pub const FX_K: u64 = 0
+pub const MAX_FIRES: u64 = 4
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+
+/// (offset, count) of this module's fx section, (0, 0) if absent or out of range.
+pub fn section(fx: [f32], k: u64) -> (u64, u64) {
+    if fx.len() < 2 * k + 2 { return (0, 0) }
+    let off = fx[2 * k]
+    let n = fx[2 * k + 1]
+    if off < 1.0 || n < 1.0 { return (0, 0) }
+    let o = off.to_u64()
+    let c = n.to_u64()
+    if o + c > fx.len() { return (0, 0) }
+    (o, c)
+}
+
+/// Building box from the world cache: (x0, z0, x1, z1, y0, y1), ok.
+pub fn box_of(cache: [f32], bi: u64) -> ([f32; 6], bool) {
+    let r: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if cache.len() < cityrender.world.C_HEADER { return (r, false) }
+    let nb = cache[cityrender.world.C_NB].to_u64()
+    if bi >= nb { return (r, false) }
+    let co = cache[cityrender.world.C_OFF_B].to_u64() + bi * cityrender.world.CB
+    if co + cityrender.world.CB > cache.len() { return (r, false) }
+    for i in 0..6 { r[i] = cache[co + i] }
+    (r, true)
+}
+
+/// Burning (state 1) and charred (state 2) buildings: list of (building index, state), max MAX_FIRES.
+priv fn fires(fx: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let (o, n) = section(fx, FX_K)
+    if n < 3 { return out }
+    let nb = fx[o].to_u64()
+    let nc = fx[o + 1].to_u64()
+    if 3 + nb + nc > n { return out }
+    for i in 0..(nb + nc) {
+        if out.len() >= MAX_FIRES * 2 { break }
+        out.push(fx[o + 3 + i])
+        out.push(if i < nb { 1.0 } else { 2.0 })
+    }
+    out
+}
+
+/// U[27..30] = (cx, cz, half x, half z) of burning/charred buildings, U[31] = their states.
+pub fn uniforms(fx: [f32], cache: [f32], mut uni: [f32]) {
+    if uni.len() < 128 { return }
+    let fl = fires(fx)
+    let k: u64 = 0
+    for i in 0..(fl.len() / 2) {
+        let (b, ok) = box_of(cache, fl[i * 2].to_u64())
+        if !ok { continue }
+        let at = 108 + k * 4
+        uni[at] = (b[0] + b[2]) * 0.5
+        uni[at + 1] = (b[1] + b[3]) * 0.5
+        uni[at + 2] = (b[2] - b[0]) * 0.5
+        uni[at + 3] = (b[3] - b[1]) * 0.5
+        uni[124 + k] = fl[i * 2 + 1]
+        k += 1
+    }
+}
+
+/// Append one particle instance.
+pub fn particle(mut inst: Vec<f32>, p: cityrender.V3, size: f32, height: f32, seed: f32, mode: f32, intensity: f32, dx: f32, dz: f32, rise: f32, rate: f32) {
+    inst.push(p.x)
+    inst.push(p.y)
+    inst.push(p.z)
+    inst.push(size)
+    inst.push(height)
+    inst.push(seed)
+    inst.push(mode)
+    inst.push(intensity)
+    inst.push(dx)
+    inst.push(dz)
+    inst.push(rise)
+    inst.push(rate)
+    for z in 0..4 { inst.push(0.0) }
+}
+
+priv fn h(i: u64, k: u64) -> f32 { cityrender.hash1((i * 7919 + k * 104729 + 17).to_u32()) }
+
+/// Fire lights (dynamic, always on: fires burn by day too).
+pub fn lights(f: cityrender.frame.Frame, fx: [f32], cache: [f32], mut lights: Vec<f32>) {
+    let fl = fires(fx)
+    for i in 0..(fl.len() / 2) {
+        if fl[i * 2 + 1] > 1.5 { continue }
+        let (b, ok) = box_of(cache, fl[i * 2].to_u64())
+        if !ok { continue }
+        let cx = (b[0] + b[2]) * 0.5
+        let cz = (b[1] + b[3]) * 0.5
+        let fire = cityrender.rgb(0xff7a20)
+        let sd = i.to_f32() * 3.7 + 1.0
+        cityrender.lights.add(mut lights, v(cx, b[5] + 0.6, cz), 8.5, fire, 3.0, 0.5, sd, 2.4, 0.12)
+        cityrender.lights.add(mut lights, v(cx, b[4] + 0.6, cz), 4.5, cityrender.rgb(0xff9a40), 1.4, 0.55, sd + 1.0, 0.0, 0.0)
+    }
+}
+
+/// Smoke/flame/ember instances of all fires. Returns (#smoke-like, #additive) appended in that order
+/// to the two lists.
+priv fn fire_particles(f: cityrender.frame.Frame, fx: [f32], cache: [f32], mut smoke: Vec<f32>, mut add: Vec<f32>) {
+    let fl = fires(fx)
+    for i in 0..(fl.len() / 2) {
+        let (b, ok) = box_of(cache, fl[i * 2].to_u64())
+        if !ok { continue }
+        let burning = fl[i * 2 + 1] < 1.5
+        let x0 = b[0]
+        let z0 = b[1]
+        let w = b[2] - b[0]
+        let d = b[3] - b[1]
+        let cx = x0 + w * 0.5
+        let cz = z0 + d * 0.5
+        let y0 = b[4]
+        let y1 = b[5]
+        let sz = cityrender.clampf((w + d) * 0.25, 0.6, 1.6)
+        if burning {
+            // smoke column (dark, lit from below by the fire)
+            for k in 0..18 {
+                let p = v(cx + (h(i, k) - 0.5) * w * 0.4, y1 - 0.2, cz + (h(i, k + 50) - 0.5) * d * 0.4)
+                particle(mut smoke, p, 0.75 * sz + h(i, k + 9) * 0.4, 0.0, h(i, k + 3), MODE_SMOKE, 0.0, 3.2, 1.4, 3.4 + h(i, k + 4) * 1.6, 0.055 + h(i, k + 5) * 0.025)
+            }
+            // flame sheets: along the ridge (long axis), licking out of the walls, at the corners
+            let along_x = w >= d
+            for k in 0..6 {
+                let t = (k.to_f32() + 0.5) / 6.0 - 0.5 + (h(i, k + 20) - 0.5) * 0.12
+                let jx = (h(i, k + 21) - 0.5) * 0.3
+                let fx0 = if along_x { cx + t * (w - 0.5) } else { cx + jx }
+                let fz0 = if along_x { cz + jx } else { cz + t * (d - 0.5) }
+                let fh = (1.4 + h(i, k + 23) * 1.0) * cityrender.minf(sz, 1.2)
+                particle(mut add, v(fx0, y1 - 0.75, fz0), 0.45 + h(i, k + 24) * 0.3, fh, h(i, k + 25), MODE_FLAME, 2.6, 0.0, 0.0, 0.0, 0.0)
+            }
+            for k in 0..5 {
+                let face = (h(i, k + 30) * 4.0).floor()
+                let u = 0.2 + h(i, k + 31) * 0.6
+                let px = if face < 1.0 { x0 - 0.06 } else if face < 2.0 { x0 + w + 0.06 } else { x0 + u * w }
+                let pz = if face < 2.0 { z0 + u * d } else if face < 3.0 { z0 - 0.06 } else { z0 + d + 0.06 }
+                particle(mut add, v(px, y0 + 0.25 + h(i, k + 32) * 0.5, pz), 0.2 + h(i, k + 33) * 0.1, 0.7 + h(i, k + 34) * 0.5, h(i, k + 35), MODE_FLAME, 2.2, 0.0, 0.0, 0.0, 0.0)
+            }
+            // embers
+            for k in 0..28 {
+                let p = v(cx + (h(i, k + 60) - 0.5) * w * 0.8, y1 - 0.5, cz + (h(i, k + 61) - 0.5) * d * 0.8)
+                particle(mut add, p, 0.05 + h(i, k + 62) * 0.04, 0.0, h(i, k + 63), MODE_EMBER, 3.5, 0.7, 0.3, 2.5 + h(i, k + 64) * 2.5, 0.22 + h(i, k + 65) * 0.3)
+            }
+        } else {
+            // thin grey wisps over the ruin
+            for k in 0..4 {
+                let p = v(cx + (h(i, k) - 0.5) * w * 0.6, y0 + 0.3, cz + (h(i, k + 50) - 0.5) * d * 0.6)
+                particle(mut smoke, p, 0.3 + h(i, k + 9) * 0.15, 0.0, h(i, k + 3), MODE_SMOKE, 1.0, 0.5, 0.2, 2.6, 0.05 + h(i, k + 5) * 0.02)
+            }
+        }
+    }
+}
+
+/// Wolf instances: (x, y, z, yaw), (scale, phase, moving, 0).
+priv fn wolves(f: cityrender.frame.Frame, fx: [f32], cache: [f32], mut inst: Vec<f32>) -> u64 {
+    let (o, n) = section(fx, FX_K)
+    if n < 3 { return 0 }
+    let nb = fx[o].to_u64()
+    let nc = fx[o + 1].to_u64()
+    let nw = fx[o + 2].to_u64()
+    let base = o + 3 + nb + nc
+    if base + nw * 2 > o + n { return 0 }
+    let t = f.time
+    for i in 0..nw {
+        let bx = fx[base + i * 2] + 0.5
+        let bz = fx[base + i * 2 + 1] + 0.5
+        let a = t * 0.25 + i.to_f32() * 2.1
+        let x = bx + std.f32.cos(a) * 0.9
+        let z = bz + std.f32.sin(a * 0.8) * 0.7
+        let vx = -std.f32.sin(a) * 0.9
+        let vz = std.f32.cos(a * 0.8) * 0.56
+        let yaw = std.f32.atan2(vx, vz)
+        let y = cityrender.world.cache_height(cache, x, z)
+        inst.push(x)
+        inst.push(y)
+        inst.push(z)
+        inst.push(yaw)
+        inst.push(1.25)
+        inst.push(t * 6.5 + i.to_f32() * 1.3)
+        inst.push(1.0)
+        inst.push(0.0)
+        for k in 0..8 { inst.push(0.0) }
+    }
+    nw
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], cache: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let (o, n) = section(fx, FX_K)
+    if n < 3 { return }
+    if pass == cityrender.frame.PASS_SHADOW || pass == cityrender.frame.PASS_OPAQUE {
+        let at = inst.len()
+        let nw = wolves(f, fx, cache, mut inst)
+        if nw == 0 { return }
+        c.upload(I_WOLF, at.to_u32(), (nw * 16).to_u32())
+        let sh = pass == cityrender.frame.PASS_SHADOW
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | (if sh { cityrender.cmd.S_OFFSET } else { 0 }))
+        c.prog(if sh { P_SH_WOLF } else { P_WOLF })
+        c.draw(M_WOLF, I_WOLF, 0, nw.to_u32())
+    } else if pass == cityrender.frame.PASS_TRANSPARENT {
+        let smoke: Vec<f32> = []
+        let add: Vec<f32> = []
+        fire_particles(f, fx, cache, mut smoke, mut add)
+        draw_particles(mut c, mut inst, smoke, add, I_SMOKE, I_FLAME)
+    }
+}
+
+/// Upload + draw particle lists with P_FIRE: `smoke` alpha-blended first, then `add` additive.
+/// Used by fx_guilds (mist) with its own buffer ids.
+pub fn draw_particles(mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>, smoke: Vec<f32>, add: Vec<f32>, buf_smoke: u32, buf_add: u32) {
+    let ns = smoke.len() / 16
+    let na = add.len() / 16
+    if ns + na == 0 { return }
+    let at_s = inst.len()
+    for x in smoke { inst.push(x) }
+    let at_a = inst.len()
+    for x in add { inst.push(x) }
+    c.prog(P_FIRE)
+    if ns > 0 {
+        c.upload(buf_smoke, at_s.to_u32(), (ns * 16).to_u32())
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+        c.draw(cityrender.lights.M_QUAD, buf_smoke, 0, ns.to_u32())
+    }
+    if na > 0 {
+        c.upload(buf_add, at_a.to_u32(), (na * 16).to_u32())
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_ADD)
+        c.draw(cityrender.lights.M_QUAD, buf_add, 0, na.to_u32())
+    }
+    c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+}
+
+// ---------------------------------------------------------------- wolf mesh
+
+/// Soft rounded wolf facing +Z (~0.6 long before the instance scale). aux = (part, pivot z):
+/// part 0 body/head, 1 front-left, 2 front-right, 3 back-left, 4 back-right leg, 5 tail, 6 eyes.
+pub fn wolf_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let fur = cityrender.rgb(0x6e665c)
+    let pale = cityrender.rgb(0xa89c8c)
+    let dark = cityrender.rgb(0x3e3a36)
+    m.aux(0.0, 0.0)
+    m.blob(v(0.0, 0.32, -0.02), v(0.1, 0.105, 0.23), 6, 10, fur, 0.08, 0.75, 11)
+    m.blob(v(0.0, 0.335, 0.15), v(0.105, 0.125, 0.1), 5, 10, pale, 0.12, 0.85, 12)
+    m.blob(v(0.0, 0.43, 0.29), v(0.075, 0.072, 0.09), 5, 10, fur, 0.05, 0.8, 13)
+    m.blob(v(0.0, 0.405, 0.385), v(0.038, 0.034, 0.07), 4, 8, pale, 0.0, 0.85, 14)
+    m.blob(v(0.0, 0.415, 0.455), v(0.017, 0.015, 0.014), 3, 6, dark, 0.0, 1.0, 15)
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -0.042 } else { 0.042 }
+        m.cone(v(sx, 0.475, 0.27), 0.026, 0.085, 5, dark, dark)
+    }
+    m.aux(6.0, 0.0)
+    for s in 0..2 {
+        let sx: f32 = if s == 0 { -0.034 } else { 0.034 }
+        m.blob(v(sx, 0.448, 0.365), v(0.011, 0.009, 0.008), 3, 6, v(1.0, 0.85, 0.4), 0.0, 1.0, 16)
+    }
+    m.aux(5.0, -0.22)
+    m.blob(v(0.0, 0.3, -0.34), v(0.042, 0.042, 0.13), 4, 8, fur, 0.1, 0.8, 17)
+    for k in 0..4 {
+        let sx: f32 = if k == 0 || k == 2 { -0.055 } else { 0.055 }
+        let sz: f32 = if k < 2 { 0.15 } else { -0.16 }
+        m.aux((k + 1).to_f32(), sz)
+        m.cylinder(v(sx, 0.0, sz), 0.028, 0.036, 0.25, 6, fur.scale(0.7))
+    }
+    m
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    cityrender.mesh.emit_mesh(mut out, M_WOLF, wolf_mesh())
+}
+
+// ---------------------------------------------------------------- programs
+
+pub fn program(id: u32, stage: u32) -> str {
+    if id == P_FIRE {
+        if stage == 0 { FIRE_VS.clone() } else { FIRE_FS.clone() }
+    } else if id == P_WOLF || id == P_SH_WOLF {
+        let s = if id == P_SH_WOLF { "#define SHADOW\n#define MODE_WOLF\n" } else { "#define MODE_WOLF\n" }
+        s.push(if stage == 0 { cityrender.shaders.SCENE_VS } else { cityrender.shaders.SCENE_FS })
+        s
+    } else { "" }
+}
+
+pub const FIRE_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+layout(location = 7) in vec4 iD;
+out vec2 vL;
+out vec4 vP;
+out vec3 vW;
+void main() {
+  float mode = iB.z;
+  float seed = iB.y;
+  float t = U_TIME;
+  vec3 c = iA.xyz;
+  float s = iA.w;
+  float a = 1.0;
+  vec3 V = normalize(U_CAM - c);
+  vec3 r = normalize(cross(vec3(0.0, 1.0, 0.0), V));
+  vec3 p;
+  if (mode < 0.5) {
+    // flame sheet: cylindrical billboard standing on c, height breathes
+    float hgt = iB.x * (0.75 + 0.4 * vnoise(vec2(t * 2.7, seed * 31.0)));
+    vL = vec2(aPos.x, aPos.z * 0.5 + 0.5);
+    p = c + r * aPos.x * s + vec3(0.0, vL.y * hgt, 0.0) + V * 0.15;
+  } else {
+    vec3 u = cross(V, r);
+    float ph = fract(t * iC.w + seed);
+    vec3 drift = vec3(iC.x, 0.0, iC.y) * ph * ph + vec3(sin(t * 0.7 + seed * 6.0), 0.0, cos(t * 0.6 + seed * 4.0)) * 0.18 * ph;
+    vec3 q = c + drift + vec3(0.0, ph * iC.z, 0.0);
+    float sz = s;
+    if (mode < 1.5) {
+      sz = s * (0.5 + ph * 2.4);
+      a = smoothstep(0.0, 0.05, ph) * pow(1.0 - ph, 0.8);
+    } else if (mode < 2.5) {
+      q += vec3(sin(ph * 9.0 + seed * 20.0), 0.0, cos(ph * 7.0 + seed * 13.0)) * 0.3 * ph;
+      sz = s * (1.0 - ph * 0.6);
+      a = (1.0 - ph) * (0.55 + 0.45 * sin(t * 23.0 + seed * 40.0));
+    } else {
+      sz = s * (0.85 + 0.25 * sin(t * 0.3 + seed * 5.0));
+      a = smoothstep(0.0, 0.3, ph) * smoothstep(1.0, 0.65, ph);
+    }
+    float rot = seed * 6.28 + t * 0.25 * (fract(seed * 3.3) - 0.5);
+    vec2 cr = mat2(cos(rot), -sin(rot), sin(rot), cos(rot)) * aPos.xz;
+    vL = aPos.xz;
+    p = q + (r * cr.x + u * cr.y) * sz;
+  }
+  vP = vec4(mode, seed, iB.w, a);
+  vW = p;
+  gl_Position = U_VP * vec4(p, 1.0);
+}
+"#
+
+pub const FIRE_FS: str = r#"
+in vec2 vL;
+in vec4 vP;
+in vec3 vW;
+out vec4 o;
+void main() {
+  float mode = vP.x;
+  float seed = vP.y;
+  float I = vP.z;
+  float a = vP.w;
+  float t = U_TIME;
+  float d = length(U_CAM - vW);
+  float fog = clamp(1.0 - exp(-max(0.0, d - U_FOGSTART) * U_FOGDENS), 0.0, 1.0);
+  if (mode < 0.5) {
+    vec2 q = vL;
+    float n = fbm2(vec2(q.x * 1.7 + seed * 7.0, q.y * 2.3 - t * 2.8));
+    float n2 = vnoise(vec2(q.x * 4.5 - seed * 3.0, q.y * 6.0 - t * 6.0));
+    float wdt = mix(0.9, 0.04, pow(q.y, 0.75));
+    float dd = abs(q.x + (n - 0.5) * 0.7 * q.y) / wdt;
+    float m = 1.0 - smoothstep(0.45, 1.0, dd + (n2 - 0.5) * 0.55 + q.y * 0.3);
+    m *= smoothstep(0.0, 0.1, q.y) * (1.0 - smoothstep(0.75, 1.0, q.y + (n - 0.5) * 0.4));
+    float heat = m * (1.15 - q.y) * (0.75 + 0.5 * n2);
+    vec3 col = mix(vec3(0.85, 0.1, 0.02), vec3(1.0, 0.42, 0.05), smoothstep(0.08, 0.4, heat));
+    col = mix(col, vec3(1.0, 0.82, 0.42), smoothstep(0.45, 0.95, heat));
+    o = vec4(col * heat * I * (1.0 - fog * 0.7), 1.0);
+  } else if (mode > 1.5 && mode < 2.5) {
+    float r2 = dot(vL, vL);
+    if (r2 >= 1.0) discard;
+    float g = exp(-r2 * 9.0);
+    o = vec4(vec3(1.0, 0.5, 0.12) * g * I * a * (1.0 - fog * 0.7), 1.0);
+  } else {
+    float r = length(vL);
+    float n = fbm2(vL * 1.6 + vec2(seed * 11.0, t * 0.12));
+    float m = 1.0 - smoothstep(0.3, 1.0, r + (n - 0.5) * 0.7);
+    vec3 amb = mix(U_HEMIDN, U_HEMIUP, 0.55 + 0.3 * vL.y);
+    vec3 col;
+    float alpha;
+    if (mode < 1.5) {
+      vec3 base = mix(vec3(0.06, 0.055, 0.05), vec3(0.4, 0.39, 0.38), I);
+      // lit by the sky, and from below by the fire (only the lower, younger puffs glow)
+      col = base * (amb * 1.2 + U_SUNCOL * 0.3 * (0.6 + 0.4 * vL.y)) + base * pointLight(vW, vec3(0.0, -1.0, 0.0)) * (0.3 + 0.9 * (1.0 - smoothstep(-0.4, 0.4, vL.y)));
+      alpha = clamp(m * a * mix(1.1, 0.45, I), 0.0, 0.85);
+    } else {
+      vec3 base = vec3(0.78, 0.83, 0.92);
+      col = base * (amb * 1.5 + U_SUNCOL * 0.3) + base * pointLight(vW, vec3(0.0, 1.0, 0.0)) * 0.8;
+      alpha = m * a * 0.3 * I;
+    }
+    col = mix(col, fogColor(normalize(vW - U_CAM)), fog);
+    o = vec4(col, alpha);
+  }
+}
+"#

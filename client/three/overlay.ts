@@ -58,6 +58,8 @@ export interface OverlayInput {
 }
 
 const v = new THREE.Vector3();
+/** [Blood] projection callback: world pos → screen px and camera distance, or null if off screen */
+export type OverlayProjector = (pos: THREE.Vector3) => { x: number; y: number; dist: number } | null;
 const escHtml = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
 export interface BuildingBadgeInput {
@@ -92,20 +94,29 @@ export class Overlay {
     return it;
   }
 
+  /** [Blood] true while this villager's speech bubble (with text) is on screen */
+  hasBubble(id: string): boolean { const it = this.items.get(id); return !!it && it.vis && it.sayKey !== "" && it.sayKey !== "\u0000"; }
+
   remove(id: string) {
     const it = this.items.get(id);
     if (it) { it.root.remove(); this.items.delete(id); }
   }
 
   /** Called every frame with the candidate list (already filtered for visibility/inside). */
-  update(list: OverlayInput[], cam: THREE.Camera, w: number, h: number, maxBubbles: number, maxBadges: number, now: number) {
+  update(list: OverlayInput[], cam: THREE.Camera | OverlayProjector, w: number, h: number, maxBubbles: number, maxBadges: number, now: number) {
     // project + choose
     const proj: { inp: OverlayInput; x: number; y: number; d: number; s: number }[] = [];
     for (const inp of list) {
-      const cd = cam.position.distanceTo(inp.pos); // [Oberfläche] labels shrink a little with distance
-      v.copy(inp.pos).project(cam);
-      if (v.z > 1 || v.x < -1.1 || v.x > 1.1 || v.y < -1.1 || v.y > 1.1) continue;
-      const x = (v.x * 0.5 + 0.5) * w, y = (-v.y * 0.5 + 0.5) * h;
+      let x: number, y: number, cd: number;
+      if (typeof cam === "function") { // [Blood] renderer-supplied projection (screen px + camera distance)
+        const q = cam(inp.pos); if (!q) continue;
+        x = q.x; y = q.y; cd = q.dist;
+      } else {
+        cd = cam.position.distanceTo(inp.pos); // [Oberfläche] labels shrink a little with distance
+        v.copy(inp.pos).project(cam);
+        if (v.z > 1 || v.x < -1.1 || v.x > 1.1 || v.y < -1.1 || v.y > 1.1) continue;
+        x = (v.x * 0.5 + 0.5) * w; y = (-v.y * 0.5 + 0.5) * h;
+      }
       const d = Math.hypot(x - w / 2, y - h / 2) / Math.max(w, h) - inp.priority;
       const s = inp.priority > 0 ? 1 : Math.max(0.74, Math.min(1.06, 16 / Math.max(1, cd)));
       proj.push({ inp, x, y, d, s: Math.round(s * 20) / 20 });
@@ -177,8 +188,9 @@ export class Overlay {
     this.markers = this.markers.filter((m) => {
       const age = (now - m.t0) / 1000;
       if (age > 6) { m.el.remove(); return false; }
-      v.copy(m.pos).project(cam);
-      const x = (v.x * 0.5 + 0.5) * w, y = (-v.y * 0.5 + 0.5) * h - age * 8;
+      let x: number, y: number;
+      if (typeof cam === "function") { const q = cam(m.pos); if (!q) return true; x = q.x; y = q.y - age * 8; }
+      else { v.copy(m.pos).project(cam); x = (v.x * 0.5 + 0.5) * w; y = (-v.y * 0.5 + 0.5) * h - age * 8; }
       m.el.style.transform = `translate3d(${x.toFixed(1)}px,${y.toFixed(1)}px,0)`;
       m.el.style.opacity = String(Math.min(1, 6 - age) * Math.min(1, age * 3));
       return true;
@@ -186,14 +198,18 @@ export class Overlay {
   }
 
   /** badges above buildings with people inside; plus the hover name tag of a building */
-  updateBuildings(list: BuildingBadgeInput[], hover: { id: string; pos: THREE.Vector3; name: string } | null, cam: THREE.Camera, w: number, h: number, dist: number) {
+  updateBuildings(list: BuildingBadgeInput[], hover: { id: string; pos: THREE.Vector3; name: string } | null, cam: THREE.Camera | OverlayProjector, w: number, h: number, dist: number) {
     const show = dist < 70;
     const scale = dist < 32 ? 1.1 : dist < 48 ? 0.95 : 0.8;
     const active = new Set<string>();
     if (show) for (const b of list) {
-      v.copy(b.pos).project(cam);
-      if (v.z > 1 || v.x < -1.05 || v.x > 1.05 || v.y < -1.05 || v.y > 1.1) continue;
-      const x = (v.x * 0.5 + 0.5) * w, y = (-v.y * 0.5 + 0.5) * h;
+      let x: number, y: number;
+      if (typeof cam === "function") { const q = cam(b.pos); if (!q) continue; x = q.x; y = q.y; } // [Blood]
+      else {
+        v.copy(b.pos).project(cam);
+        if (v.z > 1 || v.x < -1.05 || v.x > 1.05 || v.y < -1.05 || v.y > 1.1) continue;
+        x = (v.x * 0.5 + 0.5) * w; y = (-v.y * 0.5 + 0.5) * h;
+      }
       let bb = this.bbs.get(b.id);
       if (!bb) {
         const el = document.createElement("div");
@@ -223,8 +239,9 @@ export class Overlay {
     // hover name
     if (hover) {
       if (!this.bname) { this.bname = document.createElement("div"); this.bname.className = "ov-bname"; this.host.appendChild(this.bname); }
-      v.copy(hover.pos).project(cam);
-      const x = (v.x * 0.5 + 0.5) * w, y = (-v.y * 0.5 + 0.5) * h;
+      let x: number, y: number;
+      if (typeof cam === "function") { const q = cam(hover.pos); x = q ? q.x : -999; y = q ? q.y : -999; } // [Blood]
+      else { v.copy(hover.pos).project(cam); x = (v.x * 0.5 + 0.5) * w; y = (-v.y * 0.5 + 0.5) * h; }
       if (this.bname.dataset.id !== hover.id || this.bname.dataset.name !== hover.name) { // [Oberfläche] icon + name + kind
         this.bname.dataset.id = hover.id; this.bname.dataset.name = hover.name;
         const lab = bLabel(hover.id);

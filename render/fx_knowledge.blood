@@ -1,0 +1,504 @@
+// [Optik2] Knowledge made visible: laws of the Wissensbaum (server/wissensbaum.ts) the village has discovered
+// show up in the world (EntwView.tree state "bekannt" / "vergessen" = discovered). Port of client/three/wissen3d.ts:
+//   0 fruchtfolge    turnip rows on every third field strip        1 dreifelder   flowering clover on another strip
+//   2 schwerer_pflug furrow ridges + heavy wheeled ploughs          3 rieselwiesen water ditches along field edges
+//   4 sense          tool racks with long scythes at the farms      5 fischreuse   wicker fish traps in the river
+//   6 raeuchern      drying racks with fish by the river            7 wildwechsel  hunting high seats at the forest edge
+//   8 plenterschlag  neat log stacks at the forest edge             9 kleeweide    clover blossoms on the meadows
+//  10 bienenkorb     straw bee skeps on benches at the meadows      11 pottasche   (window glint: needs the house
+//  12 nordstein      signposts where the roads leave the village        shader, not drawn here)
+//  13 saegemuehle    plank and log stacks at the mills             14 tonroehren  clay pipe stacks at the brickworks
+//  15 windrad        a windmill with turning sails on a hill       16 hemmrad     a clock post on the plaza
+// Every effect is one template mesh + a static instance list laid out at scene build (terrain, buildings);
+// per frame only the effects whose bit is set in the host's bitmask are drawn (shared prop programs).
+//
+// fx section k = 7 (host: client/blood/fx_knowledge.ts): [known bitmask (17 bits)]
+namespace cityrender.fx.knowledge
+
+pub const FX_K: u64 = 7
+pub const N_FX: u32 = 17
+/// template meshes / static instance buffers: 180 + effect, plus extra parts below
+pub const M_BASE: u32 = 180
+pub const M_PLOUGH: u32 = 197
+pub const M_SAILS: u32 = 198
+pub const M_LOGS: u32 = 199
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+priv fn sph(mut m: cityrender.mesh.Mesh, cc: cityrender.V3, r: cityrender.V3, c: u32) { cityrender.fx.leisure.sph(mut m, cc, r, 3, 6, c, 0.0, 0.0) }
+priv fn bx(mut m: cityrender.mesh.Mesh, cc: cityrender.V3, w: f32, h: f32, d: f32, rot: cityrender.V3, c: u32) { cityrender.fx.leisure.box(mut m, cc, w, h, d, rot, c, 0.0, 0.0) }
+priv fn cy(mut m: cityrender.mesh.Mesh, cc: cityrender.V3, rb: f32, rt: f32, h: f32, rot: cityrender.V3, c: u32) { cityrender.fx.leisure.cyl(mut m, cc, rb, rt, h, 7, rot, c, 0.0, 0.0) }
+priv fn zero() -> cityrender.V3 { v(0.0, 0.0, 0.0) }
+
+// ------------------------------------------------------------------------------ templates
+
+priv fn template(k: u32) -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let hp = cityrender.PI * 0.5
+    if k == 0 {
+        // turnip: leafy rosette + red-violet beet top
+        sph(mut m, v(0.0, 0.03, 0.0), v(0.07, 0.03, 0.07), 0x3e7030)
+        sph(mut m, v(0.02, 0.05, 0.01), v(0.035, 0.025, 0.02), 0x4e8038)
+        sph(mut m, v(0.0, 0.014, 0.0), v(0.03, 0.028, 0.03), 0xa04a6a)
+    } else if k == 1 || k == 9 {
+        // clover tuft: leaves + pink/white blossoms
+        sph(mut m, v(0.0, 0.012, 0.0), v(0.05, 0.014, 0.05), if k == 1 { 0x6a9a48 } else { 0x5a8a40 })
+        let bc: [u32; 3] = [0xd890b8, 0xf4f0f0, 0xe0a0c8]
+        for i in 0..3 {
+            let a = i.to_f32() * 2.1
+            sph(mut m, v(std.f32.cos(a) * 0.025, 0.035, std.f32.sin(a) * 0.025), v(0.016, 0.018, 0.016), bc[i])
+        }
+    } else if k == 2 {
+        // furrow ridges across a tile (1 x 1, centred)
+        for i in 0..6 { bx(mut m, v(0.0, 0.004, -0.42 + i.to_f32() * 0.168), 0.9, 0.01, 0.08, zero(), 0x5a3e24) }
+    } else if k == 3 {
+        // ditch segment along local X (1 tile): water strip with earth banks
+        bx(mut m, v(0.0, 0.01, 0.0), 1.0, 0.012, 0.09, zero(), 0x4f83a8)
+        bx(mut m, v(0.0, 0.02, 0.07), 1.0, 0.03, 0.04, zero(), 0x5a4228)
+        bx(mut m, v(0.0, 0.02, -0.07), 1.0, 0.03, 0.04, zero(), 0x5a4228)
+    } else if k == 4 {
+        // tool rack with two long scythes and a rake
+        bx(mut m, v(-0.25, 0.3, 0.0), 0.04, 0.6, 0.04, zero(), 0x6a4a2a)
+        bx(mut m, v(0.25, 0.3, 0.0), 0.04, 0.6, 0.04, zero(), 0x6a4a2a)
+        bx(mut m, v(0.0, 0.55, 0.0), 0.56, 0.04, 0.04, zero(), 0x7a5634)
+        for i in 0..2 {
+            let x = -0.12 + i.to_f32() * 0.22
+            cy(mut m, v(x, 0.38, 0.04), 0.01, 0.01, 0.76, v(0.0, 0.0, 0.08), 0x8a6a44)
+            bx(mut m, v(x + 0.1, 0.74, 0.05), 0.24, 0.012, 0.03, v(0.0, 0.0, -0.25), 0xc8ccd0)
+        }
+        cy(mut m, v(0.18, 0.34, -0.04), 0.009, 0.009, 0.68, zero(), 0x8a6a44)
+        bx(mut m, v(0.18, 0.02, -0.04), 0.14, 0.02, 0.02, zero(), 0x8a6a44)
+    } else if k == 5 {
+        // wicker fish trap (lying cone) + stake
+        let g = cityrender.mesh.Mesh.new()
+        cityrender.people.tube(mut g, zero(), 0.09, 0.03, 0.34, 9, 2, cityrender.rgb(0xa88a50))
+        cityrender.people.put(mut m, g, v(0.0, 0.06, 0.0), v(hp, 0.0, 0.0), v(1.0, 1.0, 1.0), 0.0, 0.0)
+        for i in 0..4 { cityrender.fx.leisure.torus(mut m, v(0.0, 0.06, -0.12 + i.to_f32() * 0.08), 0.085 - i.to_f32() * 0.014, 0.006, 10, cityrender.TAU, zero(), 0x7a6030, 0.0, 0.0) }
+        cy(mut m, v(0.15, 0.15, 0.0), 0.012, 0.01, 0.4, zero(), 0x5a4026)
+    } else if k == 6 {
+        // drying rack with hanging fish
+        bx(mut m, v(-0.3, 0.3, 0.0), 0.04, 0.6, 0.04, zero(), 0x6a4a2a)
+        bx(mut m, v(0.3, 0.3, 0.0), 0.04, 0.6, 0.04, zero(), 0x6a4a2a)
+        cy(mut m, v(0.0, 0.56, 0.0), 0.012, 0.012, 0.64, v(0.0, 0.0, hp), 0x7a5634)
+        for i in 0..6 {
+            let x = -0.25 + i.to_f32() * 0.1
+            sph(mut m, v(x, 0.46, 0.0), v(0.018, 0.075, 0.008), if i % 2 == 0 { 0x9a8a6a } else { 0x8a7050 })
+        }
+        sph(mut m, v(0.0, 0.05, 0.15), v(0.08, 0.05, 0.08), 0x3a3430)
+    } else if k == 7 {
+        // hunting high seat: four legs, ladder, seat box with roof
+        for i in 0..4 {
+            let x = if i < 2 { -0.18 } else { 0.18 }
+            let z = if i % 2 == 0 { -0.18 } else { 0.18 }
+            cy(mut m, v(x * 0.8, 0.5, z * 0.8), 0.02, 0.025, 1.0, v(z * 0.2, 0.0, -x * 0.2), 0x6a4a2a)
+        }
+        bx(mut m, v(0.0, 1.05, 0.0), 0.36, 0.2, 0.36, zero(), 0x7a5634)
+        bx(mut m, v(0.0, 1.27, 0.0), 0.44, 0.03, 0.44, v(0.12, 0.0, 0.0), 0x4a3a2a)
+        for i in 0..6 { bx(mut m, v(0.0, 0.12 + i.to_f32() * 0.15, 0.3 + i.to_f32() * 0.0), 0.2, 0.02, 0.02, zero(), 0x7a5634) }
+        bx(mut m, v(-0.1, 0.5, 0.3), 0.02, 1.0, 0.02, zero(), 0x6a4a2a)
+        bx(mut m, v(0.1, 0.5, 0.3), 0.02, 1.0, 0.02, zero(), 0x6a4a2a)
+    } else if k == 8 {
+        // neat log stack between posts
+        for r in 0..3 {
+            let n = 4 - r
+            for i in 0..n {
+                let z = (i.to_f32() - (n - 1).to_f32() * 0.5) * 0.11 + (r % 2).to_f32() * 0.0
+                let c: u32 = if (i + r) % 2 == 0 { 0x8a6238 } else { 0x7a5430 }
+                cy(mut m, v(0.0, 0.055 + r.to_f32() * 0.095, z), 0.052, 0.052, 0.6, v(0.0, 0.0, hp), c)
+                cy(mut m, v(0.301, 0.055 + r.to_f32() * 0.095, z), 0.045, 0.045, 0.004, v(0.0, 0.0, hp), 0xd8b880)
+            }
+        }
+        bx(mut m, v(0.0, 0.2, 0.25), 0.03, 0.4, 0.03, zero(), 0x5a4026)
+        bx(mut m, v(0.0, 0.2, -0.25), 0.03, 0.4, 0.03, zero(), 0x5a4026)
+    } else if k == 10 {
+        // bench with three straw skeps
+        bx(mut m, v(0.0, 0.16, 0.0), 0.7, 0.03, 0.18, zero(), 0x7a5634)
+        bx(mut m, v(-0.3, 0.08, 0.0), 0.04, 0.16, 0.16, zero(), 0x5e4028)
+        bx(mut m, v(0.3, 0.08, 0.0), 0.04, 0.16, 0.16, zero(), 0x5e4028)
+        for i in 0..3 {
+            let x = -0.22 + i.to_f32() * 0.22
+            let pts: [f32; 12] = [0.0, 0.0, 0.09, 0.0, 0.092, 0.06, 0.075, 0.13, 0.04, 0.18, 0.0, 0.195]
+            cityrender.fx.leisure.lathe(mut m, pts, 10, v(x, 0.175, 0.0), 0xd0a850, 0.0, 0.0)
+            for r in 0..3 { cityrender.fx.leisure.torus(mut m, v(x, 0.205 + r.to_f32() * 0.05, 0.0), 0.088 - r.to_f32() * 0.016, 0.006, 12, cityrender.TAU, v(hp, 0.0, 0.0), 0xb08838, 0.0, 0.0) }
+            sph(mut m, v(x, 0.19, 0.088), v(0.016, 0.012, 0.006), 0x2a2018)
+        }
+    } else if k == 12 {
+        // signpost: stone foot, post, three arrow boards
+        sph(mut m, v(0.0, 0.03, 0.0), v(0.09, 0.05, 0.09), 0x8a8478)
+        cy(mut m, v(0.0, 0.45, 0.0), 0.025, 0.02, 0.9, zero(), 0x6a4a2a)
+        let bc: [u32; 3] = [0xe8dcc0, 0xd8c8a0, 0xe0d4b4]
+        for i in 0..3 {
+            let yaw = i.to_f32() * 2.2
+            bx(mut m, v(std.f32.sin(yaw) * 0.12, 0.78 - i.to_f32() * 0.12, std.f32.cos(yaw) * 0.12), 0.03, 0.07, 0.26, v(0.0, yaw, 0.0), bc[i])
+        }
+        sph(mut m, v(0.0, 0.92, 0.0), v(0.03, 0.03, 0.03), 0x6a4a2a)
+    } else if k == 13 {
+        // sawn planks on bearers + a few logs
+        bx(mut m, v(0.0, 0.03, -0.2), 0.9, 0.06, 0.06, zero(), 0x5e4028)
+        bx(mut m, v(0.0, 0.03, 0.2), 0.9, 0.06, 0.06, zero(), 0x5e4028)
+        for r in 0..5 { bx(mut m, v(0.0, 0.075 + r.to_f32() * 0.032, 0.0), 0.85, 0.026, 0.5 - r.to_f32() * 0.04, v(0.0, 0.0, 0.0), if r % 2 == 0 { 0xd8b07a } else { 0xc89e68 }) }
+        for i in 0..3 { cy(mut m, v(0.0, 0.07, 0.42 + i.to_f32() * 0.11), 0.055, 0.055, 0.8, v(0.0, 0.0, hp), 0x7a5430) }
+    } else if k == 14 {
+        // clay pipes stacked in a pyramid
+        for r in 0..3 {
+            let n = 4 - r
+            for i in 0..n {
+                let z = (i.to_f32() - (n - 1).to_f32() * 0.5) * 0.13
+                cy(mut m, v(0.0, 0.065 + r.to_f32() * 0.11, z), 0.062, 0.062, 0.5, v(0.0, 0.0, hp), 0xb8643a)
+                cy(mut m, v(0.252, 0.065 + r.to_f32() * 0.11, z), 0.04, 0.04, 0.006, v(0.0, 0.0, hp), 0x4a2a1a)
+            }
+        }
+    } else if k == 15 {
+        // windmill body: stone tower, conical roof, door (sails are M_SAILS)
+        let pts: [f32; 8] = [0.0, 0.0, 0.55, 0.0, 0.42, 1.9, 0.0, 1.9]
+        cityrender.fx.leisure.lathe(mut m, pts, 14, zero(), 0xe4dccc, 0.0, 0.0)
+        cy(mut m, v(0.0, 2.2, 0.0), 0.52, 0.0, 0.7, zero(), 0x8a4a32)
+        bx(mut m, v(0.0, 0.28, 0.5), 0.26, 0.5, 0.06, zero(), 0x5e4028)
+        bx(mut m, v(0.0, 1.2, 0.45), 0.16, 0.2, 0.05, zero(), 0x3a4a5a)
+        cy(mut m, v(0.0, 2.0, 0.52), 0.05, 0.05, 0.3, v(hp, 0.0, 0.0), 0x5e4028)
+    } else if k == 16 {
+        // clock post: stone base, post, clock box with dial and hands, little roof
+        bx(mut m, v(0.0, 0.08, 0.0), 0.3, 0.16, 0.3, zero(), 0x9a9288)
+        cy(mut m, v(0.0, 0.8, 0.0), 0.05, 0.045, 1.3, zero(), 0x3a3a3e)
+        bx(mut m, v(0.0, 1.55, 0.0), 0.34, 0.34, 0.2, zero(), 0x6a4a2a)
+        for s in 0..2 {
+            let z = if s == 0 { 0.101 } else { -0.101 }
+            cy(mut m, v(0.0, 1.55, z), 0.13, 0.13, 0.01, v(hp, 0.0, 0.0), 0xf4ecd8)
+            bx(mut m, v(0.0, 1.59, z * 1.06), 0.012, 0.09, 0.006, zero(), 0x1a1a1a)
+            bx(mut m, v(0.03, 1.55, z * 1.06), 0.06, 0.01, 0.006, zero(), 0x1a1a1a)
+        }
+        cy(mut m, v(0.0, 1.82, 0.0), 0.28, 0.0, 0.2, zero(), 0x7a3a2a)
+        sph(mut m, v(0.0, 1.94, 0.0), v(0.03, 0.03, 0.03), 0xe0b040)
+    }
+    m
+}
+
+priv fn plough_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let hp = cityrender.PI * 0.5
+    bx(mut m, v(0.0, 0.16, 0.0), 0.08, 0.06, 0.8, zero(), 0x7a5634)
+    bx(mut m, v(0.0, 0.08, 0.22), 0.03, 0.14, 0.2, v(0.5, 0.0, 0.0), 0x6a6a70)
+    for s in 0..2 {
+        let x = if s == 0 { -0.18 } else { 0.18 }
+        cityrender.fx.leisure.torus(mut m, v(x, 0.14, -0.2), 0.13, 0.015, 14, cityrender.TAU, v(0.0, hp, 0.0), 0x5e4028, 0.0, 0.0)
+        cy(mut m, v(x, 0.14, -0.2), 0.02, 0.02, 0.05, v(0.0, 0.0, hp), 0x3a3a3a)
+    }
+    cy(mut m, v(0.0, 0.14, -0.2), 0.015, 0.015, 0.36, v(0.0, 0.0, hp), 0x5e4028)
+    bx(mut m, v(-0.08, 0.3, 0.42), 0.02, 0.24, 0.02, v(-0.6, 0.0, 0.0), 0x7a5634)
+    bx(mut m, v(0.08, 0.3, 0.42), 0.02, 0.24, 0.02, v(-0.6, 0.0, 0.0), 0x7a5634)
+    m
+}
+
+/// four sails round the hub at the origin, in the local XY plane (spun by PROP_VS AN_SPIN)
+priv fn sails_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let sp = cityrender.fx.leisure.AN_SPIN
+    cityrender.fx.leisure.sph(mut m, zero(), v(0.07, 0.07, 0.07), 4, 8, 0x5e4028, 0.0, sp)
+    for i in 0..4 {
+        let a = i.to_f32() * cityrender.PI * 0.5
+        let d = v(std.f32.cos(a), std.f32.sin(a), 0.0)
+        cityrender.fx.leisure.box(mut m, d.scale(0.6), 1.2, 0.035, 0.035, v(0.0, 0.0, a), 0x6a4a2a, 0.0, sp)
+        // sail cloth on a lattice
+        cityrender.fx.leisure.box(mut m, d.scale(0.72).add(v(-d.y * 0.1, d.x * 0.1, 0.02)), 0.9, 0.2, 0.01, v(0.0, 0.0, a), 0xece4d0, 0.0, sp)
+    }
+    m
+}
+
+// ------------------------------------------------------------------------------ layout (scene build)
+
+priv fn tat(terrain: [u8], w: u64, h: u64, x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { return 255 }
+    terrain[(y.to_u64() * w + x.to_u64())]
+}
+
+priv fn band(x: u64, y: u64) -> u64 { (x / 3 + y / 2) % 3 }
+
+priv fn near_type(terrain: [u8], w: u64, h: u64, x: u64, y: u64, t: u8) -> i64 {
+    // returns direction index 0..3 (+x, -x, +y, -y) of a neighbour of type t, or -1
+    let dx: [i64; 4] = [1, -1, 0, 0]
+    let dy: [i64; 4] = [0, 0, 1, -1]
+    for k in 0..4 {
+        if tat(terrain, w, h, x.to_i64() + dx[k], y.to_i64() + dy[k]) == t { return k.to_i64() }
+    }
+    -1
+}
+
+priv fn dir_yaw(k: i64) -> f32 {
+    // yaw so that local +Z points along neighbour direction k
+    if k == 0 { cityrender.PI * 0.5 } else if k == 1 { -cityrender.PI * 0.5 } else if k == 2 { 0.0 } else { cityrender.PI }
+}
+
+/// occupancy by buildings (+1 tile margin)
+priv fn occupied(buildings: [f32], w: u64, h: u64) -> Vec<u8> {
+    let occ: Vec<u8> = []
+    for i in 0..(w * h) { occ.push(0) }
+    let n = buildings.len() / cityrender.world.BS
+    for b in 0..n {
+        let o = b * cityrender.world.BS
+        let x0 = buildings[o].to_i64() - 1
+        let y0 = buildings[o + 1].to_i64() - 1
+        let x1 = x0 + buildings[o + 2].to_i64() + 2
+        let y1 = y0 + buildings[o + 3].to_i64() + 2
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                if x >= 0 && y >= 0 && x < w.to_i64() && y < h.to_i64() { occ[(y.to_u64() * w + x.to_u64())] = 1 }
+                x += 1
+            }
+            y += 1
+        }
+    }
+    occ
+}
+
+/// village centre: mean of the building centres
+priv fn centre(buildings: [f32], w: u64, h: u64) -> cityrender.V3 {
+    let n = buildings.len() / cityrender.world.BS
+    if n == 0 { return v(w.to_f32() * 0.5, 0.0, h.to_f32() * 0.5) }
+    let sx: f32 = 0.0
+    let sz: f32 = 0.0
+    for b in 0..n {
+        let o = b * cityrender.world.BS
+        sx += buildings[o] + buildings[o + 2] * 0.5
+        sz += buildings[o + 1] + buildings[o + 3] * 0.5
+    }
+    v(sx / n.to_f32(), 0.0, sz / n.to_f32())
+}
+
+priv fn tile_hash(x: u64, y: u64) -> f32 { cityrender.hash1((x * 7919 + y * 104729 + 17).to_u32()) }
+
+/// Up to n tiles passing the test of effect k, nearest to the centre first (with jitter), at least `gap` apart.
+priv fn pick(terrain: [u8], occ: Vec<u8>, w: u64, h: u64, c: cityrender.V3, k: u32, n: u64, gap: i64, max_r: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for round in 0..n {
+        let best: i64 = -1
+        let bd: f32 = 1.0e9
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let i = y * w + x
+                if occ[i] != 0 { continue }
+                let t = terrain[i]
+                let ok = if k == 5 { t == cityrender.world.T_WATER && (near_type(terrain, w, h, x, y, cityrender.world.T_GRASS) >= 0 || near_type(terrain, w, h, x, y, cityrender.world.T_SAND) >= 0 || near_type(terrain, w, h, x, y, cityrender.world.T_MEADOW) >= 0) }
+                    else if k == 6 { (t == cityrender.world.T_SAND || t == cityrender.world.T_GRASS) && near_type(terrain, w, h, x, y, cityrender.world.T_WATER) >= 0 }
+                    else if k == 7 || k == 8 { (t == cityrender.world.T_GRASS || t == cityrender.world.T_MEADOW) && near_type(terrain, w, h, x, y, cityrender.world.T_FOREST) >= 0 }
+                    else if k == 10 { t == cityrender.world.T_MEADOW || (t == cityrender.world.T_GRASS && near_type(terrain, w, h, x, y, cityrender.world.T_MEADOW) >= 0) }
+                    else if k == 12 { t == cityrender.world.T_GRASS && near_type(terrain, w, h, x, y, cityrender.world.T_ROAD) >= 0 }
+                    else if k == 15 { t == cityrender.world.T_GRASS || t == cityrender.world.T_MEADOW }
+                    else if k == 16 { t == cityrender.world.T_PLAZA }
+                    else { false }
+                if !ok { continue }
+                let dx = x.to_f32() + 0.5 - c.x
+                let dz = y.to_f32() + 0.5 - c.z
+                let d = std.f32.sqrt(dx * dx + dz * dz)
+                if d > max_r { continue }
+                // signposts sit at the village edge; the windmill wants height (score by -elevation later)
+                let score = if k == 12 { cityrender.absf(d - max_r * 0.7) + tile_hash(x, y) * 3.0 } else { d + tile_hash(x, y) * 4.0 }
+                if score >= bd { continue }
+                let far = true
+                for p in out {
+                    let px = (p % w).to_i64()
+                    let py = (p / w).to_i64()
+                    let dd = (px - x.to_i64()).abs() + (py - y.to_i64()).abs()
+                    if dd < gap { far = false }
+                }
+                if !far { continue }
+                bd = score
+                best = i.to_i64()
+            }
+        }
+        if best < 0 { break }
+        out.push(best.to_u64())
+        let _ = round
+    }
+    out
+}
+
+priv fn put_inst(mut data: Vec<f32>, g: cityrender.world.Ground, x: f32, z: f32, lift: f32, yaw: f32, scale: f32) {
+    cityrender.fx.leisure.prop(mut data, v(x, g.height(x, z) + lift, z), yaw, scale, tile_hash(x.to_u64(), z.to_u64()) * 6.0, 0.0, 0.0)
+}
+
+/// the building kinds (client/blood/pack.ts KINDS)
+priv fn kind_of(buildings: [f32], b: u64) -> u32 { buildings[b * cityrender.world.BS + cityrender.world.B_KIND].round().to_u32() }
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    let _ = props.len()
+    let w = g.w
+    let h = g.h
+    if w * h == 0 || terrain.len() < w * h { return }
+    let occ = occupied(buildings, w, h)
+    let c = centre(buildings, w, h)
+    for k in 0..N_FX {
+        if k == 11 { continue }
+        let m = template(k)
+        cityrender.mesh.emit_mesh(mut out, M_BASE + k, m)
+    }
+    let pm = plough_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_PLOUGH, pm)
+    let sm = sails_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_SAILS, sm)
+    // ---- field / meadow carpets
+    let turn: Vec<f32> = []
+    let clov: Vec<f32> = []
+    let furr: Vec<f32> = []
+    let ditch: Vec<f32> = []
+    let mead: Vec<f32> = []
+    let plough: Vec<f32> = []
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let t = terrain[i]
+            let fx0 = x.to_f32()
+            let fz0 = y.to_f32()
+            if t == cityrender.world.T_FIELD {
+                let bd = band(x, y)
+                if bd == 1 && turn.len() < 2600 * 16 {
+                    for r in 0..3 {
+                        for q in 0..4 {
+                            let jx = (tile_hash(x * 4 + q, y * 3 + r) - 0.5) * 0.05
+                            put_inst(mut turn, g, fx0 + 0.14 + q.to_f32() * 0.24 + jx, fz0 + 0.18 + r.to_f32() * 0.32, 0.0, tile_hash(x * 3 + q, y * 7 + r) * 6.0, 1.0)
+                        }
+                    }
+                } else if bd == 2 && clov.len() < 2400 * 16 {
+                    for q in 0..8 { put_inst(mut clov, g, fx0 + tile_hash(x * 8 + q, y), fz0 + tile_hash(y * 8 + q, x + 3), 0.0, tile_hash(x + q, y) * 6.0, 0.8 + tile_hash(q, x) * 0.5) }
+                } else if bd == 0 && furr.len() < 1500 * 16 {
+                    put_inst(mut furr, g, fx0 + 0.5, fz0 + 0.5, 0.0, 0.0, 1.0)
+                    if near_type(terrain, w, h, x, y, cityrender.world.T_GRASS) >= 0 && tile_hash(x + 91, y) < 0.06 && plough.len() < 12 * 16 {
+                        put_inst(mut plough, g, fx0 + 0.5, fz0 + 0.5, 0.0, tile_hash(x, y + 5) * 6.0, 1.2)
+                    }
+                }
+                // ditches along field edges that border grass / meadow
+                let e = near_type(terrain, w, h, x, y, cityrender.world.T_GRASS)
+                if e >= 0 && ditch.len() < 800 * 16 && band(x, y) != 2 {
+                    let dx: [f32; 4] = [0.95, 0.05, 0.5, 0.5]
+                    let dz: [f32; 4] = [0.5, 0.5, 0.95, 0.05]
+                    let yaw = if e < 2 { cityrender.PI * 0.5 } else { 0.0 }
+                    put_inst(mut ditch, g, fx0 + dx[e.to_u64()], fz0 + dz[e.to_u64()], 0.0, yaw, 1.0)
+                }
+            } else if t == cityrender.world.T_MEADOW && occ[i] == 0 && mead.len() < 2200 * 16 {
+                let dx = fx0 + 0.5 - c.x
+                let dz = fz0 + 0.5 - c.z
+                if dx * dx + dz * dz < 900.0 {
+                    for q in 0..6 { put_inst(mut mead, g, fx0 + tile_hash(x * 6 + q, y + 11), fz0 + tile_hash(y * 6 + q, x + 7), 0.0, tile_hash(q, y) * 6.0, 0.7 + tile_hash(x, q) * 0.5) }
+                }
+            }
+        }
+    }
+    cityrender.mesh.emit_instances(mut out, M_BASE, turn)
+    cityrender.mesh.emit_instances(mut out, M_BASE + 1, clov)
+    cityrender.mesh.emit_instances(mut out, M_BASE + 2, furr)
+    cityrender.mesh.emit_instances(mut out, M_PLOUGH, plough)
+    cityrender.mesh.emit_instances(mut out, M_BASE + 3, ditch)
+    cityrender.mesh.emit_instances(mut out, M_BASE + 9, mead)
+    // ---- props at picked spots
+    let pk: [u32; 7] = [5, 6, 7, 8, 10, 12, 16]
+    let pn: [u64; 7] = [6, 4, 4, 6, 4, 6, 1]
+    let pg: [i64; 7] = [4, 6, 8, 5, 6, 8, 1]
+    let pr: [f32; 7] = [45.0, 45.0, 40.0, 40.0, 30.0, 22.0, 20.0]
+    for j in 0..7 {
+        let k = pk[j]
+        let spots = pick(terrain, occ, w, h, c, k, pn[j], pg[j], pr[j])
+        let data: Vec<f32> = []
+        for p in spots {
+            let x = (p % w)
+            let y = (p / w)
+            let yaw = if k == 7 || k == 8 { dir_yaw(near_type(terrain, w, h, x, y, cityrender.world.T_FOREST)) + cityrender.PI }
+                else if k == 6 { dir_yaw(near_type(terrain, w, h, x, y, cityrender.world.T_WATER)) + cityrender.PI * 0.5 }
+                else if k == 12 { dir_yaw(near_type(terrain, w, h, x, y, cityrender.world.T_ROAD)) }
+                else { tile_hash(x, y) * cityrender.TAU }
+            put_inst(mut data, g, x.to_f32() + 0.5, y.to_f32() + 0.5, if k == 5 { -0.04 } else { 0.0 }, yaw, 1.3)
+        }
+        cityrender.mesh.emit_instances(mut out, M_BASE + k, data)
+    }
+    // ---- windmill on the highest free grass tile near the village
+    let best: i64 = -1
+    let bh: f32 = -1.0e9
+    for y in 2..(h - 2) {
+        for x in 2..(w - 2) {
+            let i = y * w + x
+            let t = terrain[i]
+            if occ[i] != 0 || !(t == cityrender.world.T_GRASS || t == cityrender.world.T_MEADOW) { continue }
+            let dx = x.to_f32() + 0.5 - c.x
+            let dz = y.to_f32() + 0.5 - c.z
+            let d = std.f32.sqrt(dx * dx + dz * dz)
+            if d < 8.0 || d > 26.0 { continue }
+            let e = g.height(x.to_f32() + 0.5, y.to_f32() + 0.5) - d * 0.01 + tile_hash(x, y) * 0.05
+            if e > bh {
+                bh = e
+                best = i.to_i64()
+            }
+        }
+    }
+    let wind: Vec<f32> = []
+    let sails: Vec<f32> = []
+    if best >= 0 {
+        let x = (best.to_u64() % w).to_f32() + 0.5
+        let z = (best.to_u64() / w).to_f32() + 0.5
+        let yaw = std.f32.atan2(c.x - x, c.z - z)
+        put_inst(mut wind, g, x, z, 0.0, yaw, 1.0)
+        let hub = v(std.f32.sin(yaw) * 0.68, 2.0, std.f32.cos(yaw) * 0.68)
+        cityrender.fx.leisure.prop(mut sails, v(x + hub.x, g.height(x, z) + hub.y, z + hub.z), yaw, 1.0, 0.0, 0.0, 0.0)
+    }
+    cityrender.mesh.emit_instances(mut out, M_BASE + 15, wind)
+    cityrender.mesh.emit_instances(mut out, M_SAILS, sails)
+    // ---- at buildings: tool racks (farms), planks (mills), pipes (brickworks)
+    let racks: Vec<f32> = []
+    let planks: Vec<f32> = []
+    let pipes: Vec<f32> = []
+    let nb = buildings.len() / cityrender.world.BS
+    for b in 0..nb {
+        let o = b * cityrender.world.BS
+        let kind = kind_of(buildings, b)
+        let bx0 = buildings[o]
+        let by0 = buildings[o + 1]
+        let bw = buildings[o + 2]
+        let bh2 = buildings[o + 3]
+        let yaw = cityrender.world.door_yaw(buildings, o)
+        // beside the building: to the right of the door side, just outside the footprint
+        let side = v(std.f32.cos(yaw), 0.0, -std.f32.sin(yaw))
+        let cxb = bx0 + bw * 0.5
+        let czb = by0 + bh2 * 0.5
+        let reach = cityrender.maxf(bw, bh2) * 0.5 + 0.45
+        let px = cxb + side.x * reach
+        let pz = czb + side.z * reach
+        if kind == 4 { put_inst(mut racks, g, px, pz, 0.0, yaw, 1.3) }
+        else if kind == 5 || kind == 24 { put_inst(mut planks, g, px, pz, 0.0, yaw + cityrender.PI * 0.5, 1.3) }
+        else if kind == 15 { put_inst(mut pipes, g, px, pz, 0.0, yaw + cityrender.PI * 0.5, 1.3) }
+    }
+    cityrender.mesh.emit_instances(mut out, M_BASE + 4, racks)
+    cityrender.mesh.emit_instances(mut out, M_BASE + 13, planks)
+    cityrender.mesh.emit_instances(mut out, M_BASE + 14, pipes)
+}
+
+// ------------------------------------------------------------------------------ per frame
+
+pub fn known_mask(fx: [f32]) -> u32 {
+    let (off, cnt) = cityrender.fx.leisure.section(fx, FX_K)
+    if cnt < 1 { return 0 }
+    cityrender.maxf(0.0, fx[off]).round().to_u32()
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    let _ = f
+    let _ = inst.len()
+    if pass == cityrender.frame.PASS_TRANSPARENT { return }
+    let mask = known_mask(fx)
+    if mask == 0 { return }
+    if pass == cityrender.frame.PASS_SHADOW {
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE | cityrender.cmd.S_OFFSET)
+        c.prog(cityrender.fx.leisure.P_SH_PROP)
+    } else {
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_DEPTH_WRITE)
+        c.prog(cityrender.fx.leisure.P_PROP)
+    }
+    let none = cityrender.cmd.NONE
+    for k in 0..N_FX {
+        if (mask & (1 << k)) == 0 || k == 11 { continue }
+        // small ground carpets cast no shadow
+        if pass == cityrender.frame.PASS_SHADOW && (k <= 3 || k == 9) { continue }
+        c.draw(M_BASE + k, M_BASE + k, 0, none)
+        if k == 2 { c.draw(M_PLOUGH, M_PLOUGH, 0, none) }
+        if k == 15 { c.draw(M_SAILS, M_SAILS, 0, none) }
+    }
+}
+
+pub fn program(id: u32, stage: u32) -> str { if id + stage > 0 { "" } else { "" } }

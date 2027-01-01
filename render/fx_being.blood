@@ -1,0 +1,404 @@
+// [Wesen] Effects of the higher being at its altar (WesenView from server/wesen.ts). It has no body, only light:
+//  • aura    — permanent soft glow pool on the ground + faint dome + drifting motes; radius and strength grow
+//              with belief (believers, power); softer at night (the dark makes it stand out anyway)
+//  • saeule  — a golden pillar of light (wide faint shell + bright core, rising streaks), a light pool below
+//  • orakel  — a pale floating orb with halo and slow expanding rings (midnight vigil)
+//  • segen   — golden sparks spiralling upwards around the altar
+//  • fluch   — a dark low storm cloud (alpha-blended puffs) with a red glow flickering underneath
+// No point-light API exists in this renderer (yet): all light is emissive / additive geometry (P_GLOW),
+// which the bloom pass turns into a halo.
+//
+// fx section k = 4 (host: client/blood/fx_being.ts, smoothed levels 0..1):
+//   [x, groundY, z, aura, saeule, orakel, segen, fluch]
+namespace cityrender.fx.being
+
+pub const FX_K: u64 = 4
+pub const M_QUAD: u32 = 120
+pub const M_PILLAR: u32 = 121
+pub const M_DISC: u32 = 122
+pub const M_DOME: u32 = 123
+pub const B_INST: u32 = 130
+pub const P_GLOW: u32 = 60
+
+// glow kinds (iA.w)
+pub const K_PILLAR: f32 = 1.0
+pub const K_POOL: f32 = 2.0
+pub const K_SPARK: f32 = 3.0
+pub const K_ORB: f32 = 4.0
+pub const K_RING: f32 = 5.0
+pub const K_PUFF: f32 = 6.0
+pub const K_DOME: f32 = 7.0
+pub const K_STREAK: f32 = 8.0
+
+priv fn v(x: f32, y: f32, z: f32) -> cityrender.V3 { cityrender.v3(x, y, z) }
+
+/// One glow instance: position + kind, size (sx, sy), intensity, seed, linear colour, blend mode (0 add, 1 alpha).
+pub fn glow(mut inst: Vec<f32>, p: cityrender.V3, kind: f32, sx: f32, sy: f32, inten: f32, seed: f32, c: cityrender.V3, alpha_mode: f32) {
+    cityrender.fx.leisure.push4(mut inst, p.x, p.y, p.z, kind)
+    cityrender.fx.leisure.push4(mut inst, sx, sy, inten, seed)
+    cityrender.fx.leisure.push4(mut inst, c.x, c.y, c.z, alpha_mode)
+    cityrender.fx.leisure.push4(mut inst, 0.0, 0.0, 0.0, 0.0)
+}
+
+// ------------------------------------------------------------------------------ meshes
+
+/// unit quad in XY (-1..1), aux = uv
+priv fn quad_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let n = v(0.0, 0.0, 1.0)
+    let w = v(1.0, 1.0, 1.0)
+    m.a0 = -1.0
+    m.a1 = -1.0
+    m.raw(v(-1.0, -1.0, 0.0), n, w)
+    m.a0 = 1.0
+    m.raw(v(1.0, -1.0, 0.0), n, w)
+    m.a1 = 1.0
+    m.raw(v(1.0, 1.0, 0.0), n, w)
+    m.a0 = -1.0
+    m.raw(v(-1.0, 1.0, 0.0), n, w)
+    m.tri(0, 1, 2)
+    m.tri(0, 2, 3)
+    m
+}
+
+/// open cylinder of radius 1 from y = 0 to 1; aux = (height fraction, angle fraction)
+priv fn pillar_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let segs: u64 = 24
+    let rows: u64 = 8
+    for j in 0..(rows + 1) {
+        let y = j.to_f32() / rows.to_f32()
+        for s in 0..(segs + 1) {
+            let a = s.to_f32() / segs.to_f32()
+            let ang = a * cityrender.TAU
+            m.a0 = y
+            m.a1 = a
+            m.raw(v(std.f32.sin(ang), y, std.f32.cos(ang)), v(std.f32.sin(ang), 0.0, std.f32.cos(ang)), v(1.0, 1.0, 1.0))
+        }
+    }
+    let row = (segs + 1).to_u32()
+    for j in 0..rows {
+        for s in 0..segs {
+            let a = j.to_u32() * row + s.to_u32()
+            m.tri(a, a + 1, a + row)
+            m.tri(a + 1, a + row + 1, a + row)
+        }
+    }
+    m
+}
+
+/// flat disc of radius 1 on y = 0; aux.x = radius fraction
+priv fn disc_mesh() -> cityrender.mesh.Mesh {
+    let m = cityrender.mesh.Mesh.new()
+    let segs: u64 = 32
+    let rings: u64 = 4
+    m.a0 = 0.0
+    m.a1 = 0.0
+    m.raw(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 1.0, 1.0))
+    for j in 1..(rings + 1) {
+        let r = j.to_f32() / rings.to_f32()
+        for s in 0..segs {
+            let ang = s.to_f32() / segs.to_f32() * cityrender.TAU
+            m.a0 = r
+            m.raw(v(std.f32.sin(ang) * r, 0.0, std.f32.cos(ang) * r), v(0.0, 1.0, 0.0), v(1.0, 1.0, 1.0))
+        }
+    }
+    let sg = segs.to_u32()
+    for s in 0..sg {
+        m.tri(0, 1 + s, 1 + (s + 1) % sg)
+    }
+    for j in 1..rings.to_u32() {
+        let b0 = 1 + (j - 1) * sg
+        let b1 = 1 + j * sg
+        for s in 0..sg {
+            let s1 = (s + 1) % sg
+            m.tri(b0 + s, b1 + s, b1 + s1)
+            m.tri(b0 + s, b1 + s1, b0 + s1)
+        }
+    }
+    m
+}
+
+/// hemisphere of radius 1; aux.x = height fraction
+priv fn dome_mesh() -> cityrender.mesh.Mesh {
+    let g = cityrender.mesh.Mesh.new()
+    cityrender.people.ell(mut g, v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0), 8, 24, 0.0, cityrender.PI * 0.5, 0.0, cityrender.TAU, v(1.0, 1.0, 1.0))
+    // aux.x = height (so the FS can fade the rim in)
+    let n = g.vcount()
+    for k in 0..n {
+        let o = k * cityrender.mesh.STRIDE
+        g.v[o + 9] = g.v[o + 1]
+    }
+    g
+}
+
+pub fn build(terrain: [u8], props: [f32], buildings: [f32], g: cityrender.world.Ground, mut out: Vec<f32>) {
+    let _ = terrain.len() + props.len() + buildings.len()
+    let _ = g
+    let q = quad_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_QUAD, q)
+    let p = pillar_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_PILLAR, p)
+    let d = disc_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_DISC, d)
+    let h = dome_mesh()
+    cityrender.mesh.emit_mesh(mut out, M_DOME, h)
+}
+
+// ------------------------------------------------------------------------------ per frame
+
+/// Instances in mesh order: [pillar.., pool/disc.., dome.., quads (sparks, orb, rings, streaks, puffs)..]
+/// Returns counts (pillar, disc, dome, quad additive, quad alpha).
+pub fn fill(f: cityrender.frame.Frame, fx: [f32], mut inst: Vec<f32>) -> [u64; 5] {
+    let counts: [u64; 5] = [0, 0, 0, 0, 0]
+    let (off, cnt) = cityrender.fx.leisure.section(fx, FX_K)
+    if cnt < 8 { return counts }
+    let o = off
+    let c = v(fx[o], fx[o + 1], fx[o + 2])
+    let aura = cityrender.clampf(fx[o + 3], 0.0, 1.0)
+    let saeule = cityrender.clampf(fx[o + 4], 0.0, 1.0)
+    let orakel = cityrender.clampf(fx[o + 5], 0.0, 1.0)
+    let segen = cityrender.clampf(fx[o + 6], 0.0, 1.0)
+    let fluch = cityrender.clampf(fx[o + 7], 0.0, 1.0)
+    let t = f.time
+    let night = f.night
+    if !cityrender.fx.leisure.room(inst, 120) { return counts }
+    let gold = cityrender.rgb(0xffd890)
+    let pale = cityrender.rgb(0xd8e8ff)
+    let boost = 0.55 + 0.45 * night
+    // ---- pillars (wide faint shell, bright core)
+    if saeule > 0.01 {
+        let pulse = 0.85 + 0.15 * std.f32.sin(t * 2.2)
+        glow(mut inst, c, K_PILLAR, 0.55, 14.0, 0.5 * saeule * pulse * boost, 0.0, gold, 0.0)
+        glow(mut inst, c, K_PILLAR, 0.2, 14.0, 1.3 * saeule * pulse * boost, 0.5, cityrender.rgb(0xfff2d0), 0.0)
+        counts[0] = 2
+    }
+    // ---- ground pools: aura (belief) + pillar + red curse glow
+    let breathe = 0.88 + 0.12 * std.f32.sin(t * 1.1)
+    let soft = 0.6 - 0.3 * night
+    let r = 2.2 + 3.3 * aura
+    if aura > 0.01 {
+        glow(mut inst, c.add(v(0.0, 0.03, 0.0)), K_POOL, r, r, (0.25 + 0.4 * aura) * breathe * soft, 0.0, gold, 0.0)
+        counts[1] += 1
+    }
+    if saeule > 0.01 {
+        glow(mut inst, c.add(v(0.0, 0.035, 0.0)), K_POOL, 1.6, 1.6, 0.9 * saeule * boost, 0.3, cityrender.rgb(0xffe8b0), 0.0)
+        counts[1] += 1
+    }
+    if fluch > 0.01 {
+        let fl = 0.7 + 0.2 * std.f32.sin(t * 11.0) + 0.15 * std.f32.sin(t * 5.3)
+        glow(mut inst, c.add(v(0.0, 0.04, 0.0)), K_POOL, 2.4, 2.4, 0.8 * fluch * fl, 0.6, cityrender.rgb(0xff3020), 0.0)
+        counts[1] += 1
+    }
+    // ---- aura dome
+    if aura > 0.01 {
+        glow(mut inst, c, K_DOME, r, r * 0.9, 0.022 * aura * breathe * soft, 0.0, gold, 0.0)
+        counts[2] = 1
+    }
+    // ---- additive billboards
+    let nq: u64 = 0
+    // aura motes drifting slowly round the altar
+    if aura > 0.01 {
+        let nm = (6.0 + aura * 16.0).to_u64()
+        for i in 0..nm {
+            let s = cityrender.hash1(i.to_u32() * 3 + 1)
+            let a = s * cityrender.TAU + t * 0.15 * (0.6 + s)
+            let rr = (0.4 + cityrender.hash1(i.to_u32() * 3 + 2) * 0.9) * r * 0.6
+            let y = 0.3 + cityrender.hash1(i.to_u32() * 3 + 3) * 1.8 + std.f32.sin(t * 0.5 + s * 9.0) * 0.15
+            let tw = 0.6 + 0.4 * std.f32.sin(t * 2.0 + s * 20.0)
+            glow(mut inst, c.add(v(std.f32.cos(a) * rr, y, std.f32.sin(a) * rr)), K_SPARK, 0.07, 0.07, aura * tw * (0.5 + 0.5 * night) * 1.4, s, gold, 0.0)
+            nq += 1
+        }
+    }
+    // rising streaks inside the pillar
+    if saeule > 0.01 {
+        for i in 0..10 {
+            let s = cityrender.hash1(i.to_u32() * 7 + 11)
+            let ph = (s + t * 0.25) - (s + t * 0.25).floor()
+            let a = s * cityrender.TAU + t * 0.3
+            glow(mut inst, c.add(v(std.f32.cos(a) * 0.3, 0.5 + ph * 9.0, std.f32.sin(a) * 0.3)), K_STREAK, 0.06, 0.6, saeule * (1.0 - ph) * 1.5 * boost, s, cityrender.rgb(0xfff0c8), 0.0)
+            nq += 1
+        }
+    }
+    // blessing sparks spiralling up
+    if segen > 0.01 {
+        for i in 0..40 {
+            let s = cityrender.hash1(i.to_u32() * 5 + 101)
+            let ph = (s + t * 0.12) - (s + t * 0.12).floor()
+            let a = s * cityrender.TAU * 3.0 + ph * 5.0
+            let rr = (0.5 + cityrender.hash1(i.to_u32() * 5 + 102) * 1.1) * (1.0 - ph * 0.3)
+            let fade = cityrender.sstep(0.0, 0.1, ph) * (1.0 - cityrender.sstep(0.75, 1.0, ph))
+            glow(mut inst, c.add(v(std.f32.cos(a) * rr, 0.2 + ph * 3.2, std.f32.sin(a) * rr)), K_SPARK, 0.055, 0.055, segen * fade * 2.2, s, cityrender.rgb(0xffd070), 0.0)
+            nq += 1
+        }
+    }
+    // oracle orb + rings
+    if orakel > 0.01 {
+        let oy = 1.5 + std.f32.sin(t * 0.9) * 0.12
+        let sc = 1.0 + 0.12 * std.f32.sin(t * 1.7)
+        let oi = orakel * (0.75 + 0.25 * std.f32.sin(t * 1.3))
+        glow(mut inst, c.add(v(0.0, oy, 0.0)), K_ORB, 0.55 * sc, 0.55 * sc, oi * 1.6, 0.0, pale, 0.0)
+        nq += 1
+        for i in 0..3 {
+            let ph = (t * 0.33 + i.to_f32() / 3.0) - (t * 0.33 + i.to_f32() / 3.0).floor()
+            glow(mut inst, c.add(v(0.0, oy, 0.0)), K_RING, 0.3 + ph * 1.4, 0.3 + ph * 1.4, oi * (1.0 - ph) * 0.9, ph, pale, 0.0)
+            nq += 1
+        }
+        glow(mut inst, c.add(v(0.0, 0.04, 0.0)), K_POOL, 1.4, 1.4, 0.5 * orakel, 0.9, pale, 0.0)
+        nq += 1
+    }
+    counts[3] = nq
+    // ---- curse cloud: dark puffs (alpha blended, drawn last)
+    let np: u64 = 0
+    if fluch > 0.01 {
+        for i in 0..22 {
+            let s = cityrender.hash1(i.to_u32() * 13 + 7)
+            let a = s * cityrender.TAU + t * 0.15
+            let rr = cityrender.hash1(i.to_u32() * 13 + 8) * 1.6
+            let y = 3.5 + (i % 3).to_f32() * 0.25 + std.f32.sin(t * 0.7 + i.to_f32()) * 0.12
+            let sz = 0.45 + cityrender.hash1(i.to_u32() * 13 + 9) * 0.45
+            glow(mut inst, c.add(v(std.f32.cos(a) * rr, y, std.f32.sin(a) * rr)), K_PUFF, sz, sz * 0.7, fluch * 0.85, s, cityrender.rgb(0x2a2630), 1.0)
+            np += 1
+        }
+    }
+    counts[4] = np
+    counts
+}
+
+pub fn draw(f: cityrender.frame.Frame, fx: [f32], pass: u32, mut c: cityrender.cmd.Cmds, mut inst: Vec<f32>) {
+    if pass != cityrender.frame.PASS_TRANSPARENT { return }
+    let at = inst.len()
+    let counts = fill(f, fx, mut inst)
+    let total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4]
+    if total == 0 { return }
+    c.upload(B_INST, at.to_u32(), (total * 16).to_u32())
+    c.prog(P_GLOW)
+    c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_ADD)
+    let first: u64 = 0
+    if counts[0] > 0 { c.draw(M_PILLAR, B_INST, 0, counts[0].to_u32()) }
+    first += counts[0]
+    if counts[1] > 0 { c.draw(M_DISC, B_INST, first.to_u32(), counts[1].to_u32()) }
+    first += counts[1]
+    if counts[2] > 0 { c.draw(M_DOME, B_INST, first.to_u32(), counts[2].to_u32()) }
+    first += counts[2]
+    if counts[3] > 0 { c.draw(M_QUAD, B_INST, first.to_u32(), counts[3].to_u32()) }
+    first += counts[3]
+    if counts[4] > 0 {
+        c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+        c.draw(M_QUAD, B_INST, first.to_u32(), counts[4].to_u32())
+    }
+    c.state(cityrender.cmd.S_DEPTH_TEST | cityrender.cmd.S_BLEND)
+}
+
+// ------------------------------------------------------------------------------ shaders
+
+pub const GLOW_VS: str = r#"
+layout(location = 0) in vec3 aPos;
+layout(location = 3) in vec2 aAux;
+layout(location = 4) in vec4 iA;
+layout(location = 5) in vec4 iB;
+layout(location = 6) in vec4 iC;
+out vec2 vUV;
+out vec4 vK;
+out vec4 vC;
+out vec3 vW;
+void main() {
+  float kind = iA.w;
+  vec3 c = iA.xyz;
+  vec3 p;
+  if (kind < 1.5 || kind > 6.5 && kind < 7.5) {
+    // pillar / dome: scale (sx radius, sy height), slow turn
+    float a = U_TIME * 0.2 + iB.w * 3.0;
+    vec3 q = aPos * vec3(iB.x, iB.y, iB.x);
+    p = c + vec3(q.x * cos(a) + q.z * sin(a), q.y, -q.x * sin(a) + q.z * cos(a));
+  } else if (kind < 2.5) {
+    p = c + aPos * vec3(iB.x, 1.0, iB.y);
+  } else {
+    // camera-facing billboard; streaks stretch along world up
+    vec3 V = normalize(U_CAM - c);
+    vec3 R = normalize(cross(vec3(0.0, 1.0, 0.0), V));
+    vec3 Up = kind > 7.5 ? vec3(0.0, 1.0, 0.0) : cross(V, R);
+    p = c + R * aPos.x * iB.x + Up * aPos.y * iB.y;
+  }
+  vUV = aAux;
+  vK = vec4(kind, iB.z, iB.w, iC.w);
+  vC = vec4(iC.xyz, 1.0);
+  vW = p;
+  gl_Position = U_VP * vec4(p, 1.0);
+}
+"#
+
+pub const GLOW_FS: str = r#"
+in vec2 vUV;
+in vec4 vK;
+in vec4 vC;
+in vec3 vW;
+out vec4 o;
+void main() {
+  float kind = vK.x;
+  float I = vK.y;
+  float t = U_TIME;
+  float a = 0.0;
+  if (kind < 1.5) {
+    // pillar: bright at the foot, fading up, vertical streaks drifting upwards, soft edges (fresnel-free: uv)
+    float h = vUV.x;
+    float streak = 0.6 + 0.4 * vnoise(vec2(vUV.y * 24.0, h * 6.0 - t * 1.2));
+    a = (1.0 - smoothstep(0.0, 1.0, h)) * smoothstep(0.0, 0.03, h) * streak;
+  } else if (kind < 2.5) {
+    float r = vUV.x;
+    a = pow(1.0 - clamp(r, 0.0, 1.0), 2.2) * (0.85 + 0.15 * vnoise(vW.xz * 2.0 + t * 0.2));
+  } else if (kind < 3.5) {
+    float d = length(vUV);
+    a = exp(-d * d * 5.0) + 0.6 * exp(-d * d * 40.0);
+  } else if (kind < 4.5) {
+    // orb: hot core, wide halo, four soft rays
+    float d = length(vUV);
+    float ang = atan(vUV.y, vUV.x);
+    a = exp(-d * d * 18.0) * 1.6 + exp(-d * d * 3.0) * 0.45 + pow(max(0.0, cos(ang * 2.0 + t * 0.3)), 24.0) * exp(-d * 2.5) * 0.35;
+  } else if (kind < 5.5) {
+    float d = length(vUV);
+    a = exp(-pow((d - 0.8) * 9.0, 2.0));
+  } else if (kind < 6.5) {
+    // cloud puff: lumpy soft disc, darker core
+    float d = length(vUV * vec2(1.0, 1.15)) + (vnoise(vUV * 3.0 + vK.z * 10.0 + t * 0.1) - 0.5) * 0.35;
+    float m = 1.0 - smoothstep(0.55, 1.0, d);
+    if (m < 0.01) discard;
+    vec3 col = vC.rgb * (0.7 + 0.5 * vnoise(vUV * 5.0 + vK.z * 3.0));
+    // red glow from below lights the bottoms
+    col += vec3(0.22, 0.02, 0.01) * smoothstep(0.1, -0.9, vUV.y) * (0.6 + 0.4 * sin(t * 11.0 + vK.z * 7.0));
+    o = vec4(col / max(0.2, U_EXPOSURE) * 0.8, m * I);
+    return;
+  } else if (kind < 7.5) {
+    float h = vUV.x;
+    a = smoothstep(0.0, 0.35, h) * pow(1.0 - h, 1.5);
+  } else {
+    float d = length(vUV * vec2(1.0, 0.25));
+    a = exp(-d * d * 6.0);
+  }
+  vec3 c = vC.rgb * a * I * 2.0;
+  float fd = length(U_CAM - vW);
+  float fog = 1.0 - exp(-max(0.0, fd - U_FOGSTART) * U_FOGDENS);
+  o = vec4(c * (1.0 - clamp(fog, 0.0, 1.0)), 1.0);
+}
+"#
+
+pub fn program(id: u32, stage: u32) -> str {
+    if id != P_GLOW { return "" }
+    if stage == 0 { GLOW_VS } else { GLOW_FS }
+}
+
+/// Lights hook (registry.light_modules): a subtle golden glow around the altar (aura, stronger with the
+/// pillar of light / oracle, reddish for a curse). Same section as draw().
+pub fn lights(f: cityrender.frame.Frame, fx: [f32], mut lights: Vec<f32>) {
+    let (off, cnt) = cityrender.fx.leisure.section(fx, FX_K)
+    if cnt < 8 { return }
+    let aura = cityrender.clampf(fx[off + 3], 0.0, 1.0)
+    let saeule = cityrender.clampf(fx[off + 4], 0.0, 1.0)
+    let orakel = cityrender.clampf(fx[off + 5], 0.0, 1.0)
+    let fluch = cityrender.clampf(fx[off + 7], 0.0, 1.0)
+    let k = aura * 0.35 + saeule * 0.9 + orakel * 0.6 + fluch * 0.5
+    if k < 0.02 { return }
+    let gain = k * (0.35 + 0.65 * f.night)
+    let col = cityrender.rgb(0xffd890).lerp(cityrender.rgb(0xd04060), fluch / (k + 0.001))
+    cityrender.lights.add(mut lights, v(fx[off], fx[off + 1] + 1.0, fx[off + 2]), 2.6 + 1.6 * aura + 1.5 * saeule, col, gain, 0.08, 48.0, 0.0, 0.0)
+}

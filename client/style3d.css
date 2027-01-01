@@ -453,3 +453,18 @@ html, body { touch-action: manipulation; overscroll-behavior: none; }
 .sucheEmpty { padding: 10px; color: var(--dim); font-size: 13px; }
 .sucheHint { margin-top: 6px; font-size: 11.5px; color: var(--dim); text-align: right; }
 .sucheRow.dead .sn, .sucheRow.dead .ss { opacity: .6; } .sucheRow.dead .ss { white-space: normal; text-align: right; }
+
+/* [Romance] pairs panel under the "Liebe" chip; the romance line in the person panel */
+#romPanel { display: none; position: fixed; z-index: 20; width: 340px; max-height: 70vh; overflow-y: auto; padding: 2px 15px 14px; scrollbar-width: thin; scrollbar-color: rgba(236,200,120,.35) transparent; }
+#romPanel.show { display: block; }
+#romPanel h4 { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; font: 700 15px/1 var(--serif); font-variant: small-caps; letter-spacing: 1.3px; color: var(--gold); }
+#romPanel h4::after { content: ""; flex: 1; order: 1; height: 1px; background: linear-gradient(90deg, rgba(236,200,120,.4), transparent); }
+#romPanel h4 .rc { order: 2; font: 600 12px/1 var(--sans); letter-spacing: 0; color: var(--dim); font-variant-numeric: tabular-nums; }
+#romPanel .romList li { display: grid; grid-template-columns: 24px 1fr; column-gap: 4px; padding: 5px 0; border-bottom: 1px solid rgba(236,200,120,.08); font: 400 14.5px/1.3 var(--serif); color: var(--paper); }
+#romPanel .romList li:last-child { border-bottom: none; }
+#romPanel .ri { color: var(--dim); font: 400 12px/1.8 var(--sans); font-variant-numeric: tabular-nums; }
+#romPanel .rn { font-weight: 600; color: var(--paper); }
+#romPanel a.rn:hover { color: var(--gold); text-decoration: underline; }
+#romPanel .ra { color: var(--dim); font: 400 12px var(--sans); }
+#romPanel .romNone { padding: 2px 0 4px; color: var(--dim); font: italic 400 13px var(--sans); }
+#pRel li.rom { color: #f07aa8; font-style: italic; }
